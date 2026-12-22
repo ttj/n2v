@@ -25,16 +25,26 @@ Product (entry_product_band, product_band)
     With x in q -+ r and y in k -+ s,
         x y = q y + k x - q k + (x - q) (y - k),
     and the last term is at most r s in size. A matrix product adds the affine
-    parts and the rests over the contraction index.
+    parts and the rests over the contraction index. For an ImplicitStar the last
+    term is bounded with what ties x to y (implicit_star.product_rest). It need
+    not be the same on both sides then, and its middle goes into the constant.
 
 Softmax (softmax_band)
-    Along the segment from the middle c to a point s of the logit box, the
-    mean value theorem in integral form gives for each entry i of a group
-        A_i(s) = A_i(c) + sum_k J_ik (s_k - c_k)
-    with J_ik a mean of A_i ([i = k] - A_k) over the segment, which lies in the
-    box. Each A_i lies in its range over the box, which bounds J_ik by
-    [J-, J+]. The affine map uses the middle of these bounds, and the rest is
-    at most the sum of their half widths times the half widths of the logits.
+    Per entry the better of two forms, for a point s = c + t of the logit box
+    around its middle c, with A the softmax and J_ik = A_i ([i = k] - A_k):
+
+    Mean value: A_i(s) = A_i(c) + sum_k J_ik t_k with J_ik a mean over the
+    segment from c to s, which lies in the box. Each A_i lies in its range over
+    the box, which bounds J_ik by [J-, J+]. The affine map uses the middle of
+    these bounds, and the rest is at most the sum of their half widths times
+    the half widths h of the logits.
+
+    Second order: A_i(s) = A_i(c) + sum_k J_ik(c) t_k + R_i, and at some point
+    of the segment, with m = sum_k A_k t_k,
+        2 R_i = A_i ((t_i - m)^2 - sum_k A_k (t_k - m)^2).
+    So 2 R_i is at least -A_i V and at most A_i D_i^2, where V bounds the
+    variance and D_i bounds |t_i - m| = |sum_k A_k (t_i - t_k)|. Which rest is
+    smaller depends on the box, so each entry takes its own.
 
 Floating point. Star.affine_map bounds the rounding of the affine part,
 together with the rounding radii of the inputs, in the radius of its result,
@@ -42,7 +52,7 @@ and band_star adds that radius to R. Every other number here is computed with
 directed rounding or covered by a bound of its error, which goes into R too.
 
 Every function here takes a Star or an ImplicitStar. The affine part is named
-by its structure (n2v.sets._structured_maps). A Star multiplies its generators
+by its structure (n2v.sets.structured_maps). A Star multiplies its generators
 with the matrix of it, an ImplicitStar stores it. The entries of an
 ImplicitStar with a bound of the rest are ImplicitStar.within_band.
 """
@@ -56,7 +66,8 @@ from n2v.reachability.layers._join import over_one_system
 from n2v.reachability.rule import RuleOptions
 from n2v.sets import ImplicitStar, Star
 from n2v.sets._rounding import widened
-from n2v.sets._structured_maps import DiagonalMap, GroupedMap, identity
+from n2v.sets.structured_maps import DiagonalMap, GroupedMap, identity
+from n2v.sets.implicit_star import product_rest
 from n2v.utils.lpsolver import _bound_lp_solver, _outward_lp_ranges
 from n2v.utils.ns_certificate import _add_dir, _mul_dir, outward_center_radius
 
@@ -186,9 +197,21 @@ def entry_product_band(sa: AnyStar, sb: AnyStar, ranges: Tuple[np.ndarray, ...],
     high = np.max([_mul_dir(x, y, 1.0) for x, y in ends], axis=0)
     if within is not None:
         low, high = np.maximum(low, within[0]), np.minimum(high, within[1])
-    constant, off = outward_center_radius(_mul_dir(q, k, -1.0), _mul_dir(q, k, 1.0))
-    line = _sum_of_maps(sa, DiagonalMap(k), sb, DiagonalMap(q), -constant)
-    return band_star(line, _add_dir(_mul_dir(r, s, 1.0), off, 1.0), low, high)
+    middle = _mul_dir(q, k, -1.0), _mul_dir(q, k, 1.0)
+    if isinstance(sa, ImplicitStar):
+        each = np.arange(sa.dim).reshape(-1, 1, 1)
+        constant, error = _middle_and_error(product_rest(sa, q, r, sb, k, s, each, each), middle)
+    else:
+        constant, off = outward_center_radius(*middle)
+        constant, error = -constant, _add_dir(_mul_dir(r, s, 1.0), off, 1.0)
+    return band_star(_sum_of_maps(sa, DiagonalMap(k), sb, DiagonalMap(q), constant), error, low, high)
+
+
+def _middle_and_error(rest: Tuple[np.ndarray, np.ndarray], product: Tuple[np.ndarray, np.ndarray]
+                      ) -> Tuple[np.ndarray, np.ndarray]:
+    """Middle and half width of rest - product, for bounds of both."""
+    return outward_center_radius(_add_dir(rest[0].reshape(-1), -product[1].reshape(-1), -1.0),
+                                 _add_dir(rest[1].reshape(-1), -product[0].reshape(-1), 1.0))
 
 
 def curve_band(star: AnyStar, f, lo: np.ndarray, hi: np.ndarray) -> AnyStar:
@@ -223,12 +246,8 @@ def _mean_value_band(star: AnyStar, at: np.ndarray, M: np.ndarray, D: np.ndarray
     groups = at[:, None, :]
     W = GroupedMap(M, groups, groups, shape=(star.dim, star.dim))
     middle, off = outward_center_radius(*(end.reshape(-1) for end in value))
-    steps = _mul_dir(D, h[at][:, None, :], 1.0)
-    total = np.zeros(at.shape)
-    for k in range(at.shape[1]):
-        total = _add_dir(total, steps[:, :, k], 1.0)
     error = np.zeros(star.dim)
-    error[at] = total
+    error[at] = _row_sums(D, h[at])
     return band_star(mapped(_shifted(star, c), W, middle), _add_dir(error, off, 1.0), low.reshape(-1), high.reshape(-1))
 
 
@@ -259,9 +278,15 @@ def product_band(sa: AnyStar, sb: AnyStar, left: Tuple[int, ...], right: Tuple[i
     from_right = GroupedMap(matrices(q, (rows, inner)), out.swapaxes(1, 2),
                             matrices(np.arange(sb.dim).reshape(right), (inner, columns)).swapaxes(1, 2),
                             shape=(low.size, sb.dim))
-    constant, off = outward_center_radius(*(end.reshape(-1) for end in interval_product(q, q, k, k)))
-    error = _add_dir(interval_product(r, r, s, s)[1].reshape(-1), off, 1.0)
-    return band_star(_sum_of_maps(sa, from_left, sb, from_right, -constant), error, low, high)
+    middle = interval_product(q, q, k, k)
+    if isinstance(sa, ImplicitStar):
+        rest = product_rest(sa, q.reshape(-1), r.reshape(-1), sb, k.reshape(-1), s.reshape(-1),
+                            from_left.columns, from_right.columns)
+        constant, error = _middle_and_error(rest, middle)
+    else:
+        constant, off = outward_center_radius(*(end.reshape(-1) for end in middle))
+        constant, error = -constant, _add_dir(interval_product(r, r, s, s)[1].reshape(-1), off, 1.0)
+    return band_star(_sum_of_maps(sa, from_left, sb, from_right, constant), error, low, high)
 
 
 def softmax_band(star: AnyStar, shape: Tuple[int, ...], axis: int, lo: np.ndarray, hi: np.ndarray,
@@ -278,15 +303,57 @@ def softmax_band(star: AnyStar, shape: Tuple[int, ...], axis: int, lo: np.ndarra
     at = groups(np.arange(star.dim))
     c, h = outward_center_radius(lo, hi)
     al, au = groups(low), groups(high)
-    size = shape[axis]
-    # Bounds of the Jacobian: -A_i A_k off the diagonal, A_i (1 - A_i) on it.
+    value = [groups(end) for end in softmax_bounds(c.reshape(shape), c.reshape(shape), axis=axis)]
+    M, D = _softmax_slopes(al, au)
+    M_at_c, D_at_c = _softmax_slopes(*value)
+    least, most = _softmax_rest(al, au, h[at])
+    rest = _add_dir(_row_sums(D_at_c, h[at]), 0.5 * _add_dir(most, -least, 1.0), 1.0)
+    second = rest < _row_sums(D, h[at])
+    value = (np.where(second, _add_dir(value[0], least, -1.0), value[0]),
+             np.where(second, _add_dir(value[1], most, 1.0), value[1]))
+    M, D = (np.where(second[:, :, None], new, old) for new, old in ((M_at_c, M), (D_at_c, D)))
+    # The values are in the order of the groups, the entries of the star in that of the tensor.
+    ordered = [np.empty(star.dim) for _ in value]
+    for end, given in zip(ordered, value):
+        end[at] = given
+    return _mean_value_band(star, at, M, D, c, h, ordered, low, high)
+
+
+def _softmax_slopes(al: np.ndarray, au: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Middle and half width of the Jacobian of a softmax whose values lie in
+    [al, au], per group: -A_i A_k off the diagonal, A_i (1 - A_i) on it."""
     j_low = -_mul_dir(au[:, :, None], au[:, None, :], 1.0)
     j_high = -_mul_dir(al[:, :, None], al[:, None, :], -1.0)
     ends = (_mul_dir(al, _add_dir(1.0, -al, -1.0), -1.0), _mul_dir(au, _add_dir(1.0, -au, -1.0), -1.0))
     tops = (_mul_dir(al, _add_dir(1.0, -al, 1.0), 1.0), _mul_dir(au, _add_dir(1.0, -au, 1.0), 1.0))
-    e = np.arange(size)
+    e = np.arange(al.shape[1])
     j_low[:, e, e] = np.maximum(np.minimum(*ends), 0.0)
     j_high[:, e, e] = np.where((al <= 0.5) & (au >= 0.5), 0.25, np.maximum(*tops))
-    M, D = outward_center_radius(j_low, j_high)
-    value = softmax_bounds(c.reshape(shape), c.reshape(shape), axis=axis)
-    return _mean_value_band(star, at, M, D, c, h, value, low, high)
+    return outward_center_radius(j_low, j_high)
+
+
+def _row_sums(D: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """Upper bounds of sum_k D[b, i, k] h[b, k], for numbers >= 0."""
+    steps, total = _mul_dir(D, h[:, None, :], 1.0), np.zeros(D.shape[:2])
+    for k in range(D.shape[2]):
+        total = _add_dir(total, steps[:, :, k], 1.0)
+    return total
+
+
+def _softmax_rest(al: np.ndarray, au: np.ndarray, h: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Bounds of R_i of the module docstring, for logits within h of the point
+    of the expansion and values in [al, au], per group."""
+    B, n = al.shape
+    e = np.arange(n)
+    # |t_i - m| <= (1 - A_i) h_i + sum_{k != i} A_k h_k, and <= h_i + max h.
+    weights = np.repeat(au[:, None, :], n, axis=1)
+    weights[:, e, e] = _add_dir(1.0, -al, 1.0)
+    most = np.minimum(_row_sums(weights, h), _add_dir(h, h.max(axis=1, keepdims=True), 1.0))
+    # The variance is at most sum_k A_k (t_k - a)^2 for every a: a = 0, and a = t_i for each i.
+    square = _mul_dir(h, h, 1.0)
+    apart = _add_dir(h[:, :, None], h[:, None, :], 1.0)
+    apart[:, e, e] = 0.0
+    around = np.concatenate([_row_sums(au[:, None, :], square), _row_sums(_mul_dir(apart, apart, 1.0), au),
+                             square.max(axis=1, keepdims=True)], axis=1)
+    return (-0.5 * _mul_dir(au, around.min(axis=1, keepdims=True), 1.0),
+            0.5 * _mul_dir(au, _mul_dir(most, most, 1.0), 1.0))

@@ -10,8 +10,12 @@ Three oracles:
   but rounding is left, joins of branches, and coefficients that cancel.
 * The layers. For exact points x of the box the exact output y is computed with
   60 digits, and linear functions of the pair (x, y) must keep their bounds.
-* The Star. Without the cut to the interval of a rule, both sets hold the same
-  lines and errors, so their interval estimates agree up to rounding.
+* The Star. Without the cut to the interval of a rule and without the joint
+  bounds of products, both sets hold the same lines and errors, so their
+  interval estimates agree up to rounding.
+
+Products of two entries and the rest of the softmax are bounded by functions
+of their own, which are tested at exact points and where the bound is attained.
 """
 
 from __future__ import annotations
@@ -24,13 +28,16 @@ import pytest
 import torch
 import torch.nn as nn
 
+import n2v
 import n2v.sets.implicit_star as implicit
 from n2v.errors import UnsupportedError
 from n2v.nn import NeuralNetwork
+from n2v.reachability.layers._band import _softmax_rest, _softmax_slopes
 from n2v.reachability.registry import RULES
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import ImplicitStar, Star
-from n2v.sets._structured_maps import DiagonalMap, GroupedMap, SelectMap, identity
+from n2v.sets.structured_maps import DiagonalMap, GroupedMap, SelectMap, identity
+from n2v.sets.implicit_star import product_rest
 from n2v.utils.ns_certificate import _gamma
 from tests.cell_support import replay_onnx
 from tests.soundness.test_soundness_band import MP, _INPUTS, _OPS, _star
@@ -316,6 +323,7 @@ def test_the_bounds_are_the_estimate_of_the_star(op, given, monkeypatch):
     lo, hi = (np.ravel(end) for end in star.estimate_bounds())
     cut_low, cut_high = _reached(op, given)[1].ranges()
     monkeypatch.setattr(implicit, "_CUT_TO_INTERVAL", False)
+    monkeypatch.setattr(implicit, "_JOINT_PRODUCTS", False)
     low, high = _reached(op, given)[1].ranges()
     size = 1.0 + np.abs(lo) + np.abs(hi)
     less, more = 1e-9 * (hi - lo) + 1e-11 * size, 1e-13 * size
@@ -337,12 +345,277 @@ def test_relu(given):
         assert all(Fraction(a) <= v <= Fraction(b) for a, v, b in zip(low, values, high))
 
 
+@pytest.mark.parametrize("left, right", [
+    ((3, 4), (4, 2)), ((2, 3, 4), (4, 5)), ((3, 4), (2, 4, 5)), ((2, 3, 4), (2, 4, 5)), ((1, 3, 4), (2, 4, 5)),
+    ((2, 1, 3, 4), (3, 4, 2)), ((1, 2, 3, 4), (1, 1, 4, 2)), ((2, 3, 4), (1, 4, 1)), ((3, 1, 1, 4), (2, 4, 4)),
+])
+def test_a_product_with_a_constant_is_that_of_numpy(left, right):
+    """The matrix of the map, entry for entry: x is each unit vector in turn, on
+    the left and on the right of the constant."""
+    rng = np.random.default_rng(0)
+    rule = RULES[("MatMul", ImplicitStar, "approx")]
+    for position, (own, other) in enumerate(((left, right), (right, left))):
+        n, W = int(np.prod(own)), rng.normal(size=other)
+        product = (lambda x: x @ W) if position == 0 else (lambda x: W @ x)
+        (out,) = rule(None, [ImplicitStar.from_box(-np.ones(n), np.ones(n))],
+                      NodeInputs(operands=(W,), position=position, shapes=(own, other)), BAND)
+        want = np.stack([product(unit.reshape(own)).ravel() for unit in np.eye(n)], axis=1)
+        assert np.array_equal(out._step.terms[0][1].dense(), want)
+
+
+def test_a_product_with_a_vector_or_a_wrong_shape_is_refused():
+    rule, box = RULES[("MatMul", ImplicitStar, "approx")], ImplicitStar.from_box(-np.ones(6), np.ones(6))
+    for W, shapes, error in ((np.ones(3), ((2, 3), (3,)), UnsupportedError), (np.ones((3, 2)), (), UnsupportedError),
+                             (np.ones((2, 3)), ((2, 3), (2, 3)), ValueError),
+                             (np.full((3, 2), np.nan), ((2, 3), (3, 2)), ValueError)):
+        with pytest.raises(error):
+            rule(None, [box], NodeInputs(operands=(W,), position=0, shapes=shapes), BAND)
+
+
+def test_the_public_functions_take_it():
+    """n2v.reach, the bounds of its result and check_support, as for any set."""
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Linear(3, 6), nn.LayerNorm(6), nn.GELU(), nn.Linear(6, 2)).double().eval()
+    lb, ub = np.array([0.1, -0.2, 0.3]), np.array([0.2, -0.1, 0.4])
+    result = n2v.reach(net, ImplicitStar.from_box(lb, ub), "approx")
+    with torch.no_grad():
+        y = net(torch.from_numpy(np.random.default_rng(0).uniform(lb, ub, (500, 3)))).numpy()
+    for low, high in (result.bounds(), result.estimate_bounds(), result[0].bounds(lp_solver="highs")):
+        assert low.shape == high.shape == (2,)
+        assert np.all(low <= y.min(0)) and np.all(y.max(0) <= high) and np.all(high - low < 2 * np.ptp(y, axis=0))
+    assert n2v.check_support(net, set_type=ImplicitStar).supported
+    assert not n2v.check_support(nn.Sequential(nn.Conv2d(1, 1, 3)), set_type=ImplicitStar).supported
+
+
 def test_a_layer_without_a_rule_and_ranges_by_lp_are_refused():
     box = ImplicitStar.from_box(np.zeros(6), np.ones(6))
     with pytest.raises(UnsupportedError, match="LP"):
         _OPS["Tanh"][0](box, RuleOptions(smooth_method='band', ranges='lp'))
     with pytest.raises((UnsupportedError, NotImplementedError)):
         NeuralNetwork(nn.Sequential(nn.MaxPool1d(2))).reach(box, method='approx')
+
+
+# --------------------------------------------------------------------------- #
+# Products                                                                      #
+# --------------------------------------------------------------------------- #
+def _exact_values(s, e, known=None):
+    """The entries of a set for the values e(step) of its errors, as fractions."""
+    known = {} if known is None else known
+    step = s._step if isinstance(s, ImplicitStar) else s
+    if step.number not in known:
+        value = _fractions(step.constant) + _fractions(step.error) * e(step)
+        for source, W in step.terms:
+            part = _fractions(W.dense()) @ _exact_values(source, e, known)
+            value = value + (part if step.kept is None else np.where(step.kept, part, Fraction(0)))
+        known[step.number] = value
+    return known[step.number]
+
+
+def _signs(rng):
+    """Values of the errors: the ends of all, or sixteenths."""
+    values, ends = {}, rng.random() < 0.7
+
+    def e(step):
+        if step.number not in values:
+            v = rng.choice([-16, 16], step.dim) if ends else rng.integers(-16, 17, step.dim)
+            values[step.number] = np.array([Fraction(int(n), 16) for n in v], dtype=object)
+        return values[step.number]
+    return e
+
+
+def _with_ranges(s, shift):
+    """A number near the middle of every entry and a bound of the distance from it."""
+    low, high = s.ranges()
+    q = 0.5 * low + 0.5 * high + shift * (high - low)
+    return q, np.nextafter(np.maximum(high - q, q - low), np.inf)
+
+
+@pytest.mark.parametrize("off", [0.0, 0.01])
+@pytest.mark.parametrize("half", [0.0, 1e-9, 1e-3, 1.0])
+@pytest.mark.parametrize("I, J, K", [(1, 1, 1), (2, 3, 2), (2, 1, 10), (1, 2, 40)])
+def test_a_product_holds_its_exact_values(I, J, K, half, off):
+    """Two random sets over one box, and sums of products of their entries
+    around numbers beside the middle. 40 terms are left to the ellipsoids alone."""
+    for seed in range(6):
+        rng = np.random.default_rng([seed, K])
+        center = rng.normal(size=6)
+        box = ImplicitStar.from_box(center - half, center + half)
+        a, b = (box.affine_map(rng.normal(size=(6, 6)), rng.normal(size=6)) for _ in range(2))
+        low, high = (np.asarray(end) for end in a.ranges())
+        a = a.within_band(0.2 * (high - low), low - (high - low), high + (high - low)).affine_map(rng.normal(size=(12, 6)))
+        # Entries of very different size: a bound of one product that is used for another shows.
+        b = b.plus(a.selected(np.arange(6))).affine_map(rng.normal(size=(12, 6)) * 10.0 ** rng.integers(-4, 5, (12, 1)))
+        (q, r), (k, s) = _with_ranges(a, off * rng.normal(size=12)), _with_ranges(b, off * rng.normal(size=12))
+        L, R = rng.integers(0, 12, (3, I, K)), rng.integers(0, 12, (3, J, K))
+        least, most = product_rest(a, q, r, b, k, s, L, R)
+        assert least.shape == (3, I, J)
+        for _ in range(12):
+            e, known = _signs(rng), {}
+            x, y = (_exact_values(v, e, known) - _fractions(m) for v, m in ((a, q), (b, k)))
+            exact = np.einsum('cik,cjk->cij', x[L], y[R])
+            assert np.all(_fractions(least) <= exact) and np.all(exact <= _fractions(most))
+
+
+@pytest.mark.parametrize("K", [1, 3, 10, 40])
+@pytest.mark.parametrize("half", [0.0, 0.01])
+def test_a_product_around_a_point_beside_the_set(half, K):
+    """x is near 1 and y near 3, q = 1/2 and k = 11/4. For half = 0 nothing
+    varies, and the distances 1/2 and 1/4 are the whole deviations."""
+    x = ImplicitStar.from_box([1.0 - half, 3.0 - half], [1.0 + half, 3.0 + half])
+    q = np.array([0.5, 2.75])
+    r = np.array([0.5, 0.25]) + 1.0001 * half
+    zero, one = np.zeros((1, 1, K), dtype=int), np.ones((1, 1, K), dtype=int)
+    for L, R in ((zero, one), (one, zero)):
+        (((low,),),), (((high,),),) = product_rest(x, q, r, x, q, r, L, R)
+        assert low <= K * (0.5 - half) * (0.25 - half) and high >= K * (0.5 + half) * (0.25 + half)
+        assert high <= 1.01 * K * r[0] * r[1]
+
+
+@pytest.mark.parametrize("K", [1, 40])
+def test_a_product_of_entries_that_are_rounding_only(K):
+    """z_1 w_1 - z_2 w_2 is about 2^-30, and the pass computes it from numbers
+    of size 1. The entry is one point, and its distance from the computed
+    middle is the rounding of products that cancel."""
+    rng = np.random.default_rng(0)
+    seen = 0
+    for _ in range(40):
+        z = rng.uniform(1.0, 2.0, 2)
+        s = ImplicitStar.from_box(z, z).affine_map(np.array([[z[1] * (1.0 + 2.0 ** -30), -z[0]]]))
+        q, r = _with_ranges(s, 0.0)
+        at = np.zeros((1, 1, K), dtype=int)
+        low, high = product_rest(s, q, r, s, q, r, at, at)
+        exact = K * (Fraction(z[0]) * Fraction(z[1] * (1.0 + 2.0 ** -30)) - Fraction(z[0]) * Fraction(z[1]) - Fraction(q[0])) ** 2
+        assert Fraction(low[0, 0, 0]) <= exact <= Fraction(high[0, 0, 0])
+        seen += exact > Fraction(1, 10 ** 36)
+    assert seen > 10
+
+
+@pytest.mark.parametrize("K", [1, 10, 40])
+@pytest.mark.parametrize("sizes", [(-160, -160), (-160, 150), (-310, 0), (-310, -310), (100, 100), (150, 150), (-200, 100)])
+def test_a_product_of_very_small_or_large_entries(sizes, K):
+    """Ranges whose inverses, squares or products leave the range of float64,
+    also beside entries of size 1 in the same sum."""
+    for seed in range(4):
+        rng = np.random.default_rng([seed, K])
+        box = ImplicitStar.from_box(-np.ones(4), np.ones(4))
+        scales = [np.where(rng.random(8) < 0.7, 10.0 ** size, 1.0) for size in sizes]
+        a, b = (box.affine_map(scale[:, None] * rng.normal(size=(8, 4))) for scale in scales)
+        (q, r), (k, s) = _with_ranges(a, 0.0), _with_ranges(b, 0.0)
+        L, R = rng.integers(0, 8, (3, 2, K)), rng.integers(0, 8, (3, 2, K))
+        least, most = product_rest(a, q, r, b, k, s, L, R)
+        assert not np.any(np.isnan(least)) and not np.any(np.isnan(most))
+        for _ in range(8):
+            e, known = _signs(rng), {}
+            x, y = (_exact_values(v, e, known) - _fractions(m) for v, m in ((a, q), (b, k)))
+            exact = np.einsum('cik,cjk->cij', x[L], y[R])
+            for bound, value, sign in ((least, exact, 1), (most, exact, -1)):
+                for p, v in zip(bound.ravel(), value.ravel()):
+                    assert np.isinf(p) or sign * Fraction(float(p)) <= sign * v
+
+
+@pytest.mark.parametrize("K", [1, 3, 10, 40])
+def test_a_product_reaches_its_bounds(K):
+    """x y for y = x, y = -x, y = 3 x, and x, y of different variables. The
+    ends of the exact range are attained, and the bounds pass them by rounding only."""
+    c, h = np.array([0.7, -0.3]), np.array([0.3, 0.1])
+    x = ImplicitStar.from_box(c - h, c + h)
+    q, r = _with_ranges(x, 0.0)
+    L, R, one = np.zeros((1, 1, K), dtype=int), np.ones((1, 1, K), dtype=int), K * Fraction(r[0]) ** 2
+    for factor in (1.0, -1.0, 3.0):
+        y = x.mapped(DiagonalMap(np.full(2, factor)))
+        low, high = product_rest(x, q, r, y, factor * q, abs(factor) * r, L, L)
+        least, most = sorted([Fraction(0), Fraction(factor) * one])
+        room = Fraction(1, 10 ** 12)
+        assert least - room <= Fraction(low[0, 0, 0]) or K > implicit._PAIRS_UP_TO
+        assert Fraction(high[0, 0, 0]) <= most + room or K > implicit._PAIRS_UP_TO
+        assert Fraction(low[0, 0, 0]) <= least * (1 - room / 10 ** 3) and Fraction(high[0, 0, 0]) >= most * (1 - room / 10 ** 3)
+    low, high = product_rest(x, q, r, x, q, r, L, R)
+    end = K * Fraction(r[0]) * Fraction(r[1])
+    assert -end * (1 + room) <= Fraction(low[0, 0, 0]) <= -end * (1 - room / 10 ** 3)
+    assert end * (1 - room / 10 ** 3) <= Fraction(high[0, 0, 0]) <= end * (1 + room)
+
+
+def test_products_of_unrelated_vectors_gain_with_their_length():
+    """The sum of r s grows like K. The two bounds together are below half of
+    it for K = 10 and below a third for K = 40, on dense random coefficients."""
+    rng = np.random.default_rng(0)
+    box = ImplicitStar.from_box(-np.ones(100), np.ones(100))
+    for K, share in ((1, 0.6), (10, 0.55), (40, 0.35)):
+        a, b = (box.affine_map(rng.normal(size=(K, 100))) for _ in range(2))
+        (q, r), (k, s) = _with_ranges(a, 0.0), _with_ranges(b, 0.0)
+        at = np.arange(K).reshape(1, 1, K)
+        low, high = product_rest(a, q, r, b, k, s, at, at)
+        assert max(-low[0, 0, 0], high[0, 0, 0]) < share * (r @ s)
+
+
+# --------------------------------------------------------------------------- #
+# The second-order rest of the softmax                                          #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("n", [2, 3, 7])
+@pytest.mark.parametrize("size", [1e-6, 1e-2, 1.0, 6.0])
+def test_the_rest_of_the_softmax(n, size):
+    """A(c + t) - A(c) - J(c) t with 60 digits at corners and other points of
+    the box, for logits near each other and for one that is far above. At small
+    sizes the bound is at most 4 times what the corners reach. (Not for two
+    classes: near p = 1/2 the two parts of the rest cancel, which the bound
+    does not use.)"""
+    for seed in range(8):
+        rng = np.random.default_rng([seed, n])
+        c = rng.normal(size=n) + 8.0 * (seed % 2) * (np.arange(n) == 1)
+        h = size * rng.uniform(0.0, 1.0, n)
+        x = _fractions(c)
+
+        def value(t):
+            z = [MP.mpf(v.numerator) / MP.mpf(v.denominator) for v in x + t]
+            top = max(z)
+            powers = [MP.exp(v - top) for v in z]
+            return np.array([p / sum(powers) for p in powers], dtype=object)
+        at_c = value(np.full(n, Fraction(0)))
+        ends = [value(_fractions(np.where(np.arange(n) == i, s, -s) * h)) for i in range(n) for s in (1.0, -1.0)]
+        al = np.array([[float(ends[2 * i + 1][i]) for i in range(n)]]) * (1 - 1e-15)
+        au = np.array([[float(ends[2 * i][i]) for i in range(n)]]) * (1 + 1e-15)
+        least, most = _softmax_rest(al, au, h[None])
+        reached = np.zeros(n)
+        for _ in range(40):
+            t = _fractions(h) * np.array([Fraction(int(v), 8) for v in (
+                rng.choice([-8, 8], n) if rng.random() < 0.7 else rng.integers(-8, 9, n))], dtype=object)
+            step = np.array([MP.mpf(v.numerator) / MP.mpf(v.denominator) for v in t], dtype=object)
+            rest = value(t) - at_c - at_c * (step - at_c @ step)
+            assert all(MP.mpf(p) <= v <= MP.mpf(q) for p, v, q in zip(least[0], rest, most[0]))
+            reached = np.maximum(reached, np.abs(rest.astype(float)))
+        if size <= 1e-2 and seed % 2 == 0 and n > 2:
+            assert np.all(0.5 * (most - least)[0] <= 4.0 * reached)
+
+
+@pytest.mark.parametrize("size", [1e-3, 0.1, 0.5, 1.5])
+def test_the_softmax_keeps_its_own_slope(size):
+    """y - J(c) x over the box: where the rule expands around c, the bounds are
+    those of the rest alone, and a slope other than J(c) leaves them."""
+    for seed in range(12):
+        rng = np.random.default_rng(seed)
+        c, h = rng.normal(size=6), size * rng.uniform(0.2, 1.0, 6)
+        box = ImplicitStar.from_box(c - h, c + h)
+        (out,) = _OPS["Softmax"][0](box, BAND)
+        p = np.exp(c.reshape(2, 3))
+        p = p / p.sum(axis=1, keepdims=True)
+        J = np.zeros((6, 6))
+        for g in range(2):
+            J[3 * g:3 * g + 3, 3 * g:3 * g + 3] = np.diag(p[g]) - np.outer(p[g], p[g])
+        if size == 1e-3:            # a slope that is off by the size of the box would hide in the rest
+            assert np.max(np.abs(out._step.terms[0][1].dense() - J)) < 1e-14
+        C = np.hstack([-J, np.eye(6)])
+        low, high = ImplicitStar.stacked([box, out]).function_bounds(C)
+        for t in np.vstack([rng.choice([0, 8], (16, 6)), rng.integers(0, 9, (6, 6))]):
+            x = [Fraction(a) + Fraction(int(w), 8) * (Fraction(b) - Fraction(a)) for a, b, w in zip(c - h, c + h, t)]
+            values = _fractions(C) @ np.array(x + _exact_y(_OPS["Softmax"][1], x), dtype=object)
+            assert all(Fraction(a) <= v <= Fraction(b) for a, v, b in zip(low, values, high))
+
+
+def test_the_slopes_of_the_softmax_at_a_point():
+    p = np.array([[0.2, 0.5, 0.3]])
+    M, D = _softmax_slopes(p, p)
+    exact = np.diag(p[0]) - np.outer(p[0], p[0])
+    assert np.all(np.abs(M[0] - exact) <= 1e-16) and np.max(D) <= 1e-16
 
 
 # --------------------------------------------------------------------------- #
@@ -387,7 +660,10 @@ def test_a_transformer(transformer, eps, monkeypatch):
     assert np.all(y >= low - 2e-5) and np.all(y <= high + 2e-5)
     (star,) = net.reach(Star.from_bounds(l.reshape(-1, 1), u.reshape(-1, 1)), method='approx', smooth_method='band')
     lo, hi = (np.ravel(end) for end in star.estimate_bounds())
-    assert np.all(low >= lo - 1e-9) and np.all(high <= hi + 1e-9)
+    # Not wider, up to 1e-5: another range of an entry gives it other lines, so this is no guarantee for each entry.
+    room = 1e-5 * (hi - lo)
+    assert np.all(low >= lo - room) and np.all(high <= hi + room)
     monkeypatch.setattr(implicit, "_CUT_TO_INTERVAL", False)
+    monkeypatch.setattr(implicit, "_JOINT_PRODUCTS", False)
     (plain,) = net.reach(ImplicitStar.from_box(l, u), method='approx')
     assert np.allclose(plain.ranges(), (lo, hi), rtol=1e-9, atol=1e-10)
