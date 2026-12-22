@@ -1100,6 +1100,8 @@ def test_lp_solver_reaches_every_lp_of_the_search(monkeypatch):
     import n2v.refine.bab as bab
 
     _gpu_engine_on_cpu_torch(monkeypatch)
+    # before the spies: it runs a reach of its own, with the default solver
+    net, lb, ub, S_in, spec, truth = _tau_instance(0, "near")
     seen = {}
 
     def spy(name):
@@ -1118,7 +1120,6 @@ def test_lp_solver_reaches_every_lp_of_the_search(monkeypatch):
         seen.setdefault("with_finite_predicate_box", []).append(lp_solver)
         return finite_box(self, lp_solver=lp_solver)
     monkeypatch.setattr(Star, "with_finite_predicate_box", finite_box_spy)
-    net, lb, ub, S_in, spec, truth = _tau_instance(0, "near")
     res = verify_refine(S_in, net, spec, FaithfulSelector(), lp_solver="highs-ds",
                         **CPU_CONFIG)
     assert res.status is truth, res
