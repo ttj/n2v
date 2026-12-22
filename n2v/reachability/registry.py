@@ -16,9 +16,10 @@ from typing import Callable, Dict, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
-from onnx2torch.node_converters.activations import OnnxSoftmaxV1V11
+from onnx2torch.node_converters.activations import OnnxErf, OnnxSoftmaxV1V11
 from onnx2torch.node_converters.binary_math_operations import OnnxBinaryMathOperation
 from onnx2torch.node_converters.cast import OnnxCast
+from onnx2torch.node_converters.clip import OnnxClip
 from onnx2torch.node_converters.concat import OnnxConcat
 from onnx2torch.node_converters.dropout import OnnxDropoutDynamic
 from onnx2torch.node_converters.flatten import OnnxFlatten
@@ -31,7 +32,7 @@ from onnx2torch.node_converters.global_average_pool import (
 )
 from onnx2torch.node_converters.matmul import OnnxMatMul
 from onnx2torch.node_converters.neg import OnnxNeg
-from onnx2torch.node_converters.pow import OnnxPow
+from onnx2torch.node_converters.pow import OnnxPow, OnnxSqrt
 from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes, OnnxReduceSumStaticAxes
 from onnx2torch.node_converters.reshape import OnnxReshape
 from onnx2torch.node_converters.resize import OnnxResize
@@ -124,6 +125,7 @@ from n2v.reachability.layers.cast import (
     cast_zono_exact,
 )
 from n2v.reachability.layers.ceil import ceil_box_approx, ceil_star_approx, ceil_zono_approx
+from n2v.reachability.layers.clip import clip_box_exact, clip_star_approx, clip_zono_approx
 from n2v.reachability.layers.concat import (
     concat_box_approx,
     concat_star_approx,
@@ -145,8 +147,10 @@ from n2v.reachability.layers.dropout import (
     dropout_star_exact,
     dropout_zono_exact,
 )
+from n2v.reachability.layers.erf import erf_box_approx, erf_star_approx, erf_zono_approx
 from n2v.reachability.layers.floor import floor_box_approx, floor_star_approx, floor_zono_approx
 from n2v.reachability.layers.gather import gather_box_exact, gather_star_exact, gather_zono_exact
+from n2v.reachability.layers.gelu import gelu_box_approx, gelu_star_approx, gelu_zono_approx
 from n2v.reachability.layers.identity import (
     identity_box_exact,
     identity_hexatope_exact,
@@ -187,9 +191,11 @@ from n2v.reachability.layers.reshape import (
     reshape_star_exact,
     reshape_zono_exact,
 )
+from n2v.reachability.layers.silu import silu_box_approx, silu_star_approx, silu_zono_approx
 from n2v.reachability.layers.sin import sin_box_exact, sin_star_approx, sin_zono_approx
 from n2v.reachability.layers.slice import slice_box_exact, slice_star_exact, slice_zono_exact
 from n2v.reachability.layers.split import split_box_exact, split_star_exact, split_zono_exact
+from n2v.reachability.layers.sqrt import sqrt_box_exact, sqrt_star_approx, sqrt_zono_approx
 from n2v.reachability.layers.squeeze import (
     squeeze_box_exact,
     squeeze_hexatope_exact,
@@ -258,6 +264,16 @@ def layer_word(layer: nn.Module) -> Optional[str]:
         return 'Sigmoid'
     if isinstance(layer, nn.Tanh):
         return 'Tanh'
+    if isinstance(layer, nn.GELU):
+        return 'GELU'
+    if isinstance(layer, nn.SiLU):
+        return 'SiLU'
+    if isinstance(layer, OnnxErf):
+        return 'Erf'
+    if isinstance(layer, OnnxSqrt):
+        return 'Sqrt'
+    if isinstance(layer, (OnnxClip, nn.Hardtanh)):          # nn.ReLU6 is a Hardtanh
+        return 'Clip'
     if isinstance(layer, OnnxFunction):
         function = getattr(layer, 'function', None)
         for known, word in _FUNCTION_WORDS:
@@ -367,6 +383,36 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
     ('Tanh', Zono, 'approx'): tanh_zono_approx,
     ('Tanh', ImageZono, 'approx'): tanh_zono_approx,
     ('Tanh', Box, 'exact'): tanh_box_exact,
+
+    ('GELU', Star, 'approx'): gelu_star_approx,
+    ('GELU', ImageStar, 'approx'): gelu_star_approx,
+    ('GELU', Zono, 'approx'): gelu_zono_approx,
+    ('GELU', ImageZono, 'approx'): gelu_zono_approx,
+    ('GELU', Box, 'approx'): gelu_box_approx,
+
+    ('SiLU', Star, 'approx'): silu_star_approx,
+    ('SiLU', ImageStar, 'approx'): silu_star_approx,
+    ('SiLU', Zono, 'approx'): silu_zono_approx,
+    ('SiLU', ImageZono, 'approx'): silu_zono_approx,
+    ('SiLU', Box, 'approx'): silu_box_approx,
+
+    ('Erf', Star, 'approx'): erf_star_approx,
+    ('Erf', ImageStar, 'approx'): erf_star_approx,
+    ('Erf', Zono, 'approx'): erf_zono_approx,
+    ('Erf', ImageZono, 'approx'): erf_zono_approx,
+    ('Erf', Box, 'approx'): erf_box_approx,
+
+    ('Sqrt', Star, 'approx'): sqrt_star_approx,
+    ('Sqrt', ImageStar, 'approx'): sqrt_star_approx,
+    ('Sqrt', Zono, 'approx'): sqrt_zono_approx,
+    ('Sqrt', ImageZono, 'approx'): sqrt_zono_approx,
+    ('Sqrt', Box, 'exact'): sqrt_box_exact,
+
+    ('Clip', Star, 'approx'): clip_star_approx,
+    ('Clip', ImageStar, 'approx'): clip_star_approx,
+    ('Clip', Zono, 'approx'): clip_zono_approx,
+    ('Clip', ImageZono, 'approx'): clip_zono_approx,
+    ('Clip', Box, 'exact'): clip_box_exact,
 
     ('Sin', Star, 'approx'): sin_star_approx,
     ('Sin', ImageStar, 'approx'): sin_star_approx,

@@ -33,15 +33,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from onnx import TensorProto, helper
+from onnx2torch.node_converters.activations import OnnxErf
 from onnx2torch.node_converters.binary_math_operations import (
     OnnxBinaryMathOperation)
 from onnx2torch.node_converters.cast import OnnxCast
+from onnx2torch.node_converters.clip import OnnxClip
 from onnx2torch.node_converters.concat import OnnxConcat
 from onnx2torch.node_converters.functions import OnnxFunction
 from onnx2torch.node_converters.gather import OnnxGather
 from onnx2torch.node_converters.matmul import OnnxMatMul
 from onnx2torch.node_converters.neg import OnnxNeg
-from onnx2torch.node_converters.pow import OnnxPow
+from onnx2torch.node_converters.pow import OnnxPow, OnnxSqrt
 from onnx2torch.node_converters.reduce import (OnnxReduceStaticAxes,
                                                OnnxReduceSumStaticAxes)
 from onnx2torch.node_converters.reshape import OnnxReshape
@@ -440,10 +442,10 @@ def _clip_cells():
 @pytest.mark.parametrize("variant,kind,method,route", _clip_cells())
 def test_onnx_clip_refuses_or_is_sound(tmp_path, variant, kind, method,
                                        route):
-    """ONNX Clip has no reach rule: ``load_onnx`` turns Clip(0, 6) into
+    """The rule for ONNX Clip has only the approx method: ``load_onnx`` turns Clip(0, 6) into
     ``nn.ReLU6`` and other bounds into ``OnnxClip`` (Clip with min 0 and no
     max becomes ``nn.ReLU`` and belongs to the ReLU cells). Catches a lane of
-    the dispatcher that answers a layer type it has no rule for (with the
+    the dispatcher that answers a cell it has no rule for (with the
     identity, or with the ReLU rule for ``nn.ReLU6``) and a converter that
     builds the wrong module from the bounds: the inputs lie on both sides of
     both bounds, so an answer that keeps a value the clip moves misses the
@@ -536,6 +538,11 @@ _SUPPORT = {
     "LeakyReLU":       "EA EA A  A  E  -  -",
     "Sigmoid":         "A  A  A  A  E  -  -",
     "Tanh":            "A  A  A  A  E  -  -",
+    "GELU":            "A  A  A  A  A  -  -",
+    "SiLU":            "A  A  A  A  A  -  -",
+    "Erf":             "A  A  A  A  A  -  -",
+    "Sqrt":            "A  A  A  A  E  -  -",
+    "Clip":            "A  A  A  A  E  -  -",
     "Sin":             "A  A  A  A  E  -  -",
     "Cos":             "A  A  A  A  E  -  -",
     "Softmax":         "A  -  A  -  A  -  -",
@@ -584,12 +591,14 @@ _TN = _TH * _TW * _TC
 _IMAGE_SETS = (ImageStar, ImageZono)
 
 
-def _table_set(set_class):
+def _table_set(set_class, word=None):
     """A set of the class over a box of 16 entries, 14 of them in
     [1/4, 3/4] and two in [-1/2, 3/4], so that a rule that splits makes few
-    pieces; an image set is a 2 x 4 image of 2 channels."""
+    pieces; for Sqrt, which refuses a negative number, all in [1/4, 3/4]. An
+    image set is a 2 x 4 image of 2 channels."""
     lo, hi = np.full(_TN, 0.25), np.full(_TN, 0.75)
-    lo[[3, 8]] = -0.5
+    if word != "Sqrt":
+        lo[[3, 8]] = -0.5
     if set_class in _IMAGE_SETS:
         shape = (_TH, _TW, _TC)
         return set_class.from_bounds(lo.reshape(shape), hi.reshape(shape),
@@ -650,6 +659,11 @@ def _table_layer(word, set_class):
         "LeakyReLU": lambda: nn.LeakyReLU(0.25),
         "Sigmoid": nn.Sigmoid,
         "Tanh": nn.Tanh,
+        "GELU": nn.GELU,
+        "SiLU": nn.SiLU,
+        "Erf": OnnxErf,
+        "Sqrt": OnnxSqrt,
+        "Clip": lambda: OnnxClip(-0.25, 0.5),
         "Softmax": lambda: nn.Softmax(dim=-1),
         "Conv2d": lambda: nn.Conv2d(_TC, 2, 3, padding=1),
         "Conv1d": lambda: nn.Conv1d(_TC, 2, 3, padding=1),
@@ -684,7 +698,7 @@ def _recorded_cells():
 
 def _reach_cell(word, set_class, method):
     layer, node = _table_layer(word, set_class)
-    input_set = _table_set(set_class)
+    input_set = _table_set(set_class, word)
     return input_set, reach_layer(layer, [input_set], method, node=node)
 
 
