@@ -102,6 +102,18 @@ A softmax, a normalization, a smooth activation and a product of two computed se
 
 How much this gains depends on the network and on the size of the input set. On one small random transformer layer, the band gave about 0.3 times the output width of the default for small input sets, and between 0.8 and 1.1 times for large ones. On small random networks of linear layers and one activation, with linear programs for the final bounds, it gave 0.8 to 1.0 times the width with Tanh and Sigmoid, and 1.0 to 1.2 times with GELU, where the default's rows follow the graph more closely. Where the result matters, run both.
 
+A star stores one column for each of its variables, and every one of these layers adds variables, so the memory of a run grows with the depth of the network. `n2v.sets.ImplicitStar` holds the same kind of set without the columns. It records the steps of the network and computes a bound by a pass from the output back to the input. Each bound includes the rounding errors of that pass. For a product of two sets it also uses the variables that both factors share, which gives smaller rests than the star's rule. Its input set is a box:
+
+```python
+from n2v.sets import ImplicitStar
+
+(output,) = n2v.reach(network, ImplicitStar.from_box(lb, ub), "approx")
+low, high = output.bounds()
+low, high = output.function_bounds(C)     # bounds of C y, one per row of C
+```
+
+An implicit star has no constraints. So there is no linear program, and a ReLU returns two parallel lines in place of the triangle. `n2v.verify` does not use it yet. It has rules for the layers of a transformer, not for convolution or pooling. `n2v.check_support` with `set_type=ImplicitStar` tells whether a network can be run.
+
 ## ReLU on the other set types
 
 Each set type has its own rule for ReLU. The rule names below are those that `n2v.check_support` reports.
