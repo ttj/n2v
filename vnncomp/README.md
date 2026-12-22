@@ -32,8 +32,9 @@ The first line of `RESULTS_FILE` is the result. For a `sat` the counterexample f
 ## How an instance is decided
 
 1. The search. A counterexample is searched in each input region with the method the benchmark's settings name. A candidate is replayed on the ONNX file with onnxruntime, and `sat` is written only when the replayed output is unsafe at zero tolerance. This is how the competition's checker judges a counterexample.
-2. The proof. The reach methods of the benchmark's settings run in order, and `unsat` is written when one of them proves every region. A region is proved over the box whose ends are rounded to the input type of the ONNX file, because the checker compares an input with the ends of the box in that type.
-3. Otherwise the result is `unknown`. A result that comes back after `TIMEOUT` is written as `timeout`.
+2. The splits. A network that is a chain of Linear and ReLU layers is decided by splits of its input box, with linear bounds of the network on each part (`verify_refine_input_crown`). This may take half of the time that is left, or a tenth of it when the network has more than 50 inputs. A counterexample is replayed as in step 1.
+3. The proof. The reach methods of the benchmark's settings run in order, and `unsat` is written when one of them proves every region. A region is proved over the box whose ends are rounded to the input type of the ONNX file, because the checker compares an input with the ends of the box in that type.
+4. Otherwise the result is `unknown`. A result that comes back after `TIMEOUT` is written as `timeout`.
 
 Three kinds of instance take a route of their own:
 
