@@ -112,13 +112,13 @@ def _matmul(x):
 
 def _one(word, layer, **node):
     def reach(star, options):
-        return RULES[(word, Star, 'approx')](layer, [star], NodeInputs(**node), options)
+        return RULES[(word, type(star), 'approx')](layer, [star], NodeInputs(**node), options)
     return reach
 
 
 def _two(word, left=_A, right=_B, **node):
     def reach(star, options):
-        return RULES[(word, Star, 'approx')](None, [star.affine_map(left)], NodeInputs(
+        return RULES[(word, type(star), 'approx')](None, [star.affine_map(left)], NodeInputs(
             operands=([star.affine_map(right)],), **node), options)
     return reach
 

@@ -112,7 +112,7 @@ class GroupedMap:
         rows: The entries of y of every group, of shape (B, S, p). No entry
             may be in two groups. None for the order b, s, i.
         columns: The entries of x of every group, of shape (B, S, q). An entry
-            may be in several groups. None for the order b, s, k.
+            may be in several groups, but once in each. None for the order b, s, k.
         copies: S, where neither rows nor columns is given.
         shape: The numbers of entries of y and of x, where the groups do not
             hold all of them.
@@ -135,6 +135,8 @@ class GroupedMap:
         self.shape = (self.rows.size, self.columns.size) if shape is None else tuple(shape)
         if np.unique(self.rows).size != self.rows.size:
             raise ValueError("an entry of the result is in two groups")
+        if q > 1 and np.any(np.diff(np.sort(self.columns, axis=2), axis=2) == 0):
+            raise ValueError("a group reads one entry twice")
         self._rows_natural = _is_natural(self.rows, self.shape[0])
         self._scatter = None if _is_natural(self.columns, self.shape[1]) else _Scatter(self.columns, self.shape[1])
         self.back_terms = p + (0 if self._scatter is None else self._scatter.copies - 1)
