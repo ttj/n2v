@@ -21,13 +21,15 @@ three are the chord.
 """
 
 from dataclasses import dataclass
-from typing import Callable, List, Protocol, Tuple, Union
+from typing import Callable, List, Optional, Protocol, Tuple, Union
 
 import numpy as np
 
 from n2v.errors import UnsupportedError
 from n2v.profiling import count
+from n2v.reachability.layers._band import curve_band, finite_ranges
 from n2v.reachability.layers._s_curve import _ranges
+from n2v.reachability.rule import RuleOptions
 from n2v.sets import Box, Star, Zono
 from n2v.sets._rounding import radius_after_scaling, widened
 from n2v.sets.image_star import ImageStar
@@ -191,8 +193,8 @@ def _distinct(slopes: List[np.ndarray], steepness: float, intercept) -> List[Lin
 # --------------------------------------------------------------------------- #
 # Star                                                                          #
 # --------------------------------------------------------------------------- #
-def curve_star(star: Union[Star, ImageStar], f: Function,
-               lp_solver: str) -> Union[Star, ImageStar]:
+def curve_star(star: Union[Star, ImageStar], f: Function, lp_solver: str,
+               options: Optional[RuleOptions] = None) -> Union[Star, ImageStar]:
     """The relaxation of f on one Star or ImageStar. An ImageStar comes back
     as an ImageStar of its shape.
 
@@ -220,11 +222,18 @@ def curve_star(star: Union[Star, ImageStar], f: Function,
     The input's rows and predicate variables come first in the result. A
     star of dimension 0 is returned over the same arrays. An empty star is
     not tested for emptiness.
+
+    With options.smooth_method 'band' and a SmoothFunction, an entry is the
+    chord of f plus a bound of the rest instead (_band.curve_band), where
+    every range is finite.
     """
+    flat = star.to_star() if isinstance(star, ImageStar) else star
+    band = options is not None and options.smooth_method == 'band' and isinstance(f, SmoothFunction)
+    ranges = finite_ranges(flat, options) if band and flat.dim else None
+    result = _relaxed_star(flat, f, lp_solver) if ranges is None else curve_band(flat, f, *ranges)
     if isinstance(star, ImageStar):
-        result = _relaxed_star(star.to_star(), f, lp_solver)
         return ImageStar._from_star(result, star.height, star.width, star.num_channels)
-    return _relaxed_star(star, f, lp_solver)
+    return result
 
 
 def _relaxed_star(I: Star, f: Function, lp_solver: str) -> Star:

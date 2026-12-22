@@ -1,0 +1,252 @@
+"""
+The band around an affine map: how the star rules enclose a smooth function
+of their inputs under smooth_method 'band'.
+
+Around the middle of the ranges of its inputs, a smooth function is an affine
+map of the inputs plus a rest that is of second order in the widths of the
+ranges. With R a bound of the rest over the ranges, the result is
+
+    y = W x + b + R e,    e in [-1, 1],
+
+one new predicate variable e per entry. The affine part stays over the
+variables of the inputs, so what ties two entries of y to each other and to
+the inputs is kept up to first order. The entry also lies in the interval
+[low, high] that the function has over the ranges alone. Where the interval
+estimate of the affine form leaves that interval, two rows cut it, and where
+R is no smaller than half the interval, the entry is a variable over the
+interval. So an entry is never wider than the interval, which is what the
+rules that return a box give.
+
+Elementwise function (curve_band)
+    Two parallel lines around the graph over [l, u], with the slope of the
+    chord.
+
+Product (entry_product_band, product_band)
+    With x in q -+ r and y in k -+ s,
+        x y = q y + k x - q k + (x - q) (y - k),
+    and the last term is at most r s in size. A matrix product adds the affine
+    parts and the rests over the contraction index.
+
+Softmax (softmax_band)
+    Along the segment from the middle c to a point s of the logit box, the
+    mean value theorem in integral form gives for each entry i of a group
+        A_i(s) = A_i(c) + sum_k J_ik (s_k - c_k)
+    with J_ik a mean of A_i ([i = k] - A_k) over the segment, which lies in the
+    box. Each A_i lies in its range over the box, which bounds J_ik by
+    [J-, J+]. The affine map uses the middle of these bounds, and the rest is
+    at most the sum of their half widths times the half widths of the logits.
+
+Floating point. Star.affine_map bounds the rounding of the affine part,
+together with the rounding radii of the inputs, in the radius of its result,
+and band_star adds that radius to R. Every other number here is computed with
+directed rounding or covered by a bound of its error, which goes into R too.
+"""
+
+from typing import Optional, Tuple
+
+import numpy as np
+
+from n2v.reachability.layers._join import over_one_system
+from n2v.reachability.rule import RuleOptions
+from n2v.sets import Star
+from n2v.sets._rounding import widened
+from n2v.utils.lpsolver import _bound_lp_solver, _outward_lp_ranges
+from n2v.utils.ns_certificate import _add_dir, _mul_dir, outward_center_radius
+
+# An entry whose interval is narrower than this gets no variable of its own:
+# it is its middle, with the half width in the rounding radius. A variable
+# this narrow is below what the LP solvers resolve.
+_NARROW = 1e-12
+
+
+def band_star(line: Star, error: np.ndarray, low: np.ndarray, high: np.ndarray) -> Star:
+    """The star of all y with low <= y <= high and |y - x| <= error, entry by
+    entry, for a point x of the set that `line` stands for.
+
+    An entry is the stored value of `line` plus a new variable in [-r, r],
+    with r the error plus the rounding radius of the entry. So the radius does
+    not travel on: an affine map adds up radii as if they were independent
+    of each other in the worst way, and over a few layers of a transformer
+    that grows without limit, while variables cancel. Two rows cut the entry
+    to [low, high] where its interval estimate leaves that interval. An entry
+    whose interval is no wider than _NARROW, or whose r is below that share of
+    it, gets no variable: the width goes to the rounding radius.
+
+    Args:
+        line: The affine part, one entry per entry of the result.
+        error: At least the distance of the exact value from the exact
+            affine part, entry by entry. An entry that is not finite is a
+            variable over [low, high] of its own.
+        low, high: Finite bounds of the exact value.
+    """
+    m, n = line.dim, line.num_generators
+    rest = _add_dir(np.asarray(error, dtype=np.float64).reshape(-1), line.rounding_radius.reshape(-1), 1.0)
+    middle, half = outward_center_radius(low, high)
+    point = half <= _NARROW
+    alone = ~point & ~(np.isfinite(rest) & (rest < half))
+    tied = ~point & ~alone
+    thin = tied & (rest <= _NARROW * half)
+    free = np.flatnonzero(alone | (tied & ~thin))
+    k = free.size
+    V = np.zeros((m, n + 1 + k))
+    V[tied, :n + 1] = line.V[tied]
+    V[~tied, 0] = middle[~tied]
+    V[free, n + 1 + np.arange(k)] = np.where(alone, half, rest)[free]
+    radius = np.where(point, half, np.where(thin, rest, 0.0))
+    lb = np.full(n, -np.inf) if line.predicate_lb is None else np.asarray(line.predicate_lb).reshape(-1)
+    ub = np.full(n, np.inf) if line.predicate_ub is None else np.asarray(line.predicate_ub).reshape(-1)
+    lb, ub = np.concatenate([lb, -np.ones(k)]).reshape(-1, 1), np.concatenate([ub, np.ones(k)]).reshape(-1, 1)
+    d = np.asarray(line.d, dtype=np.float64).reshape(-1, 1)
+    C = np.hstack([np.asarray(line.C, dtype=np.float64).reshape(d.size, n), np.zeros((d.size, k))])
+    star = Star._trusted(V, C, d, lb, ub, rounding_radius=radius)
+    least, most = (np.asarray(end).reshape(-1) for end in star._stored_estimate())
+    above = np.flatnonzero(tied & ~(most <= high))
+    below = np.flatnonzero(tied & ~(least >= low))
+    rows = np.vstack([V[above, 1:], -V[below, 1:]])
+    rhs = np.concatenate([_add_dir(_add_dir(high[above], -V[above, 0], 1.0), radius[above], 1.0),
+                          _add_dir(_add_dir(V[below, 0], -low[below], 1.0), radius[below], 1.0)])
+    return Star._trusted(V, np.vstack([C, rows]), np.vstack([d, rhs.reshape(-1, 1)]), lb, ub,
+                         rounding_radius=radius)
+
+
+def finite_ranges(star: Star, options: RuleOptions) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Bounds of the exact entries of a star, or None where one is not
+    finite: the interval estimate, with options.ranges 'lp' cut to a pair of
+    LPs per entry, padded outward."""
+    if options.ranges not in ('estimate', 'lp'):
+        raise ValueError(f"unknown ranges {options.ranges!r}: the band reads 'estimate' or 'lp'")
+    radius = star.rounding_radius
+    lo, hi = (np.asarray(end).reshape(-1) for end in widened(*star._stored_estimate(), radius))
+    if options.ranges == 'lp':
+        stored = star._stored_ranges(lp_solver=_bound_lp_solver(options.lp_solver))
+        l, u = (np.asarray(end).reshape(-1) for end in widened(*_outward_lp_ranges(*stored, star.V), radius))
+        lo, hi = np.maximum(lo, l), np.minimum(hi, u)
+    return (lo, hi) if np.all(np.isfinite(lo) & np.isfinite(hi)) else None
+
+
+def _stacked(sa: Star, sb: Star) -> Star:
+    """The entries of sa followed by those of sb, over one predicate system
+    (over_one_system)."""
+    a, b = over_one_system(sa, sb)
+    return Star._trusted(np.vstack([a.V, b.V]), a.C, a.d, a.predicate_lb, a.predicate_ub,
+                         rounding_radius=np.concatenate([a.rounding_radius.reshape(-1),
+                                                         b.rounding_radius.reshape(-1)]))
+
+
+def entry_product_band(sa: Star, sb: Star, ranges: Tuple[np.ndarray, ...], within=None) -> Star:
+    """The product of two stars of one dimension, entry by entry.
+
+    Args:
+        ranges: Finite bounds of the exact entries of sa (low, high) and of
+            sb (low, high).
+        within: Bounds of the exact products that the caller knows, or None.
+    """
+    a, b, c, d = (np.asarray(end, dtype=np.float64).reshape(-1) for end in ranges)
+    (q, r), (k, s) = outward_center_radius(a, b), outward_center_radius(c, d)
+    ends = [(a, c), (a, d), (b, c), (b, d)]
+    low = np.min([_mul_dir(x, y, -1.0) for x, y in ends], axis=0)
+    high = np.max([_mul_dir(x, y, 1.0) for x, y in ends], axis=0)
+    if within is not None:
+        low, high = np.maximum(low, within[0]), np.minimum(high, within[1])
+    constant, off = outward_center_radius(_mul_dir(q, k, -1.0), _mul_dir(q, k, 1.0))
+    line = _stacked(sa, sb).affine_map(np.hstack([np.diag(k), np.diag(q)]), -constant)
+    return band_star(line, _add_dir(_mul_dir(r, s, 1.0), off, 1.0), low, high)
+
+
+def curve_band(star: Star, f, lo: np.ndarray, hi: np.ndarray) -> Star:
+    """f of each entry of a star, for a _curve.SmoothFunction: the first line
+    below the graph and the first one above it have the slope of the chord.
+    lo, hi are finite bounds of the exact entries."""
+    lines = f.lines(lo, hi)
+    (slope, below, _), (other, above, _) = lines.lower[0], lines.upper[0]
+    if not np.array_equal(slope, other):
+        raise ValueError("the first two lines around the graph are not parallel")
+    middle, gap = outward_center_radius(below, above)
+    return band_star(star.affine_map(np.diag(slope), middle), gap, lines.low, lines.high)
+
+
+def _shifted(star: Star, c: np.ndarray) -> Star:
+    """The star of x - c. Each stored difference is off by at most 2**-53 of
+    its size, which the rounding radius takes."""
+    V = star.V.copy()
+    V[:, 0] = V[:, 0] - c
+    return Star._trusted(V, star.C, star.d, star.predicate_lb, star.predicate_ub, rounding_radius=_add_dir(
+        star.rounding_radius.reshape(-1), _mul_dir(np.abs(V[:, 0]), 2.0 ** -53, 1.0), 1.0))
+
+
+def _mean_value_band(star: Star, at: np.ndarray, M: np.ndarray, D: np.ndarray, c: np.ndarray,
+                     h: np.ndarray, value: Tuple[np.ndarray, np.ndarray], low: np.ndarray,
+                     high: np.ndarray) -> Star:
+    """The band of a function of each group of entries (the rows of `at`)
+    whose Jacobian lies in M -+ D over the box c -+ h, with `value` bounds of
+    the function at c."""
+    W = np.zeros((star.dim, star.dim))
+    W[at[:, :, None], at[:, None, :]] = M
+    middle, off = outward_center_radius(*(end.reshape(-1) for end in value))
+    steps = _mul_dir(D, h[at][:, None, :], 1.0)
+    total = np.zeros(at.shape)
+    for k in range(at.shape[1]):
+        total = _add_dir(total, steps[:, :, k], 1.0)
+    error = np.zeros(star.dim)
+    error[at] = total
+    return band_star(_shifted(star, c).affine_map(W, middle), _add_dir(error, off, 1.0), low.reshape(-1), high.reshape(-1))
+
+
+def product_band(sa: Star, sb: Star, left: Tuple[int, ...], right: Tuple[int, ...],
+                 ranges: Tuple[np.ndarray, ...], low: np.ndarray, high: np.ndarray,
+                 interval_product) -> Star:
+    """The matrix product of two stars of the tensor shapes left and right.
+
+    Args:
+        ranges: Finite bounds of the exact entries of sa (low, high) and of
+            sb (low, high).
+        low, high: The interval product over those ranges.
+        interval_product: Outward rounded product of two interval matrices.
+    """
+    q, r = outward_center_radius(ranges[0].reshape(left), ranges[1].reshape(left))
+    k, s = outward_center_radius(ranges[2].reshape(right), ranges[3].reshape(right))
+    batch = np.broadcast_shapes(left[:-2], right[:-2])
+    rows, inner, columns = left[-2], left[-1], right[-1]
+    full = batch + (rows, columns, inner)
+
+    def spread(of_left, of_right):
+        a = np.broadcast_to(of_left, batch + left[-2:])[..., :, None, :]
+        b = np.broadcast_to(of_right, batch + right[-2:]).swapaxes(-1, -2)[..., None, :, :]
+        return np.broadcast_to(a, full).reshape(-1), np.broadcast_to(b, full).reshape(-1)
+    at_left, at_right = spread(np.arange(sa.dim).reshape(left), np.arange(sb.dim).reshape(right))
+    middle_left, middle_right = spread(q, k)
+    out = np.repeat(np.arange(low.size), inner)
+    W = np.zeros((low.size, sa.dim + sb.dim))
+    W[out, at_left] = middle_right
+    W[out, sa.dim + at_right] = middle_left
+    constant, off = outward_center_radius(*(end.reshape(-1) for end in interval_product(q, q, k, k)))
+    error = _add_dir(interval_product(r, r, s, s)[1].reshape(-1), off, 1.0)
+    return band_star(_stacked(sa, sb).affine_map(W, -constant), error, low, high)
+
+
+def softmax_band(star: Star, shape: Tuple[int, ...], axis: int, lo: np.ndarray, hi: np.ndarray,
+                 low: np.ndarray, high: np.ndarray, softmax_bounds) -> Star:
+    """The softmax along `axis` of a star of logits of the tensor shape `shape`.
+
+    Args:
+        lo, hi: Finite bounds of the exact logits.
+        low, high: The bounds of the softmax over them.
+        softmax_bounds: Outward rounded bounds of the softmax of a logit box.
+    """
+    def groups(v):
+        return np.moveaxis(v.reshape(shape), axis, -1).reshape(-1, shape[axis])
+    at = groups(np.arange(star.dim))
+    c, h = outward_center_radius(lo, hi)
+    al, au = groups(low), groups(high)
+    size = shape[axis]
+    # Bounds of the Jacobian: -A_i A_k off the diagonal, A_i (1 - A_i) on it.
+    j_low = -_mul_dir(au[:, :, None], au[:, None, :], 1.0)
+    j_high = -_mul_dir(al[:, :, None], al[:, None, :], -1.0)
+    ends = (_mul_dir(al, _add_dir(1.0, -al, -1.0), -1.0), _mul_dir(au, _add_dir(1.0, -au, -1.0), -1.0))
+    tops = (_mul_dir(al, _add_dir(1.0, -al, 1.0), 1.0), _mul_dir(au, _add_dir(1.0, -au, 1.0), 1.0))
+    e = np.arange(size)
+    j_low[:, e, e] = np.maximum(np.minimum(*ends), 0.0)
+    j_high[:, e, e] = np.where((al <= 0.5) & (au >= 0.5), 0.25, np.maximum(*tops))
+    M, D = outward_center_radius(j_low, j_high)
+    value = softmax_bounds(c.reshape(shape), c.reshape(shape), axis=axis)
+    return _mean_value_band(star, at, M, D, c, h, value, low, high)

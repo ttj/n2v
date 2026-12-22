@@ -40,7 +40,7 @@ from n2v.probabilistic.flow.reach import FlowReachConfig, flow_reach
 from n2v.reachability.layers._layout import entry_count
 from n2v.reachability.layers.reshape import TensorReshape
 from n2v.reachability.registry import RULES, layer_word
-from n2v.reachability.rule import NodeInputs, RuleOptions, check_relaxation
+from n2v.reachability.rule import NodeInputs, RuleOptions, check_relaxation, check_smooth_method
 from n2v.results import LayerRecord, ProvenEmpty, ReachResult, RunRecord
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 # The fields of ReachConfig that are options of a run.
 _CONFIG_FIELDS = ('lp_solver', 'verbose', 'parallel', 'n_workers', 'relax_factor',
-                  'relax_method', 'solver', 'layer_methods', 'bounds_prepass')
+                  'relax_method', 'smooth_method', 'solver', 'layer_methods', 'bounds_prepass')
 # The layer words whose node has several operands: every argument of the call
 # is a list of sets or a constant of the graph.
 _OPERAND_WORDS = ('Add', 'Sub', 'Mul', 'Div', 'MatMul', 'Concat', 'Pow')
@@ -252,6 +252,15 @@ class ReachConfig:
             there, and refused with 'standard', which never reads it. A
             warning says so when the two options are given and no layer
             runs under 'approx'.
+        smooth_method: How the approximate rules of a star enclose smooth
+            functions. 'standard' (the default): each layer in its own way;
+            a product of two sets by MatMul and a Softmax return a box over
+            new variables. 'band': the affine map around the middle of the
+            input ranges plus a bound of the rest, for MatMul and Mul of two
+            sets, Softmax, LayerNorm, RMSNorm, Sigmoid, Tanh, GELU, SiLU, Erf
+            and Clip. It keeps what ties the outputs to the inputs, so it is much
+            tighter on attention blocks with a small input set, and it solves
+            no LP.
         solver: The range query with which the ReLU rule of a Hexatope or
             an Octatope decides the side of a neuron: None for the interval
             estimate, 'lp' for an LP per neuron.
@@ -286,6 +295,7 @@ class ReachConfig:
     n_workers: int = 1
     relax_factor: Optional[float] = None
     relax_method: str = 'standard'
+    smooth_method: str = 'standard'
     solver: Optional[str] = None
     layer_methods: Mapping[str, str] = field(default_factory=dict)
     bounds_prepass: str = 'none'
@@ -297,6 +307,7 @@ class ReachConfig:
                 f"got {self.method!r}"
             )
         check_relaxation(self.relax_method, self.relax_factor)
+        check_smooth_method(self.smooth_method)
         for key, value in dict(self.layer_methods).items():
             if not isinstance(key, str) or value not in ('exact', 'approx'):
                 raise ValueError(
@@ -438,6 +449,7 @@ def reach_pytorch_model(
             - n_workers: Number of parallel workers
             - relax_factor: Relaxation factor for approx methods
             - relax_method: Relaxation strategy
+            - smooth_method: 'standard' or 'band', see ReachConfig
 
             For 'conformal' and 'flow_matching': the fields of
             ConformalReachConfig or FlowReachConfig, as keywords or as one
@@ -1839,7 +1851,8 @@ def _layer_call_inputs(layer_kwargs: dict, shapes: Tuple = (),
                       feeds_image=feeds_image,
                       dtype=layer_kwargs.get('network_dtype'))
     options = RuleOptions(**{name: layer_kwargs[name] for name in (
-        'lp_solver', 'parallel', 'n_workers', 'relax_factor', 'relax_method', 'solver', 'verbose',
+        'lp_solver', 'parallel', 'n_workers', 'relax_factor', 'relax_method', 'smooth_method',
+        'solver', 'verbose',
     ) if name in layer_kwargs})
     return node, options
 

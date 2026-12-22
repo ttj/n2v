@@ -30,6 +30,14 @@ Star
     Where the rounding of the mean can reach eps (entries beyond about 1e4),
     the result is a star of the ranges alone.
 
+Star under smooth_method 'band'
+    Three bands (_band.py), with x the numerator c in x_i in q_i -+ h_i:
+    x_i^2 = 2 q_i x_i - q_i^2 + (x_i - q_i)^2, where the last term lies in
+    [0, h_i^2], gives m = mean(x^2) + eps; the chord of 1 / sqrt(m) and the
+    parallel line below it give 1 / s; and the product of x_i and 1 / s gives
+    y_i, cut to the range above. An input without finite ranges falls back to
+    the rows above.
+
 Zono
     With m the middle of the range of 1 / s, y = m c + (1 / s - m) c: the
     generators of c times m, and a generator per entry for the rest. An entry
@@ -53,7 +61,8 @@ from n2v.config import resolve_lp_solver
 from n2v.errors import ModelError, UnsupportedError
 from n2v.nn.layer_ops._profiling import record_layer_neurons
 from n2v.nn.layer_ops.pow_reach import _pow_single_star
-from n2v.reachability.layers._curve import _tight_ranges, curve_star
+from n2v.reachability.layers._band import band_star, curve_band, entry_product_band, finite_ranges
+from n2v.reachability.layers._curve import SmoothFunction, _tight_ranges, curve_star
 from n2v.reachability.layers._layout import image_index_tensor
 from n2v.reachability.layers._mccormick import mccormick_quotient
 from n2v.reachability.layers._scale_shift import scale_shift
@@ -64,7 +73,8 @@ from n2v.sets._rounding import widened
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.utils.lpsolver import _outward_lp_ranges
-from n2v.utils.ns_certificate import _add_dir, _div_dir, _mul_dir, outward_center_radius
+from n2v.utils.ns_certificate import (_add_dir, _div_dir, _mul_dir, outward_center_radius,
+                                      rounded_sum_error)
 
 
 @dataclass(frozen=True)
@@ -216,6 +226,70 @@ def _over_system_of(star: Star, longer: Star) -> Star:
     V = np.hstack([star.V, np.zeros((star.dim, longer.num_generators - n))])
     return Star._trusted(V, longer.C, longer.d, longer.predicate_lb, longer.predicate_ub,
                          rounding_radius=star.rounding_radius)
+
+
+def _root_enclosure(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Bounds of 1 / sqrt(x) at positive points."""
+    root = np.sqrt(x)
+    return (_div_dir(1.0, np.nextafter(root, np.inf), -1.0), _div_dir(1.0, np.nextafter(root, 0.0), 1.0))
+
+
+# 1 / sqrt(x) for x > 0. Its second derivative 3/4 x^(-5/2) falls. The entry
+# `steepness` is read only for a set with a rounding radius, which the band
+# carries itself, so it is not used here.
+_INVERSE_ROOT = SmoothFunction(
+    value=lambda x: 1.0 / np.sqrt(x), enclosure=_root_enclosure,
+    curvature=lambda p, q: 0.75 / (p * p * np.sqrt(p)), steepness=np.inf, low=0.0, high=np.inf)
+
+
+def _quotient_band(star: Star, norm: _Norm, options: RuleOptions) -> Star:
+    """See the module docstring, "Star under smooth_method 'band'"."""
+    size, groups = norm.size, star.dim // norm.size
+    x = star.affine_map(_centering(groups, size)) if norm.centered else star
+    ranges = finite_ranges(x, options)
+    if ranges is None:
+        return _quotient_star(star, norm, resolve_lp_solver(options.lp_solver))
+    lo, hi = ranges
+    a, b = lo.reshape(groups, size), hi.reshape(groups, size)
+    low, high = (end.reshape(-1) for end in _quotient_range(a, b, norm))
+    root = _root_range(a, b, norm)
+    m_low, m_high = _mul_dir(root[0], root[0], -1.0), _mul_dir(root[1], root[1], 1.0)
+    if not (np.all(m_low > 0.0) and np.all(np.isfinite(m_high))):
+        return Star.fresh_from_bounds(low.reshape(-1, 1), high.reshape(-1, 1))
+    c, h = (v.reshape(groups, size) for v in outward_center_radius(lo, hi))
+    each = np.repeat(np.arange(groups), size)
+    slopes = 2.0 * c / size
+    W = np.zeros((groups, star.dim))
+    W[each, np.arange(star.dim)] = slopes.reshape(-1)
+    # m = sum_i (2 c_i / size) x_i + t, with t between these two ends.
+    squares, spread = np.sum(c * c, axis=1), np.sum(h * h, axis=1)
+    off = rounded_sum_error(squares, size, size)
+    least = _add_dir(_div_dir(-_add_dir(squares, off, 1.0), size, -1.0), norm.eps[0], -1.0)
+    most = _add_dir(_div_dir(_add_dir(spread, rounded_sum_error(spread, size, size), 1.0), size, 1.0),
+                    _add_dir(_div_dir(-_add_dir(squares, -off, -1.0), size, 1.0), norm.eps[1], 1.0), 1.0)
+    middle, error = outward_center_radius(least, most)
+    # A stored slope is off by less than its spacing, and |x_i| <= |c_i| + h_i.
+    for i in range(size):
+        error = _add_dir(error, _mul_dir(np.spacing(np.abs(slopes[:, i])), _add_dir(
+            np.abs(c[:, i]), h[:, i], 1.0), 1.0), 1.0)
+    mean = band_star(x.affine_map(W, middle), error, m_low, m_high)
+    # Both stars below have finite variables, as x has, so finite ranges.
+    l, u = finite_ranges(mean, options)
+    inverse = curve_band(mean, _INVERSE_ROOT, np.maximum(l, m_low), np.minimum(u, m_high))
+    t_low, t_high = finite_ranges(inverse, options)
+    t_low = np.maximum(t_low, _div_dir(1.0, root[1], -1.0))
+    t_high = np.minimum(t_high, _div_dir(1.0, root[0], 1.0))
+    factor = Star._trusted(inverse.V[each], inverse.C, inverse.d, inverse.predicate_lb, inverse.predicate_ub,
+                           rounding_radius=inverse.rounding_radius.reshape(-1)[each])
+    return entry_product_band(_over_system_of(x, factor), factor, (lo, hi, t_low[each], t_high[each]), (low, high))
+
+
+def _star_quotient(options: RuleOptions):
+    """The rule of the quotient on a Star that the options name."""
+    if options.smooth_method == 'band':
+        return lambda star, norm: _quotient_band(star, norm, options)
+    lp_solver = resolve_lp_solver(options.lp_solver)
+    return lambda star, norm: _quotient_star(star, norm, lp_solver)
 
 
 def _quotient_zono(zono: Zono, norm: _Norm) -> Zono:
@@ -375,8 +449,9 @@ def layer_norm_star_approx(layer, sets: List[Star], node: NodeInputs, options: R
         sets: The input Stars; an ImageStar comes back as an ImageStar.
         node: The tracked shape, the type of the network, and the scale and
             bias of an ONNX LayerNormalization.
-        options: Only `lp_solver` is read: the solver of the LPs that give
-            the ranges, None for the solver of the settings.
+        options: Reads `lp_solver`, the solver of the LPs that give the
+            ranges, None for the solver of the settings, and `smooth_method`
+            and `ranges` (module docstring).
 
     Returns:
         One set per input set. The variables and rows of the input come
@@ -386,8 +461,7 @@ def layer_norm_star_approx(layer, sets: List[Star], node: NodeInputs, options: R
         UnsupportedError: A computed scale or bias, or eps = 0.
         ModelError: The normalized axes do not fit the tensor.
     """
-    lp_solver = resolve_lp_solver(options.lp_solver)
-    return _layer_norm(layer, sets, node, lambda s, norm: _quotient_star(s, norm, lp_solver))
+    return _layer_norm(layer, sets, node, _star_quotient(options))
 
 
 def layer_norm_zono_approx(layer, sets: List[Zono], node: NodeInputs, options: RuleOptions) -> List[Zono]:
@@ -412,7 +486,7 @@ def rms_norm_star_approx(layer, sets: List[Star], node: NodeInputs, options: Rul
         sets: The input Stars; an ImageStar comes back as an ImageStar.
         node: The tracked shape, which a flat set needs, and the type of the
             network.
-        options: Only `lp_solver` is read, as in layer_norm_star_approx.
+        options: Read as in layer_norm_star_approx.
 
     Returns:
         One set per input set. The variables and rows of the input come
@@ -422,8 +496,7 @@ def rms_norm_star_approx(layer, sets: List[Star], node: NodeInputs, options: Rul
         UnsupportedError: A flat set without a tracked shape, or eps = 0.
         ModelError: The tracked shape does not fit the set.
     """
-    lp_solver = resolve_lp_solver(options.lp_solver)
-    return _rms_norm(layer, sets, node, lambda s, norm: _quotient_star(s, norm, lp_solver))
+    return _rms_norm(layer, sets, node, _star_quotient(options))
 
 
 def rms_norm_zono_approx(layer, sets: List[Zono], node: NodeInputs, options: RuleOptions) -> List[Zono]:

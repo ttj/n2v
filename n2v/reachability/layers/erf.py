@@ -51,7 +51,8 @@ def erf_star_approx(layer, sets: List[Star], node: NodeInputs, options: RuleOpti
         layer: Not read: Erf has no parameter.
         sets: The input Stars; an ImageStar comes back as an ImageStar.
         node: Not read.
-        options: Only `lp_solver` is read: the solver of the LPs that give
+        options: `smooth_method` and, with 'band', `ranges` are read as in
+            _band.py. `lp_solver` is the solver of the LPs that give
             the range of each entry, None for the solver of the settings.
 
     Returns:
@@ -60,7 +61,7 @@ def erf_star_approx(layer, sets: List[Star], node: NodeInputs, options: RuleOpti
     f = ERF
     lp_solver = resolve_lp_solver(options.lp_solver)
     record_layer_neurons(sets)
-    return [curve_star(star, f, lp_solver) for star in sets]
+    return [curve_star(star, f, lp_solver, options) for star in sets]
 
 
 def erf_zono_approx(layer, sets: List[Zono], node: NodeInputs, options: RuleOptions) -> List[Zono]:

@@ -37,6 +37,8 @@ from typing import List, Sequence, Tuple
 import numpy as np
 
 from n2v.errors import UnsupportedError
+from n2v.reachability.layers._band import product_band
+from n2v.reachability.layers._scale_shift import scale_shift
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, Star, Zono
 from n2v.sets._rounding import widened
@@ -499,17 +501,27 @@ def matmul_star_approx(
             star's variables, or 'lp', one pair of LPs per entry, padded
             outward. Reads `lp_solver` for those LPs as it is given (None for
             the solver of the settings); a solver that is not a HiGHS variant
-            is replaced by HiGHS. Ignores the other fields.
+            is replaced by HiGHS. Reads `smooth_method`: with 'band' the
+            result is the affine part of the product around the middle of
+            the ranges plus a bound of the rest (_band.product_band), over
+            the variables of both operands and new ones, in place of the
+            box. Operands with equal predicate systems are then read as sets
+            over the same variables (_join.same_predicate_system), so two
+            unrelated sets that look alike must not be passed. In a graph
+            the tags of the new variables rule that out. Ignores the other
+            fields.
 
     Returns:
-        One Star over new predicate variables per pair of operands.
+        One Star per pair of operands, over new predicate variables unless
+        `smooth_method` is 'band'.
 
     Raises:
         UnsupportedError: a set of either list is not of the class Star
             itself (another family, an ImageStar, a subclass, a
             probabilistic set).
-        NotImplementedError: mode 'mccormick', a product that keeps the
-            variables of the operands, which has no rule yet.
+        NotImplementedError: mode 'mccormick', a product by McCormick rows,
+            which has no rule. `smooth_method` 'band' keeps the variables of
+            the operands.
         ValueError: any other mode, or any other word in `ranges`; operand
             lists of different lengths; a shape whose entries are not the
             set's or that has fewer than two axes; an entry of an operand
@@ -540,5 +552,12 @@ def matmul_star_approx(
         _require_finite_product(
             "matmul_star_approx", pair, (ll, lu), (rl, ru), cl, cu,
             "; give the star a finite predicate box first (Star.with_finite_predicate_box)")
-        out.append(Star.fresh_from_bounds(cl, cu))
+        if options.smooth_method != 'band':
+            out.append(Star.fresh_from_bounds(cl, cu))
+            continue
+        low, high = _concretize_bounds(ll, lu, rl, ru, ls, rs, 1.0)
+        product = product_band(ls_star, rs_star, ls, rs, (ll, lu, rl, ru), low.reshape(-1),
+                               high.reshape(-1), _interval_matmul)
+        out.append(product if scale == 1.0 else scale_shift(
+            product, np.full(product.dim, float(scale)), np.zeros(product.dim)))
     return out

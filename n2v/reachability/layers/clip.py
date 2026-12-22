@@ -3,7 +3,9 @@ Clip, min(max(x, a), b) with constant bounds a <= b, either of which may be
 missing. OLMo 0724 clips queries, keys and values with it.
 
 Clip is piecewise linear, with a kink at a and at b. The rules are those of
-_curve.py with no curvature, so a line through the knots is exact.
+_curve.py with no curvature, so a line through the knots is exact. Under
+smooth_method 'band' (_band.py) an entry whose range has no kink inside is
+mapped by the one line that Clip is there, without a new variable.
 """
 
 from typing import List
@@ -43,8 +45,9 @@ def clip_star_approx(layer, sets: List[Star], node: NodeInputs, options: RuleOpt
         layer: The Clip module; its two bounds are read.
         sets: The input Stars; an ImageStar comes back as an ImageStar.
         node: Not read.
-        options: Only `lp_solver` is read: the solver of the LPs that give
-            the range of each entry, None for the solver of the settings.
+        options: `lp_solver` is the solver of the LPs that give the range of
+            each entry, None for the solver of the settings. `smooth_method`
+            and, with 'band', `ranges` are read as in _band.py.
 
     Returns:
         One set per input set, in order.
@@ -52,7 +55,7 @@ def clip_star_approx(layer, sets: List[Star], node: NodeInputs, options: RuleOpt
     f = _function(layer)
     lp_solver = resolve_lp_solver(options.lp_solver)
     record_layer_neurons(sets)
-    return [curve_star(star, f, lp_solver) for star in sets]
+    return [curve_star(star, f, lp_solver, options) for star in sets]
 
 
 def clip_zono_approx(layer, sets: List[Zono], node: NodeInputs, options: RuleOptions) -> List[Zono]:
