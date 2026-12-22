@@ -33,6 +33,7 @@ from onnx2torch.node_converters.global_average_pool import (
 from onnx2torch.node_converters.matmul import OnnxMatMul
 from onnx2torch.node_converters.neg import OnnxNeg
 from onnx2torch.node_converters.pow import OnnxPow, OnnxSqrt
+from onnx2torch.node_converters.layer_norm import OnnxLayerNorm
 from onnx2torch.node_converters.reciprocal import OnnxReciprocal
 from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes, OnnxReduceSumStaticAxes
 from onnx2torch.node_converters.reshape import OnnxReshape
@@ -175,6 +176,11 @@ from n2v.reachability.layers.neg import (
     neg_star_exact,
     neg_zono_exact,
 )
+from n2v.reachability.layers.layer_norm import (
+    layer_norm_box_approx,
+    layer_norm_star_approx,
+    layer_norm_zono_approx,
+)
 from n2v.reachability.layers.reciprocal import (
     reciprocal_box_exact,
     reciprocal_star_approx,
@@ -281,6 +287,8 @@ def layer_word(layer: nn.Module) -> Optional[str]:
         return 'Sqrt'
     if isinstance(layer, OnnxReciprocal):
         return 'Reciprocal'
+    if isinstance(layer, (nn.LayerNorm, OnnxLayerNorm)):
+        return 'LayerNorm'
     if isinstance(layer, (OnnxClip, nn.Hardtanh)):          # nn.ReLU6 is a Hardtanh
         return 'Clip'
     if isinstance(layer, OnnxFunction):
@@ -416,6 +424,10 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
     ('Sqrt', Zono, 'approx'): sqrt_zono_approx,
     ('Sqrt', ImageZono, 'approx'): sqrt_zono_approx,
     ('Sqrt', Box, 'exact'): sqrt_box_exact,
+
+    ('LayerNorm', Star, 'approx'): layer_norm_star_approx,
+    ('LayerNorm', Zono, 'approx'): layer_norm_zono_approx,
+    ('LayerNorm', Box, 'approx'): layer_norm_box_approx,
 
     ('Reciprocal', Star, 'approx'): reciprocal_star_approx,
     ('Reciprocal', ImageStar, 'approx'): reciprocal_star_approx,
