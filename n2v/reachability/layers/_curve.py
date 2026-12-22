@@ -270,11 +270,12 @@ def _relaxed_star(I: Star, f: Function, lp_solver: str) -> Star:
                          rounding_radius=out_radius)
 
 
-def _tight_ranges(I: Star, lp_solver: str) -> Tuple[np.ndarray, np.ndarray]:
+def _tight_ranges(I: Star, lp_solver: str, stored=None) -> Tuple[np.ndarray, np.ndarray]:
     """The ranges of _s_curve._ranges, cut to the interval bounds over the
     predicate box. Both hold every exact input. The pad of an LP optimum moves
-    a bound of 0 below 0, which the interval bound does not."""
-    l, u = _ranges(I, lp_solver)
+    a bound of 0 below 0, which the interval bound does not. `stored` are the
+    padded LP ranges of the stored star, for a caller that has them."""
+    l, u = _ranges(I, lp_solver) if stored is None else widened(*stored, I.rounding_radius)
     low, high = widened(*I._stored_estimate(), I.rounding_radius)
     return np.maximum(l, low), np.minimum(u, high)
 

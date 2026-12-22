@@ -310,6 +310,77 @@ def _report_undecided(monkeypatch, presolve_off_too=False):
     monkeypatch.setattr(lpsolver, "_new_highs", new_highs)
 
 
+def _dense_polytope():
+    """40 random rows around the origin in 12 variables: presolve leaves
+    work for the simplex."""
+    rng = np.random.default_rng(0)
+    return (rng.normal(size=(40, 12)), np.ones(40), np.full(12, -5.0),
+            np.full(12, 5.0), list(rng.normal(size=(30, 12))))
+
+
+@pytest.mark.skipif(not _HAS_HIGHSPY, reason="highspy not installed")
+class TestHighspyIterationLimit:
+    """With presolve on, the simplex of HiGHS can cycle without end (see
+    _iteration_limit). A solve that reaches the limit is undecided, never a
+    bound, and is re-solved with presolve off."""
+
+    def test_a_solve_at_the_limit_is_solved_again(self, monkeypatch):
+        import n2v.utils.lpsolver as lpsolver
+        A, b, lb, ub, objectives = _dense_polytope()
+        flags = [k % 2 == 0 for k in range(len(objectives))]
+        expected = solve_lp_batch(objectives, A, b, lb, ub, flags, lp_solver='highs')
+        monkeypatch.setattr(lpsolver, "_iteration_limit",
+                            lambda rows, n, presolve: 1 if presolve else 10_000)
+        _, _, status, info = lpsolver._solve_highs_once(
+            objectives[0], A, b, lb, ub, True, presolve=True)
+        assert status == 'failed' and 'kIterationLimit' in str(info)
+        models = []
+        real = lpsolver._highs_model
+        monkeypatch.setattr(lpsolver, "_highs_model", lambda n, system, presolve=True: (
+            models.append(presolve), real(n, system, presolve=presolve))[1])
+        found = solve_lp_batch(objectives, A, b, lb, ub, flags, lp_solver='highs')
+        np.testing.assert_allclose(found, expected, atol=1e-9)
+        assert models == [True, False]      # one change, for the rest of the batch
+        _, fval, status, info = solve_lp(objectives[0], A, b, lb=lb, ub=ub,
+                                         lp_solver='highs', minimize=True)
+        assert status == 'optimal' and info['solver'] == 'highspy-nopresolve'
+        assert fval == pytest.approx(expected[0], abs=1e-9)
+
+    def test_an_lp_at_both_limits_has_no_optimum(self, monkeypatch):
+        """The ranges of a star are then its interval bounds, which hold the
+        LP ranges. Catches the value of an unfinished solve taken as a
+        bound."""
+        import n2v.utils.lpsolver as lpsolver
+        from n2v.sets import Star
+        A, b, lb, ub, objectives = _dense_polytope()
+        star = Star(np.hstack([np.zeros((30, 1)), np.array(objectives)]), A, b.reshape(-1, 1),
+                    lb.reshape(-1, 1), ub.reshape(-1, 1))
+        lo, hi = star._stored_ranges(parallel=False)
+        monkeypatch.setattr(lpsolver, "_iteration_limit", lambda rows, n, presolve: 1)
+        assert solve_lp_batch(objectives, A, b, lb, ub, [True] * 30,
+                              lp_solver='highs') == [None] * 30
+        _, fval, status, _ = solve_lp(objectives[0], A, b, lb=lb, ub=ub,
+                                      lp_solver='highs', minimize=True)
+        assert status == 'failed' and fval is None
+        for parallel in (False, True):
+            low, high = star._stored_ranges(parallel=parallel)
+            np.testing.assert_allclose(high, 5.0 * np.abs(objectives).sum(axis=1))
+            assert np.all(low <= lo) and np.all(high >= hi)
+
+    def test_the_limit_is_one_of_each_solve(self, monkeypatch):
+        """30 objectives on one model take more iterations together than the
+        limit. Catches a limit that counts over the batch."""
+        import n2v.utils.lpsolver as lpsolver
+        A, b, lb, ub, objectives = _dense_polytope()
+        monkeypatch.setattr(lpsolver, "_iteration_limit", lambda rows, n, presolve: 60)
+        models = []
+        real = lpsolver._highs_model
+        monkeypatch.setattr(lpsolver, "_highs_model", lambda n, system, presolve=True: (
+            models.append(presolve), real(n, system, presolve=presolve))[1])
+        found = solve_lp_batch(objectives, A, b, lb, ub, [True] * 30, lp_solver='highs')
+        assert models == [True] and None not in found
+
+
 @pytest.mark.skipif(not _HAS_HIGHSPY, reason="highspy not installed")
 class TestHighspyUndecidedRetry:
     """An LP the presolve-on HiGHS model leaves undecided is re-solved with

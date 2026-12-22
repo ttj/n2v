@@ -991,18 +991,22 @@ class Star(ReachableSet):
         return lb, ub
 
     def _stored_optima_threaded(self, lp_solver: str, n_workers: int) -> List[Optional[float]]:
-        """The minimum and the maximum of every entry (_stored_optima), one
-        task per entry on a thread pool (an LP solve releases the
-        interpreter lock). An entry whose solve raises has no optimum."""
-        def both_sides(i):
+        """The minimum and the maximum of every entry (_stored_optima) on a
+        thread pool (an LP solve releases the interpreter lock). A task is a
+        run of entries, which share one model of the rows: two tasks per
+        thread, so that a thread that is done early takes over work. An
+        entry whose solve raises has no optimum."""
+        def both_sides(entries):
             try:
-                return self._stored_optima([i, i], [True, False], lp_solver)
+                return self._stored_optima(np.repeat(entries, 2), [True, False] * len(entries), lp_solver)
             except Exception:
-                return [None, None]
+                if len(entries) == 1:
+                    return [None, None]
+                return [value for i in entries for value in both_sides([i])]
 
+        tasks = np.array_split(np.arange(self.dim), min(self.dim, 2 * n_workers))
         with ThreadPoolExecutor(max_workers=n_workers) as executor:
-            pairs = list(executor.map(both_sides, range(self.dim)))
-        return [value for pair in pairs for value in pair]
+            return [value for values in executor.map(both_sides, tasks) for value in values]
 
     def _stored_estimate(self, rows=None) -> Tuple[np.ndarray, np.ndarray]:
         """
