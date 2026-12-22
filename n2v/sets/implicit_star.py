@@ -26,7 +26,7 @@ Bounds
 Rounding
     The pass computes with float64 numbers. Say it holds the coefficients g of
     step k, and g' is the computed value of g W. Then g W = g' + d with |d| <=
-    gamma (|g| |W|) (_structured_maps), and
+    gamma (|g| |W|) (structured_maps), and
 
         (g W) x_j = g' x_j + d x_j,     |d x_j| <= |g| (gamma |W| m_j),
 
@@ -41,6 +41,30 @@ Rounding
     like the coefficients of the network do, carry it to the output. A pass on
     absolute values alone would multiply the matrices |W| of all layers instead,
     which grows with the depth like a product of norms.
+
+Products
+    A product of two entries is (x - q) (y - k) plus terms that are linear in x
+    and y. product_rest bounds the first part, summed over the terms of a matrix
+    product, by more than the ranges |x - q| <= r and |y - k| <= s alone:
+
+    Sum and difference. A pass from x / r and y / s at once gives the
+    coefficients a and b of both on every e. So (x - q) / r = a e and
+    (y - k) / s = b e, and
+        4 (a e) (b e) = ((a + b) e)^2 - ((a - b) e)^2
+    lies between -|a - b|^2 and |a + b|^2 in the norm |v| = sum_n |v_n|. That
+    is r s where a and b share no variable, about half of it for a and b with
+    many shared variables and no relation, and for x = y it shows that a
+    square is not negative.
+
+    Ellipsoids. For the vector of the K left factors of a sum, with the
+    columns m_n of coefficients on e_n, and any weights w_n > 0,
+        |u sum_n m_n e_n|^2 <= (sum_n w_n) sum_n (u m_n)^2 / w_n = u S u
+    for every u (Cauchy-Schwarz). With T for the right factors, the sum of the K
+    products is at most sqrt(trace(S T)) in size. For vectors whose entries are
+    hardly related it grows like sqrt(K) where the sum of r s grows like K.
+
+    What rounding costs a row of a pass, and the distance of the middle of the
+    pass from q, is a number of its own per entry and is added at the end.
 """
 
 import itertools
@@ -48,7 +72,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from n2v.sets._structured_maps import DiagonalMap, GroupedMap, SelectMap, identity
+from n2v.sets.structured_maps import DiagonalMap, GroupedMap, SelectMap, identity
 from n2v.sets.base import affine_operands, float64_copy, refuse_unordered_bounds
 from n2v.utils.ns_certificate import _U, _add_dir, _gamma, _mul_dir, outward_center_radius
 
@@ -61,6 +85,12 @@ _BATCH_BYTES = 1 << 27
 # Whether the bounds of a step are cut to the interval that its rule proved.
 # The interval estimate of a Star is not, so tests that compare turn it off.
 _CUT_TO_INTERVAL = True
+# Whether a product uses what ties its factors (product_rest). The band of a
+# Star uses the ranges only, so tests that compare turn it off.
+_JOINT_PRODUCTS = True
+# product_rest takes ellipsoids for sums of at least, and sums and differences
+# for sums of at most this many products.
+_ELLIPSOID_FROM, _PAIRS_UP_TO = 8, 32
 
 _numbers = itertools.count()
 
@@ -84,8 +114,8 @@ class _Step:
             constant + error e alone. None where all count.
         constant: b_k.
         error: r_k as the rule gave it.
-        width: At least r_k plus the rounding that going back through this
-            step costs.
+        lost: What the rounding of going back through this step costs.
+        width: At least r_k plus that.
         size: At least the size of the exact value of every entry.
         low, high: Proved bounds of the exact values; infinite where the rule
             gave none.
@@ -121,43 +151,203 @@ class _Step:
             if W.back_terms:
                 lost = _add_dir(lost, _raised(_gamma(W.back_terms) * part, 1), 1.0)
                 self.floor += 2.0 * _FLOOR * float(np.sum(source.size))
+        self.lost = lost
         self.width = _add_dir(self.error, lost, 1.0)
         self.size = np.minimum(size, np.maximum(np.abs(self.low), np.abs(self.high)))
         if not (np.all(np.isfinite(self.size)) and np.all(np.isfinite(self.width))):
             raise ValueError("a step of an implicit star has an entry without a finite bound")
 
 
+def _go_back(seeds: Sequence[Tuple[_Step, np.ndarray]], visit) -> Tuple[np.ndarray, np.ndarray, float, int]:
+    """Goes back from the functions sum_i G_i x_i, one per row, to the input
+    box. `seeds` holds the steps x_i with their coefficients G_i. visit(step, g)
+    is called for every step with its coefficients.
+
+    Returns:
+        center: The computed sum of the g b.
+        lost: Per row, the rounding of the sums of coefficients and centers.
+        floor: What underflow costs at most.
+        terms: A number of roundings for _raised that covers a sum which adds
+            |g| v over the entries of each step and then over the steps, and
+            after that a few terms.
+    """
+    rows = seeds[0][1].shape[0]
+    center, lost = np.zeros(rows), np.zeros(rows)
+    floor, visited, longest = _FLOOR, 0, 0
+    waiting = {}
+    for step, G in seeds:
+        waiting[step.number] = (step, G + waiting[step.number][1] if step.number in waiting else G)
+    if len(waiting) < len(seeds):
+        for step, g in waiting.values():
+            lost += _U * (np.abs(g) @ step.size)
+    while waiting:
+        step, g = waiting.pop(max(waiting))
+        visited, longest = visited + 1, max(longest, step.dim)
+        center = center + g @ step.constant
+        lost += _U * np.abs(center)
+        floor += step.floor
+        visit(step, g)
+        if step.kept is not None:
+            g = np.where(step.kept, g, 0.0)
+        for source, W in step.terms:
+            back = W.back(g)
+            if source.number in waiting:
+                back = back + waiting[source.number][1]
+                lost += _U * (np.abs(back) @ source.size)
+            waiting[source.number] = (source, back)
+    # `lost` has two sums over the entries of a step for every step.
+    return center, lost, floor, longest + 4 * visited + 8
+
+
 def _bounds_back(step: _Step, G: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Bounds of G x over the exact values x of a step (module docstring).
     G is one float64 row per function. A bound that cannot be computed is
     infinite."""
-    rows = G.shape[0]
-    center, spread, lost = np.zeros(rows), np.zeros(rows), np.zeros(rows)
-    floor, visited, longest = _FLOOR, 0, 0
-    waiting = {step.number: (step, G)}
+    spread = np.zeros(G.shape[0])
+
+    def visit(step, g):
+        spread[:] += np.abs(g) @ step.width
     with np.errstate(over='ignore', invalid='ignore'):
-        while waiting:
-            step, g = waiting.pop(max(waiting))
-            visited, longest = visited + 1, max(longest, step.dim)
-            center = center + g @ step.constant
-            lost += _U * np.abs(center)
-            spread += np.abs(g) @ step.width
-            floor += step.floor
-            if step.kept is not None:
-                g = np.where(step.kept, g, 0.0)
-            for source, W in step.terms:
-                back = W.back(g)
-                if source.number in waiting:
-                    back = back + waiting[source.number][1]
-                    lost += _U * (np.abs(back) @ source.size)
-                waiting[source.number] = (source, back)
-        # Each entry of spread is a sum of at most `longest` products per
-        # step, added up over the steps; lost has two such sums per step.
-        total = _raised(spread + lost, longest + 4 * visited + 8) + floor
-        total = np.nextafter(total, np.inf)
+        center, lost, floor, terms = _go_back([(step, G)], visit)
+        total = np.nextafter(_raised(spread + lost, terms) + floor, np.inf)
         low, high = _add_dir(center, -total, -1.0), _add_dir(center, total, 1.0)
     unknown = ~(np.isfinite(low) & np.isfinite(high))
     return np.where(unknown, -np.inf, low), np.where(unknown, np.inf, high)
+
+
+def _errors_back(seeds: Sequence[Tuple[_Step, np.ndarray]], middle: np.ndarray, visit) -> Tuple[np.ndarray, int]:
+    """The functions of _go_back as middle + sum_n c_n e_n + rest over the
+    errors e_n of all steps, |e_n| <= 1. visit(C) is called with the computed
+    c of the errors of one step after the other, each within 2**-53 of its size.
+
+    Returns:
+        rest: Per row, a bound of the size of the rest.
+        columns: How many c_n were computed.
+    """
+    rounding, columns = np.zeros(seeds[0][1].shape[0]), 0
+
+    def each(step, g):
+        nonlocal columns
+        rounding[:] += np.abs(g) @ step.lost
+        with_error = np.flatnonzero(step.error)
+        if with_error.size:
+            C = (g if with_error.size == step.dim else g[:, with_error]) * step.error[with_error]
+            C = C[:, np.any(C, axis=0)]
+            columns += C.shape[1]
+            visit(C)
+    center, lost, floor, terms = _go_back(seeds, each)
+    rest = _raised(rounding + lost, terms) + floor
+    return _add_dir(rest, np.maximum(_add_dir(center, -middle, 1.0), _add_dir(middle, -center, 1.0)), 1.0), columns
+
+
+def _unit_rows(entries: np.ndarray, factor: np.ndarray, dim: int, first: int, rows: int) -> np.ndarray:
+    """`rows` rows for `dim` entries: row first + i reads entries[i], times factor[i]."""
+    G = np.zeros((rows, dim))
+    G[first + np.arange(entries.size), entries] = factor
+    return G
+
+
+def _sum_and_difference(a: _Step, qa: np.ndarray, ra: np.ndarray, b: _Step, qb: np.ndarray, rb: np.ndarray,
+                        L: np.ndarray, R: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Bounds of -(x - q) (y - k) and of (x - q) (y - k), both >= 0, for every
+    x of the entries L[c] and every y of R[c]. Shapes (C, I), (C, J), (C, I, J)."""
+    C, I, J = L.shape[0], L.shape[1], R.shape[1]
+    below, above = np.empty((C, I, J)), np.empty((C, I, J))
+    batch = max(1, _BATCH_BYTES // (8 * max(a.widest, b.widest) * (I + J)))
+    for start in range(0, C, batch):
+        left, right = L[start:start + batch], R[start:start + batch]
+        n = len(left)
+        # Any factors near 1 / r and 1 / s do. As float64 numbers they are exact.
+        fa, fb = (1.0 / np.where(r > 0.0, r, 1.0) for r in (ra[left], rb[right]))
+        plus, minus = np.zeros((n, I, J)), np.zeros((n, I, J))
+        size = np.zeros(n * (I + J))
+
+        def visit(E):
+            size[:] += np.abs(E).sum(axis=1)
+            X, Y = E[:n * I].reshape(n, I, -1), E[n * I:].reshape(n, J, -1)
+            for i in range(I):
+                plus[:, i] += np.abs(X[:, i, None] + Y).sum(axis=2)
+                minus[:, i] += np.abs(X[:, i, None] - Y).sum(axis=2)
+        middle = np.concatenate([(fa * qa[left]).ravel(), (fb * qb[right]).ravel()])
+        rest, columns = _errors_back([(a, _unit_rows(left.ravel(), fa.ravel(), a.dim, 0, n * (I + J))),
+                                      (b, _unit_rows(right.ravel(), fb.ravel(), b.dim, n * I, n * (I + J)))],
+                                     middle, visit)
+        # The product in `middle`, and in every term the two factors.
+        own = _add_dir(_add_dir(rest, _raised(2.0 * _U * np.abs(middle), 2), 1.0),
+                       _raised(4.0 * _U * size, columns + 8), 1.0)
+        own = _add_dir(own[:n * I].reshape(n, I, 1), own[n * I:].reshape(n, 1, J), 1.0)
+        scale = _raised(0.25 / (fa[:, :, None] * fb[:, None, :]), 4)
+        for total, out in ((minus, below), (plus, above)):
+            total = _add_dir(_raised(total, columns + 8), own, 1.0)
+            out[start:start + batch] = _mul_dir(_mul_dir(total, total, 1.0), scale, 1.0)
+    return below, above
+
+
+def _ellipsoids(a: _Step, q: np.ndarray, vectors: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """For each vector of entries, the rows of `vectors` (V, K): S / sum w and
+    sum w of the module docstring, a bound of the rest of each entry, and how
+    many errors were summed."""
+    V, K = vectors.shape
+    S, weight, rest, columns = np.empty((V, K, K)), np.empty(V), np.empty((V, K)), 0
+    batch = max(1, _BATCH_BYTES // (8 * a.widest * K))
+    for start in range(0, V, batch):
+        at = vectors[start:start + batch]
+        n = len(at)
+        matrix, total = np.zeros((n, K, K)), np.zeros(n)
+
+        def visit(E):
+            E = E.reshape(n, K, -1)
+            w = np.sqrt(np.sum(E * E, axis=1)) + 2.0 ** -400            # any weight > 0 does
+            total[:] += w.sum(axis=1)
+            E = E / np.sqrt(w)[:, None]
+            matrix[:] += np.matmul(E, E.swapaxes(1, 2))
+        r, count = _errors_back([(a, _unit_rows(at.ravel(), np.ones(at.size), a.dim, 0, at.size))], q[at].ravel(), visit)
+        S[start:start + batch], weight[start:start + batch] = matrix, _raised(total, count + 8)
+        rest[start:start + batch], columns = r.reshape(n, K), max(columns, count)
+    return S, weight, rest, columns
+
+
+def product_rest(a: 'ImplicitStar', qa: np.ndarray, ra: np.ndarray, b: 'ImplicitStar', qb: np.ndarray, rb: np.ndarray,
+                 L: np.ndarray, R: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Bounds of sum_k (x_k - q_k) (y_k - k_k) for x_k the entries L[c, i, k] of
+    a and y_k the entries R[c, j, k] of b (module docstring, Products).
+
+    Args:
+        qa, ra: A number q and a bound of |x - q| for every entry x of a.
+        qb, rb: The same for b.
+        L, R: Entries, of the shapes (C, I, K) and (C, J, K).
+
+    Returns:
+        (low, high) of the shape (C, I, J).
+    """
+    (C, I, K), J = L.shape, R.shape[1]
+    box = _mul_dir(ra[L][:, :, None], rb[R][:, None], 1.0)                    # (C, I, J, K)
+    low, high = box, box
+    with np.errstate(all='ignore'):
+        if _JOINT_PRODUCTS and K <= _PAIRS_UP_TO:
+            pairs = _sum_and_difference(a._step, qa, ra, b._step, qb, rb, L.swapaxes(1, 2).reshape(C * K, I),
+                                        R.swapaxes(1, 2).reshape(C * K, J))
+            # fmin: a bound that is not a number says nothing.
+            low, high = (np.fmin(box, side.reshape(C, K, I, J).transpose(0, 2, 3, 1)) for side in pairs)
+        low, high = (_raised(side.sum(axis=3), K) if K > 1 else side[:, :, :, 0] for side in (low, high))
+        if _JOINT_PRODUCTS and K >= _ELLIPSOID_FROM:
+            S, u, rest_a, m = _ellipsoids(a._step, qa, L.reshape(C * I, K))
+            T, v, rest_b, n = _ellipsoids(b._step, qb, R.reshape(C * J, K))
+            trace = np.matmul(S.reshape(C, I, K * K), T.reshape(C, J, K * K).swapaxes(1, 2))
+            # Entry k, l of S is off by at most gamma sqrt(S_kk S_ll), and so for T: a sum over k, l of
+            # gamma sqrt(S_kk S_ll T_kk T_ll) is gamma (sum_k sqrt(S_kk T_kk))^2.
+            roots = [np.sqrt(np.diagonal(M, axis1=1, axis2=2)).reshape(C, -1, K) for M in (S, T)]
+            off = 6.0 * _gamma(m + n + K * K + 64) * np.matmul(roots[0], roots[1].swapaxes(1, 2)) ** 2
+            # Underflow adds less than 2^-1000 / K to an entry, and sum_kl |S_kl| <= K trace(S).
+            traces = [1.0 + np.sum(root * root, axis=2) for root in roots]
+            off = off + 2.0 ** -1000 * traces[0][:, :, None] * traces[1][:, None, :]
+            size = _raised(np.sqrt(_raised((trace + off) * u.reshape(C, I, 1) * v.reshape(C, 1, J), 8)), 8)
+            rest_a, rest_b = rest_a.reshape(C, I, 1, K), rest_b.reshape(C, 1, J, K)
+            near = _add_dir(_mul_dir(rest_a, rb[R][:, None], 1.0),
+                            _mul_dir(_add_dir(ra[L][:, :, None], rest_a, 1.0), rest_b, 1.0), 1.0)
+            size = _add_dir(size, _raised(near.sum(axis=3), K), 1.0)
+            low, high = np.fmin(low, size), np.fmin(high, size)
+    return -low, high
 
 
 class ImplicitStar:
@@ -275,10 +465,17 @@ class ImplicitStar:
         low, high = s.estimate
         return (np.maximum(low, s.low), np.minimum(high, s.high)) if _CUT_TO_INTERVAL else (low, high)
 
-    def bounds(self) -> Tuple[np.ndarray, np.ndarray]:
-        """Bounds of every entry, as two columns."""
-        low, high = self.ranges()
-        return low.reshape(-1, 1), high.reshape(-1, 1)
+    def bounds(self, *, lp_solver: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """The same as ranges().
+
+        Args:
+            lp_solver: Not used. Every set type takes it; this one solves no LP.
+        """
+        return self.ranges()
+
+    def estimate_bounds(self) -> Tuple[np.ndarray, np.ndarray]:
+        """The same as ranges(): the bounds of this set need no LP."""
+        return self.ranges()
 
     def function_bounds(self, C: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Bounds of the linear functions C x, one per row of C."""
@@ -290,4 +487,4 @@ class ImplicitStar:
         return np.concatenate([f[0] for f in found]), np.concatenate([f[1] for f in found])
 
 
-__all__ = ['ImplicitStar', 'DiagonalMap', 'GroupedMap', 'SelectMap', 'identity']
+__all__ = ['ImplicitStar', 'product_rest', 'DiagonalMap', 'GroupedMap', 'SelectMap', 'identity']

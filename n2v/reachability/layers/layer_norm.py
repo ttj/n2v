@@ -70,7 +70,7 @@ from n2v.reachability.layers.sqrt import SQRT
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets._rounding import widened
-from n2v.sets._structured_maps import GroupedMap
+from n2v.sets.structured_maps import GroupedMap
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.utils.lpsolver import _outward_lp_ranges
