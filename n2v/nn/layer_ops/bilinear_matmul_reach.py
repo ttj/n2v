@@ -5,7 +5,9 @@ set, the exact image for a Star, a Zono, a Hexatope and an Octatope. The
 constant is `node.operands[0]`, and `node.position` is 1 where it is the
 first operand of the node. A flat set stands for its tensor in row-major
 order: with the tracked shape `node.shapes[0]`, W is applied to every matrix
-of the leading axes.
+of the leading axes. W may also hold one matrix per index of leading axes of
+its own, as the queries of a decoder that do not depend on the input, split
+into heads.
 
 The product of two sets, `scale * (left @ right)` where both operands depend
 on the input, as the products Q @ K^T and A @ V of an attention block, is
@@ -170,15 +172,55 @@ def _operand_shapes(node: NodeInputs) -> Tuple[Tuple[int, ...], Tuple[int, ...]]
     return node.shapes[0], node.shapes[1]
 
 
+def _map_of_stacked_matrices(weight: np.ndarray, constant_first: bool,
+                             in_shape: Sequence[int]) -> np.ndarray:
+    """The matrix A with `y.ravel() = A @ x.ravel()` for `y = weight @ x`, or
+    `y = x @ weight`, as numpy.matmul defines it: the leading axes of weight
+    (..., M, K) and of x broadcast. A holds entries of weight and zeros only,
+    so it is exact.
+
+    Args:
+        weight: The constant, three axes or more.
+        constant_first: The constant is the first operand.
+        in_shape: The tensor shape of x.
+
+    Raises:
+        ValueError: The matrix axes or the leading axes do not fit.
+    """
+    # A 1-D x is one column on the right and one row on the left.
+    if len(in_shape) == 1:
+        in_shape = (in_shape[0], 1) if constant_first else (1, in_shape[0])
+    lead, (rows, cols) = tuple(in_shape[:-2]), in_shape[-2:]
+    inner = weight.shape[-1] if constant_first else weight.shape[-2]
+    if inner != (rows if constant_first else cols):
+        raise ValueError(
+            f"MatMul shape mismatch: constant {weight.shape} as the "
+            f"{'first' if constant_first else 'second'} operand vs data {tuple(in_shape)}")
+    joint = np.broadcast_shapes(weight.shape[:-2], lead)
+    matrices = np.broadcast_to(weight, joint + weight.shape[-2:]).reshape(-1, *weight.shape[-2:])
+    # The matrix of x that each output matrix reads.
+    read = np.broadcast_to(np.arange(int(np.prod(lead))).reshape(lead), joint).reshape(-1)
+    # W (M, K) @ x (K, N) is kron(W, I_N) on the row-major entries, and
+    # x (R, K) @ W (K, M) is kron(I_R, W^T).
+    blocks = [np.kron(W, np.eye(cols)) if constant_first else np.kron(np.eye(rows), W.T)
+              for W in matrices]
+    height, width = blocks[0].shape
+    A = np.zeros((height * len(blocks), width * int(np.prod(lead))))
+    for i, (block, j) in enumerate(zip(blocks, read)):
+        A[i * height:(i + 1) * height, j * width:(j + 1) * width] = block
+    return A
+
+
 def _matmul_by_constant(sets: List, node: NodeInputs) -> List:
     """The sets times the constant matrix of the node, each by its own
     affine map, which bounds its rounding.
 
     Raises:
-        NotImplementedError: A constant of more than two axes; W @ x on a
-            set that is not one column of W's size, without a tracked shape.
+        NotImplementedError: Without a tracked shape: a constant with one
+            matrix per leading index, and W @ x on a set that is not one
+            column of W's size.
         ValueError: The tracked shape does not have the set's number of
-            entries, or does not fit the matrix.
+            entries, or does not fit the constant.
     """
     weight = np.asarray(node.operands[0]).astype(np.float64)
     constant_first = node.position == 1
@@ -190,8 +232,17 @@ def _matmul_by_constant(sets: List, node: NodeInputs) -> List:
     while weight.ndim > 2 and weight.shape[0] == 1:
         weight = weight[0]
     if weight.ndim > 2:
-        raise NotImplementedError(
-            f"ONNX MatMul with {weight.ndim}-D weight of shape {weight.shape} not supported")
+        if in_shape is None:
+            raise NotImplementedError(
+                f"MatMul with a constant of shape {weight.shape}, one matrix per leading index: "
+                f"the tensor shape of the other operand is not tracked, so its leading axes "
+                f"cannot be told; give input_shape")
+        in_shape = tuple(int(v) for v in in_shape)
+        if int(np.prod(in_shape)) != sets[0].dim:
+            raise ValueError(
+                f"the tracked shape {in_shape} of the MatMul input does not have the "
+                f"{sets[0].dim} entries of the set")
+        return _mapped(sets, _map_of_stacked_matrices(weight, constant_first, in_shape))
     if weight.ndim == 1:
         weight = weight.reshape(1, -1) if constant_first else weight.reshape(-1, 1)
 
@@ -238,10 +289,14 @@ def _matmul_by_constant(sets: List, node: NodeInputs) -> List:
             weight = np.kron(np.eye(rows), weight.T).T
 
     # y = x @ W is y = W^T x on the column of entries.
-    transposed = np.ascontiguousarray(weight.T)
+    return _mapped(sets, np.ascontiguousarray(weight.T))
+
+
+def _mapped(sets: List, matrix: np.ndarray) -> List:
+    """The image of every set under one matrix."""
     if all(type(s) is Star for s in sets):
-        return Star._affine_map_each(sets, transposed, None)
-    return [s.affine_map(transposed) for s in sets]
+        return Star._affine_map_each(sets, matrix, None)
+    return [s.affine_map(matrix) for s in sets]
 
 
 def _other_operand(node: NodeInputs):
