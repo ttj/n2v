@@ -54,7 +54,8 @@ directed rounding or covered by a bound of its error, which goes into R too.
 Every function here takes a Star or an ImplicitStar. The affine part is named
 by its structure (n2v.sets.structured_maps). A Star multiplies its generators
 with the matrix of it, an ImplicitStar stores it. The entries of an
-ImplicitStar with a bound of the rest are ImplicitStar.within_band.
+ImplicitStar with a bound of the rest are ImplicitStar.within_band, which also
+takes that the values of a softmax sum to 1.
 """
 
 from typing import Optional, Tuple, Union
@@ -99,7 +100,8 @@ def _sum_of_maps(sa: AnyStar, A, sb: AnyStar, B, b: np.ndarray) -> AnyStar:
     return _stacked(sa, sb).affine_map(np.hstack([A.dense(), B.dense()]), b)
 
 
-def band_star(line: AnyStar, error: np.ndarray, low: np.ndarray, high: np.ndarray) -> AnyStar:
+def band_star(line: AnyStar, error: np.ndarray, low: np.ndarray, high: np.ndarray,
+              sums: Optional[Tuple[np.ndarray, float]] = None) -> AnyStar:
     """The star of all y with low <= y <= high and |y - x| <= error, entry by
     entry, for a point x of the set that `line` stands for.
 
@@ -119,9 +121,11 @@ def band_star(line: AnyStar, error: np.ndarray, low: np.ndarray, high: np.ndarra
             affine part, entry by entry. An entry that is not finite is a
             variable over [low, high] of its own.
         low, high: Finite bounds of the exact value.
+        sums: Groups of entries and the number that the exact values of each
+            sum to (ImplicitStar.within_band). A Star does not use it.
     """
     if isinstance(line, ImplicitStar):
-        return line.within_band(error, low, high)
+        return line.within_band(error, low, high, sums)
     m, n = line.dim, line.num_generators
     rest = _add_dir(np.asarray(error, dtype=np.float64).reshape(-1), line.rounding_radius.reshape(-1), 1.0)
     middle, half = outward_center_radius(low, high)
@@ -182,13 +186,14 @@ def _stacked(sa: Star, sb: Star) -> Star:
                                                          b.rounding_radius.reshape(-1)]))
 
 
-def entry_product_band(sa: AnyStar, sb: AnyStar, ranges: Tuple[np.ndarray, ...], within=None) -> AnyStar:
+def entry_product_band(sa: AnyStar, sb: AnyStar, ranges: Tuple[np.ndarray, ...], within=None, sums=None) -> AnyStar:
     """The product of two stars of one dimension, entry by entry.
 
     Args:
         ranges: Finite bounds of the exact entries of sa (low, high) and of
             sb (low, high).
         within: Bounds of the exact products that the caller knows, or None.
+        sums: Sums of the exact products that the caller knows (band_star).
     """
     a, b, c, d = (np.asarray(end, dtype=np.float64).reshape(-1) for end in ranges)
     (q, r), (k, s) = outward_center_radius(a, b), outward_center_radius(c, d)
@@ -204,7 +209,7 @@ def entry_product_band(sa: AnyStar, sb: AnyStar, ranges: Tuple[np.ndarray, ...],
     else:
         constant, off = outward_center_radius(*middle)
         constant, error = -constant, _add_dir(_mul_dir(r, s, 1.0), off, 1.0)
-    return band_star(_sum_of_maps(sa, DiagonalMap(k), sb, DiagonalMap(q), constant), error, low, high)
+    return band_star(_sum_of_maps(sa, DiagonalMap(k), sb, DiagonalMap(q), constant), error, low, high, sums)
 
 
 def _middle_and_error(rest: Tuple[np.ndarray, np.ndarray], product: Tuple[np.ndarray, np.ndarray]
@@ -239,16 +244,17 @@ def _shifted(star: AnyStar, c: np.ndarray) -> AnyStar:
 
 def _mean_value_band(star: AnyStar, at: np.ndarray, M: np.ndarray, D: np.ndarray, c: np.ndarray,
                      h: np.ndarray, value: Tuple[np.ndarray, np.ndarray], low: np.ndarray,
-                     high: np.ndarray) -> AnyStar:
+                     high: np.ndarray, total: Optional[float] = None) -> AnyStar:
     """The band of a function of each group of entries (the rows of `at`)
     whose Jacobian lies in M -+ D over the box c -+ h, with `value` bounds of
-    the function at c."""
+    the function at c. `total` is the sum of its exact values, where known."""
     groups = at[:, None, :]
     W = GroupedMap(M, groups, groups, shape=(star.dim, star.dim))
     middle, off = outward_center_radius(*(end.reshape(-1) for end in value))
     error = np.zeros(star.dim)
     error[at] = _row_sums(D, h[at])
-    return band_star(mapped(_shifted(star, c), W, middle), _add_dir(error, off, 1.0), low.reshape(-1), high.reshape(-1))
+    return band_star(mapped(_shifted(star, c), W, middle), _add_dir(error, off, 1.0), low.reshape(-1), high.reshape(-1),
+                     None if total is None else (at, total))
 
 
 def product_band(sa: AnyStar, sb: AnyStar, left: Tuple[int, ...], right: Tuple[int, ...],
@@ -316,7 +322,7 @@ def softmax_band(star: AnyStar, shape: Tuple[int, ...], axis: int, lo: np.ndarra
     ordered = [np.empty(star.dim) for _ in value]
     for end, given in zip(ordered, value):
         end[at] = given
-    return _mean_value_band(star, at, M, D, c, h, ordered, low, high)
+    return _mean_value_band(star, at, M, D, c, h, ordered, low, high, total=1.0)
 
 
 def _softmax_slopes(al: np.ndarray, au: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:

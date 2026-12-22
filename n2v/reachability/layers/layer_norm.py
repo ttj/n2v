@@ -35,8 +35,9 @@ Star under smooth_method 'band'
     x_i^2 = 2 q_i x_i - q_i^2 + (x_i - q_i)^2, where the last term lies in
     [0, h_i^2], gives m = mean(x^2) + eps; the chord of 1 / sqrt(m) and the
     parallel line below it give 1 / s; and the product of x_i and 1 / s gives
-    y_i, cut to the range above. An input without finite ranges falls back to
-    the rows above.
+    y_i, cut to the range above. An ImplicitStar also learns that the y_i of a
+    LayerNorm sum to 0. An input without finite ranges falls back to the rows
+    above.
 
 Zono
     With m the middle of the range of 1 / s, y = m c + (1 / s - m) c: the
@@ -288,7 +289,9 @@ def _quotient_band(star: Union[Star, ImplicitStar], norm: _Norm, options: RuleOp
     factor = _rows(inverse, each)
     if isinstance(x, Star):
         x = _over_system_of(x, factor)
-    return entry_product_band(x, factor, (lo, hi, t_low[each], t_high[each]), (low, high))
+    # The entries of c / s sum to 0 in every group, as those of c do.
+    sums = (np.arange(star.dim).reshape(groups, size), 0.0) if norm.centered else None
+    return entry_product_band(x, factor, (lo, hi, t_low[each], t_high[each]), (low, high), sums)
 
 
 def _star_quotient(options: RuleOptions):

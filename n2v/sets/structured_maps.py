@@ -139,8 +139,10 @@ class GroupedMap:
             raise ValueError("a group reads one entry twice")
         self._rows_natural = _is_natural(self.rows, self.shape[0])
         self._scatter = None if _is_natural(self.columns, self.shape[1]) else _Scatter(self.columns, self.shape[1])
-        self.back_terms = p + (0 if self._scatter is None else self._scatter.copies - 1)
-        self.forward_terms = q
+        # One rounding more for a matrix whose entries are themselves the
+        # float64 numbers nearest to the exact ones, such as 1 / n of a mean.
+        self.back_terms = p + 1 + (0 if self._scatter is None else self._scatter.copies - 1)
+        self.forward_terms = q + 1
 
     def dense(self) -> np.ndarray:
         W = np.zeros(self.shape)
