@@ -112,6 +112,34 @@ def _fold_shape_subgraph(onnx_model):
     return onnx_model
 
 
+def _fold_constant_identities(onnx_model) -> None:
+    """Replace every Identity of an initializer by an initializer of its own.
+
+    torch writes two equal tensors of a network once and gives the second
+    layer the first tensor through an Identity node. The converter takes that
+    for a computed value, not for the weight of the layer. The model is
+    changed in place. An Identity that gives a graph output stays.
+    """
+    graph = onnx_model.graph
+    constants = {i.name: i for i in graph.initializer}
+    outputs = {value.name for value in graph.output}
+    kept = []
+    for node in graph.node:
+        identity = node.op_type == 'Identity' and node.domain in ('', 'ai.onnx')
+        source = constants.get(node.input[0]) if identity else None
+        if source is None or node.output[0] in outputs:
+            kept.append(node)
+            continue
+        copy = graph.initializer.add()
+        copy.CopyFrom(source)
+        copy.name = node.output[0]
+        constants[copy.name] = copy
+    if len(kept) < len(graph.node):
+        nodes = [onnx.NodeProto.FromString(node.SerializeToString()) for node in kept]
+        del graph.node[:]
+        graph.node.extend(nodes)
+
+
 def _zeros_like_input(model: nn.Module, input_shape: tuple) -> torch.Tensor:
     """One input of zeros with a batch axis, in the floating type and on the
     device of the model's first floating parameter or buffer (float32 on the
@@ -508,11 +536,11 @@ def load_onnx(
     Load an ONNX model and convert it to a PyTorch module in eval mode.
 
     The file is checked by onnx, refused when it holds a node the converter
-    is known to misread, and converted. Two steps change the graph before
-    the conversion and leave its function as it is: a subgraph that
-    computes shapes is folded to constants with the batch axis fixed to 1,
-    and quantize and dequantize nodes over constants are folded into
-    initializers. A file of an opset the converter has no rule for is
+    is known to misread, and converted. Three steps change the graph before
+    the conversion and leave its function as it is: an Identity of a
+    constant becomes a constant, a subgraph that computes shapes is folded
+    to constants with the batch axis fixed to 1, and quantize and dequantize
+    nodes over constants are folded into initializers. A file of an opset the converter has no rule for is
     converted to opset 13 first. An RMSNorm that the file spells out node by
     node becomes one module (n2v.utils.rms_norm).
 
@@ -543,6 +571,7 @@ def load_onnx(
     # Load ONNX model
     onnx_model = onnx.load(str(onnx_path))
     onnx.checker.check_model(onnx_model)
+    _fold_constant_identities(onnx_model)
     _refuse_misread_nodes(onnx_model)
     initializers = {init.name for init in onnx_model.graph.initializer}
     inputs = [value for value in onnx_model.graph.input if value.name not in initializers]

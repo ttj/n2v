@@ -9,6 +9,7 @@ What n2v loads from an ONNX file and what it reads from a VNN-LIB specification 
 | Step | What happens |
 |---|---|
 | The file | A path that does not exist raises FileNotFoundError. The ONNX checker checks the file. |
+| Repeated constants | An Identity node of a constant becomes a constant. torch writes one for the second of two equal weights. |
 | Refused nodes | A node that the converter would read as another operation than the file states is refused with UnsupportedError, which names the node. See [Refused nodes](#refused-nodes). |
 | Shape subgraphs | A subgraph that computes shapes (Shape, ConstantOfShape) is folded to constants, with the batch axis fixed to 1. |
 | Quantized constants | QuantizeLinear and DequantizeLinear nodes over constants are folded into the constants. |
