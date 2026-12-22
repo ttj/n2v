@@ -183,3 +183,40 @@ def test_bmatmul_both_modes_mccormick_sound():
             logit, _ = cr.eval_ops(ops, xi)
             mc = np.minimum(mc, C @ logit)
         assert np.all(mb <= mc + 1e-7), f"{mode} bmatmul bound unsound: {mb} vs {mc}"
+
+
+# ---- reciprocal: sums of exponentials far from 1 -------------------------- #
+@pytest.mark.parametrize("lo, hi", [
+    (0.5, 2.0), (1e-13, 1.0), (1e-20, 1e-19), (1e-160, 1e-159), (1e155, 1e157), (1e-160, 1e160)])
+def test_reciprocal_bounds_hold_over_the_whole_range(lo, hi):
+    """Both ends of the box are reached, so [1/hi, 1/lo] is the exact range."""
+    ops = [dict(type="input", dim=1), {"type": "reciprocal", "dim": 1, "in": 0}]
+    lb, ub = np.array([lo]), np.array([hi])
+    cl, cu = cr.forward_ibp(ops, lb, ub)
+    assert cl[1][0] <= (1 + 1e-12) / hi and cu[1][0] >= (1 - 1e-12) / lo
+    lower = cr.backward_crown(ops, lb, ub, cl, cu, np.eye(1))[0][0]
+    upper = -cr.backward_crown(ops, lb, ub, cl, cu, -np.eye(1))[0][0]
+    assert lower <= (1 + 1e-12) / hi
+    assert upper >= (1 - 1e-12) / lo
+
+
+@pytest.mark.parametrize("shift", [0.0, -20.0, -30.0, -40.0, -100.0, -800.0])
+def test_softmax_with_very_negative_scores_gives_no_false_proof(shift):
+    """The weights sum to 1, so 0.5 - (A1 + A2) is -0.5 for every input."""
+    def affine(src, W, b):
+        W = np.asarray(W, float)
+        return {"type": "affine", "in": src, "W": W, "b": np.asarray(b, float), "dim": W.shape[0]}
+
+    ops = [dict(type="input", dim=2),
+           affine(0, np.eye(2), [shift, shift]),
+           {"type": "exp", "in": 1, "dim": 2},
+           affine(2, [[1, 1]], [0]),
+           {"type": "reciprocal", "in": 3, "dim": 1},
+           affine(4, [[1], [1]], [0, 0]),
+           {"type": "eprod", "in": [2, 5], "dim": 2},
+           affine(6, [[-1, -1]], [0.5])]
+    lb, ub = -np.ones(2), np.ones(2)
+    with np.errstate(all="ignore"):
+        cl, cu, _ = cr.refine_bounds(ops, lb, ub, 2)
+        lower = cr.backward_crown(ops, lb, ub, cl, cu, np.eye(1))[0][0]
+    assert not lower > -0.5 + 1e-9

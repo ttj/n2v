@@ -181,8 +181,10 @@ def forward_ibp(ops, lb, ub, ov=None):
         elif t == "exp":
             cl[k] = np.exp(cl[op["in"]]); cu[k] = np.exp(cu[op["in"]])
         elif t == "reciprocal":
-            lo = np.maximum(cl[op["in"]], 1e-12)        # T = sum exp > 0 (FP floor)
-            cl[k] = 1.0 / cu[op["in"]]; cu[k] = 1.0 / lo
+            # T = sum exp > 0. If its lower bound is 0, 1/T has no upper bound: a
+            # positive floor there would cut off values that are reached.
+            with np.errstate(divide="ignore"):
+                cl[k] = 1.0 / cu[op["in"]]; cu[k] = 1.0 / np.maximum(cl[op["in"]], 0.0)
         elif t == "eprod":
             El = cl[op["in"][0]]; Eu = cu[op["in"][0]]
             Rl = cl[op["in"][1]]; Ru = cu[op["in"][1]]
@@ -367,10 +369,15 @@ def backward_crown(ops, lb, ub, cl, cu, C, alpha=None, mmaps=None, battn=None,
             addco(op["in"], Lp * cast(slo)[None, :] + Ln * cast(sup)[None, :])
             bL = bL + Lp @ cast(ilo) + Ln @ cast(iup)
         elif t == "reciprocal":
-            l = np.maximum(cl[op["in"]], 1e-12); u = np.maximum(cu[op["in"]], 1e-12)
-            m = 0.5 * (l + u)
-            slo = -1.0 / (m * m); ilo = 2.0 / m
-            sup = -1.0 / (l * u); iup = 1.0 / l - sup * l
+            l = np.maximum(cl[op["in"]], 0.0); u = cu[op["in"]]
+            # Tangent at the midpoint and chord. Where m*m or l*u would leave the
+            # range of float64, the constants 1/u and 1/l are used instead.
+            ok = (l > 1e-150) & (u < 1e150)
+            ls = np.where(ok, l, 1.0); us = np.where(ok, u, 1.0); m = 0.5 * (ls + us)
+            with np.errstate(divide="ignore"):
+                slo = np.where(ok, -1.0 / (m * m), 0.0); ilo = np.where(ok, 2.0 / m, 1.0 / u)
+                sup = np.where(ok, -1.0 / (ls * us), 0.0)
+                iup = np.where(ok, 1.0 / ls - sup * ls, 1.0 / l)
             Lp = _pos(L); Ln = _neg(L)
             addco(op["in"], Lp * cast(slo)[None, :] + Ln * cast(sup)[None, :])
             bL = bL + Lp @ cast(ilo) + Ln @ cast(iup)
