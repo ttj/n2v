@@ -12,10 +12,10 @@ one new predicate variable e per entry. The affine part stays over the
 variables of the inputs, so what ties two entries of y to each other and to
 the inputs is kept up to first order. The entry also lies in the interval
 [low, high] that the function has over the ranges alone. Where the interval
-estimate of the affine form leaves that interval, two rows cut it, and where
-R is no smaller than half the interval, the entry is a variable over the
-interval. So an entry is never wider than the interval, which is what the
-rules that return a box give.
+estimate of the affine form leaves that interval by more than a tenth of its
+width (_CUT), a row cuts it, and where R is no smaller than half the interval,
+the entry is a variable over the interval. So an entry is hardly wider than
+the interval, which is what the rules that return a box give.
 
 Elementwise function (curve_band)
     Two parallel lines around the graph over [l, u], with the slope of the
@@ -58,6 +58,13 @@ from n2v.utils.ns_certificate import _add_dir, _mul_dir, outward_center_radius
 # this narrow is below what the LP solvers resolve.
 _NARROW = 1e-12
 
+# A row that cuts an entry to its interval is added only where the affine form
+# leaves the interval by more than this share of its width. For a small set
+# nearly every entry leaves it by a sliver. Those rows do not tighten the LP
+# bounds of the output (measured on transformer blocks), and with a variable
+# per entry they were most of the memory of a run.
+_CUT = 0.1
+
 
 def band_star(line: Star, error: np.ndarray, low: np.ndarray, high: np.ndarray) -> Star:
     """The star of all y with low <= y <= high and |y - x| <= error, entry by
@@ -67,8 +74,9 @@ def band_star(line: Star, error: np.ndarray, low: np.ndarray, high: np.ndarray) 
     with r the error plus the rounding radius of the entry. So the radius does
     not travel on: an affine map adds up radii as if they were independent
     of each other in the worst way, and over a few layers of a transformer
-    that grows without limit, while variables cancel. Two rows cut the entry
-    to [low, high] where its interval estimate leaves that interval. An entry
+    that grows without limit, while variables cancel. A row cuts the entry at
+    an end of [low, high] that its interval estimate passes by more than _CUT
+    times the width of that interval. An entry
     whose interval is no wider than _NARROW, or whose r is below that share of
     it, gets no variable: the width goes to the rounding radius.
 
@@ -100,8 +108,9 @@ def band_star(line: Star, error: np.ndarray, low: np.ndarray, high: np.ndarray) 
     C = np.hstack([np.asarray(line.C, dtype=np.float64).reshape(d.size, n), np.zeros((d.size, k))])
     star = Star._trusted(V, C, d, lb, ub, rounding_radius=radius)
     least, most = (np.asarray(end).reshape(-1) for end in star._stored_estimate())
-    above = np.flatnonzero(tied & ~(most <= high))
-    below = np.flatnonzero(tied & ~(least >= low))
+    slack = _CUT * (high - low)
+    above = np.flatnonzero(tied & ~(most <= high + slack))
+    below = np.flatnonzero(tied & ~(least >= low - slack))
     rows = np.vstack([V[above, 1:], -V[below, 1:]])
     rhs = np.concatenate([_add_dir(_add_dir(high[above], -V[above, 0], 1.0), radius[above], 1.0),
                           _add_dir(_add_dir(V[below, 0], -low[below], 1.0), radius[below], 1.0)])

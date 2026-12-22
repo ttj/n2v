@@ -241,6 +241,7 @@ from n2v.sets import Box, Hexatope, Octatope, Star, Zono
 from n2v.utils import onnx_modules
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
+from n2v.utils.erf_gelu import ErfGELU
 from n2v.utils.rms_norm import RMSNorm
 
 # The function that an OnnxFunction module wraps, and the word of the layer.
@@ -281,7 +282,7 @@ def layer_word(layer: nn.Module) -> Optional[str]:
         return 'Sigmoid'
     if isinstance(layer, nn.Tanh):
         return 'Tanh'
-    if isinstance(layer, nn.GELU):
+    if isinstance(layer, (nn.GELU, ErfGELU)):
         return 'GELU'
     if isinstance(layer, nn.SiLU):
         return 'SiLU'

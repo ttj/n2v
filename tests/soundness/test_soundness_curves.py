@@ -8,6 +8,10 @@ positive terms of erf and adds a bound of its tail. For a Star the proof is
 about the rows: every point (x, f(x)) satisfies them over the predicate
 variables that the output shares with its input.
 
+GELU-erf is GELU as a file spells it, 0.5 x (1 + erf(x / c)) with c the float32
+number next to the square root of 2. It differs from GELU by up to 5e-9, which
+the proof on one value tells apart.
+
 GELU and SiLU fall and then rise. Their families hold ranges with the
 minimum inside, at an end and outside, ranges around the two inflection
 points, ranges in both tails, and wide ones.
@@ -37,9 +41,10 @@ from n2v.errors import UnsupportedError
 from n2v.nn.layer_ops.dispatcher import reach_layer
 from n2v.nn.reach import reach_pytorch_model
 from n2v.reachability.layers.erf import ERF
-from n2v.reachability.layers.gelu import GELU, GELU_TANH
+from n2v.reachability.layers.gelu import GELU, GELU_TANH, _function, _scaled_gelu
 from n2v.reachability.layers.silu import SILU
 from n2v.sets import Box, Star, Zono
+from n2v.utils.erf_gelu import ErfGELU
 from tests._oracles import interval_proof as proof
 from tests._oracles import rational
 from tests.cell_support import assert_covered, replay_torch, samples
@@ -115,9 +120,14 @@ def _bell(z):
     return _sigmoid(z) * _sigmoid(-z)
 
 
+_ROOT_32 = float(np.float32(2.0 ** 0.5))
+_K = IV.sqrt(2) / IV.mpf(_ROOT_32)
+
 FUNCTIONS = {
     "GELU": (nn.GELU, lambda t: t * _probability(t),
              lambda t: _probability(t) + t * _density(t)),
+    "GELU-erf": (lambda: ErfGELU(_ROOT_32, divides=True), lambda t: t * _probability(_K * t),
+                 lambda t: _probability(_K * t) + _K * t * _density(_K * t)),
     "GELU-tanh": (lambda: nn.GELU(approximate="tanh"), lambda t: t * _sigmoid(_inner(t)),
                   lambda t: _sigmoid(_inner(t)) + t * _bell(_inner(t)) * _inner_slope(t)),
     "SiLU": (nn.SiLU, lambda t: t * _sigmoid(t), lambda t: _sigmoid(t) + t * _bell(t)),
@@ -126,6 +136,7 @@ FUNCTIONS = {
 # The second derivatives, for the bounds the rules rely on.
 SECOND = {
     "GELU": (GELU, lambda t: _density(t) * (2 - t ** 2)),
+    "GELU-erf": (_function(ErfGELU(_ROOT_32, divides=True)), lambda t: _K * _density(_K * t) * (2 - (_K * t) ** 2)),
     "GELU-tanh": (GELU_TANH, lambda t: (
         2 * _bell(_inner(t)) * _inner_slope(t)
         + t * (_bell(_inner(t)) * (1 - 2 * _sigmoid(_inner(t))) * _inner_slope(t) ** 2
@@ -133,9 +144,9 @@ SECOND = {
     "SiLU": (SILU, lambda t: _bell(t) * (2 + t * (1 - 2 * _sigmoid(t)))),
     "Erf": (ERF, lambda t: -4 / IV.sqrt(IV.pi) * t * IV.exp(-t ** 2)),
 }
-_LOWEST = {"GELU": -0.7517915246935645, "GELU-tanh": -0.7524614220710163,
+_LOWEST = {"GELU": -0.7517915246935645, "GELU-erf": -0.7517915118, "GELU-tanh": -0.7524614220710163,
            "SiLU": -1.278464542761074, "Erf": 0.0}
-_BENDS = {"GELU": 2.0 ** 0.5, "GELU-tanh": 1.45, "SiLU": 2.399357280520, "Erf": 0.0}
+_BENDS = {"GELU": 2.0 ** 0.5, "GELU-erf": _ROOT_32, "GELU-tanh": 1.45, "SiLU": 2.399357280520, "Erf": 0.0}
 
 
 def _ranges_of(name):
@@ -205,7 +216,7 @@ def test_a_curve_on_one_value_holds_the_value(name, kind):
     a radius for the rounding. Catches the value itself, or a value without
     the radius."""
     make = FUNCTIONS[name][0]
-    points = (_LOWEST[name], 0.0, 0.1, -3.0, 5.0)
+    points = (_LOWEST[name], 0.0, 0.1, 1.5, -3.0, 5.0)
     found = [_unproved(make(), _whole(name), kind, x, x) for x in points]
     assert not any(found), f"{name} on {kind}: " + "; ".join(filter(None, found))
 
@@ -235,6 +246,18 @@ def test_the_curvature_bound_holds(name):
         assert b == a or w >= np.max(bounds[a:b]) * (1.0 - 2.0 ** -30), (ends[a], ends[b])
 
 
+def test_the_enclosure_of_a_scaled_gelu_holds_every_scale():
+    """x P(k x) for k at both ends and in the middle of a wide range. For the
+    constant of a file the range is two units of roundoff wide, less than the
+    error allowed for P, so a wrong end shows only here."""
+    x = np.linspace(-8.0, 8.0, 65)
+    low, high = _scaled_gelu(0.75, 1.25).enclosure(x)
+    with mpmath.workprec(300):
+        for k in (0.75, 1.0, 1.25):
+            exact = [mpmath.mpf(t) * mpmath.erfc(-mpmath.mpf(k) * mpmath.mpf(t) / mpmath.sqrt(2)) / 2 for t in x]
+            assert all(l <= y <= h for l, y, h in zip(low, exact, high)), k
+
+
 @pytest.mark.parametrize("name", list(SECOND))
 def test_the_enclosure_of_a_value_holds_it(name):
     """The rules take scipy's erf and ndtr and numpy's exp to be accurate to
@@ -244,6 +267,7 @@ def test_the_enclosure_of_a_value_holds_it(name):
         c = mpmath.mpf(44715) / 10 ** 6
         exact = {
             "GELU": lambda x: x * mpmath.erfc(-x / mpmath.sqrt(2)) / 2,
+            "GELU-erf": lambda x: x * mpmath.erfc(-x / mpmath.mpf(_ROOT_32)) / 2,
             "GELU-tanh": lambda x: x / (1 + mpmath.exp(-2 * mpmath.sqrt(2 / mpmath.pi)
                                                       * (x + c * x ** 3))),
             "SiLU": lambda x: x / (1 + mpmath.exp(-x)),
@@ -415,7 +439,7 @@ class _Block(nn.Module):
         return x + self.down(self.act(self.up(normed)))
 
 
-@pytest.mark.parametrize("name", ["GELU", "GELU-tanh", "SiLU"])
+@pytest.mark.parametrize("name", ["GELU", "GELU-erf", "GELU-tanh", "SiLU"])
 @pytest.mark.parametrize("kind", ["Star", "Zono", "Box"])
 @pytest.mark.parametrize("quotient", [True, False], ids=["quotient", "product"])
 def test_a_transformer_block_is_held(name, kind, quotient, tmp_path):

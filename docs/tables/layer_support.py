@@ -204,6 +204,10 @@ def onnx_operators(folder):
              [node("Pow", ["X", "two"], ["s"]), node("ReduceMean", ["s"], ["m"], axes=[-1], keepdims=1),
               node("Add", ["m", "eps"], ["a"]), node("Sqrt", ["a"], ["r"]), node("Div", ["X", "r"], ["Y"])],
              (1, 4), [floats("two", 2.0), floats("eps", 1e-5)]),
+        flat("Div, Erf, Add, Mul, Mul of a GELU",
+             [node("Div", ["X", "root"], ["t"]), node("Erf", ["t"], ["e"]), node("Add", ["e", "one"], ["b"]),
+              node("Mul", ["X", "b"], ["p"]), node("Mul", ["p", "half"], ["Y"])],
+             (1, 4), [floats("root", 2.0 ** 0.5), floats("one", 1.0), floats("half", 0.5)]),
     ]
     return probes
 

@@ -8,7 +8,7 @@ RMSNorm module in the place of the last node of such a chain. The module
 computes the same function with the same operations.
 """
 
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import torch
 import torch.fx as fx
@@ -44,7 +44,7 @@ class RMSNorm(nn.Module):
 _MATH = OnnxBinaryMathOperation
 
 
-class _Matcher:
+class ChainReader:
     """Reads the nodes of a converted graph backwards from their result."""
 
     def __init__(self, model: fx.GraphModule):
@@ -82,6 +82,15 @@ class _Matcher:
         """The operand of a node of one operand and of this kind, or None."""
         return node.args[0] if self.module(node, kind) is not None and len(node.args) == 1 else None
 
+    @staticmethod
+    def both_ways(pair):
+        """The pair in both orders, or nothing for None."""
+        return [] if pair is None else [pair, pair[::-1]]
+
+
+class _Matcher(ChainReader):
+    """Finds the chains that compute an RMSNorm."""
+
     def root_of(self, node):
         """The operand of the Sqrt whose reciprocal the node is, or None."""
         root = self.of_one(node, OnnxReciprocal)
@@ -92,7 +101,7 @@ class _Matcher:
 
     def norm(self, x, under_root) -> Optional[RMSNorm]:
         """The layer when under_root is mean(x^2) + eps, or None."""
-        for mean, eps in self._both_ways(self.operands(under_root, 'Add')):
+        for mean, eps in self.both_ways(self.operands(under_root, 'Add')):
             eps, square = self.number(eps), self.of_one(mean, OnnxReduceStaticAxes)
             if eps is None or not eps > 0.0 or square is None:
                 continue
@@ -111,7 +120,7 @@ class _Matcher:
 
     def match(self, node):
         """(x, layer) when the node is the result of an RMSNorm of x, or None."""
-        candidates = [(x, self.root_of(other)) for x, other in self._both_ways(self.operands(node, 'Mul'))]
+        candidates = [(x, self.root_of(other)) for x, other in self.both_ways(self.operands(node, 'Mul'))]
         quotient = self.operands(node, 'Div')
         if quotient:
             candidates.append((quotient[0], self.of_one(quotient[1], OnnxSqrt)))
@@ -121,32 +130,31 @@ class _Matcher:
                 return x, layer
         return None
 
-    @staticmethod
-    def _both_ways(pair):
-        return [] if pair is None else [pair, pair[::-1]]
 
-
-def fuse_rms_norm(model: nn.Module) -> nn.Module:
-    """Put one RMSNorm module in the place of every chain that computes one.
+def replace_chains(model: nn.Module, matcher: Callable, prefix: str) -> nn.Module:
+    """Put one module in the place of every chain of nodes that a matcher finds.
 
     The nodes of a chain whose value is read elsewhere stay for that reader.
     A model without such a chain comes back as it is.
 
     Args:
         model: The module onnx2torch returns. Changed in place.
+        matcher: Makes an object of the model whose match(node) is the pair
+            (operand, module) for the last node of a chain, else None.
+        prefix: The name of the new modules, before their number.
 
     Returns:
         The same module.
     """
     if not isinstance(model, fx.GraphModule):
         return model
-    matcher, fused = _Matcher(model), 0
+    reader, fused = matcher(model), 0
     for node in list(model.graph.nodes):
-        found = matcher.match(node)
+        found = reader.match(node)
         if found is None:
             continue
         x, layer = found
-        name = f"rms_norm_{fused}"
+        name = f"{prefix}_{fused}"
         fused += 1
         model.add_module(name, layer)
         with model.graph.inserting_before(node):
@@ -159,3 +167,9 @@ def fuse_rms_norm(model: nn.Module) -> nn.Module:
         model.delete_all_unused_submodules()
         model.recompile()
     return model
+
+
+def fuse_rms_norm(model: nn.Module) -> nn.Module:
+    """Put one RMSNorm module in the place of every chain that computes one
+    (replace_chains)."""
+    return replace_chains(model, _Matcher, "rms_norm")

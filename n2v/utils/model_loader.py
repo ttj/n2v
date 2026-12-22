@@ -19,6 +19,7 @@ from onnx import helper, numpy_helper, shape_inference, version_converter
 from onnx2torch import convert
 
 from n2v.errors import ModelError, UnsupportedError
+from n2v.utils.erf_gelu import fuse_erf_gelu
 from n2v.utils.rms_norm import fuse_rms_norm
 from n2v.utils.onnx_resize import COORDINATE_RULES, NEAREST_RULES, is_block_copy
 
@@ -541,8 +542,8 @@ def load_onnx(
     constant becomes a constant, a subgraph that computes shapes is folded
     to constants with the batch axis fixed to 1, and quantize and dequantize
     nodes over constants are folded into initializers. A file of an opset the converter has no rule for is
-    converted to opset 13 first. An RMSNorm that the file spells out node by
-    node becomes one module (n2v.utils.rms_norm).
+    converted to opset 13 first. An RMSNorm or a GELU that the file spells out
+    node by node becomes one module (n2v.utils.rms_norm, n2v.utils.erf_gelu).
 
     Args:
         onnx_path: Path to the ONNX file.
@@ -617,7 +618,7 @@ def load_onnx(
         # Constant-fold the upgraded graph first to remove those bare
         # Constants, then retry the conversion.
         pytorch_model = convert(_simplify(upgraded))
-    pytorch_model = fuse_rms_norm(pytorch_model)
+    pytorch_model = fuse_erf_gelu(fuse_rms_norm(pytorch_model))
     pytorch_model.eval()
     # The input shape the file declares, None for an open axis. The reach
     # reads it for the tensor an input set stands for.

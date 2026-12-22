@@ -1925,7 +1925,7 @@ _SPATIAL_CONSUMERS = frozenset({
 # toward "keep flat" is soundness-safe (an actual conv reached with a flat set
 # raises loudly), so only well-understood layout-preserving ops are listed.
 _SPATIAL_PASSTHROUGH = frozenset({
-    'ReLU', 'ReLU6', 'LeakyReLU', 'Sigmoid', 'Tanh', 'GELU', 'ELU',
+    'ReLU', 'ReLU6', 'LeakyReLU', 'Sigmoid', 'Tanh', 'GELU', 'ErfGELU', 'ELU',
     'BatchNorm1d', 'BatchNorm2d', 'BatchNorm3d', 'Dropout', 'Dropout2d', 'Identity',
     'ZeroPad2d', 'ConstantPad2d',
     'OnnxBinaryMathOperation', 'OnnxClip', 'OnnxPadStatic', 'OnnxPadDynamic',

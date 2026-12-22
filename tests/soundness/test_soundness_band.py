@@ -34,7 +34,7 @@ from n2v.nn import NeuralNetwork
 from n2v.nn.layer_ops.sigmoid_reach import _SMOOTH as _SMOOTH_SIGMOID
 from n2v.nn.layer_ops.tanh_reach import _SMOOTH as _SMOOTH_TANH
 from n2v.nn.reach import _graph_joins_branches
-from n2v.reachability.layers._band import _shifted, band_star
+from n2v.reachability.layers._band import _CUT, _shifted, band_star
 from n2v.reachability.layers.layer_norm import _INVERSE_ROOT
 from n2v.reachability.registry import RULES
 from n2v.reachability.rule import NodeInputs, RuleOptions
@@ -235,14 +235,28 @@ def test_a_clip_without_a_kink_in_range_adds_nothing():
 
 @pytest.mark.parametrize("given", list(_INPUTS))
 @pytest.mark.parametrize("op", ["Softmax", "MatMul"])
-def test_the_band_is_never_wider_than_the_box(op, given):
-    """The rules under 'standard' return the box of the ranges."""
+def test_the_band_is_hardly_wider_than_the_box(op, given):
+    """The rules under 'standard' return the box of the ranges. The band
+    passes an end of it by at most the share _CUT of its width, below which
+    no row cuts it."""
     reach, _ = _OPS[op]
     star = _star(*_INPUTS[given])
     (box,), (out,) = reach(star, RuleOptions()), reach(star, BAND)
     (l, u), (low, high) = ([np.ravel(end) for end in s.bounds()] for s in (box, out))
-    slack = 1e-7 * (1.0 + np.abs(l) + np.abs(u))
+    slack = _CUT * (u - l) + 1e-7 * (1.0 + np.abs(l) + np.abs(u))
     assert np.all(low >= l - slack) and np.all(high <= u + slack)
+
+
+@pytest.mark.parametrize("excess, rows", [(0.9 * _CUT, 0), (1.1 * _CUT, 2)])
+def test_a_row_cuts_only_what_passes_the_interval_by_a_share_of_it(excess, rows):
+    """A line of width 2 around an interval that is a little narrower. For a
+    small input set nearly every entry of a layer is of this kind, and a row
+    for each filled the memory of a run."""
+    line = Star._trusted(np.array([[0.0, 1.0]]), np.zeros((0, 1)), np.zeros((0, 1)), -np.ones((1, 1)),
+                         np.ones((1, 1)), rounding_radius=np.zeros(1))
+    end = np.array([1.0 / (1.0 + 2.0 * excess)])       # 1 is past it by the share `excess` of the width 2 end
+    out = band_star(line, np.zeros(1), -end, end)
+    assert out.C.shape[0] == rows
 
 
 def test_a_wide_input_gives_the_range_of_the_function():

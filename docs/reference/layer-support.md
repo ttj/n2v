@@ -70,6 +70,8 @@ The method `'exact'` for a whole run takes a Star or an ImageStar. With a Zono, 
 ```{include} ../_generated/reference/layer_support_activations.md
 ```
 
+GELU is also the layer that `load_onnx` makes of the nodes Div, Erf, Add and Mul that spell it out in an ONNX file.
+
 ### Normalization
 
 ```{include} ../_generated/reference/layer_support_normalization.md

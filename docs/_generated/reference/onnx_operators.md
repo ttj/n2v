@@ -11,6 +11,7 @@
 | `LeakyRelu` | LeakyReLU |
 | `Sigmoid` | Sigmoid |
 | `Tanh` | Tanh |
+| `Div, Erf, Add, Mul, Mul of a GELU` | GELU |
 | `Erf` | Erf |
 | `Clip` | Clip |
 | `Sign` | Sign |

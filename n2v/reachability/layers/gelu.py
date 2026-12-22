@@ -2,8 +2,10 @@
 GELU, x P(x) with P the distribution function of the standard normal
 distribution, and its approximation 0.5 x (1 + tanh(g(x))) with
 g(x) = sqrt(2 / pi) (x + 0.044715 x^3), which vision encoders such as SigLIP use.
+A file that spells GELU out with Erf and a rounded constant computes x P(k x)
+with k within 1e-6 of 1 (n2v.utils.erf_gelu).
 
-Both fall until x = -0.752, where they take their least value, and rise
+They fall until x = -0.752, where they take their least value, and rise
 after it. They are convex near 0 and concave outside. The rules are those of
 _curve.py.
 
@@ -17,11 +19,15 @@ Since |s''| <= s' <= exp(-|z|), and |z|, z' and |z''| grow with |x|, its size
 on an interval is at most exp(-|z|) at the end nearer to 0 times
 2 z' + |x| (z'^2 + |z''|) at the other end.
 
+x P(k x) is GELU(k x) / k. So its first derivative is that of GELU at k x, and
+its second derivative is k times that of GELU at k x.
+
 Accuracy assumed: scipy's ndtr is within (4 + x^2) 2^-50 of P(x), relative to
 it. (Measured: 3 units of roundoff near 0 and 2,072 at x = -37, where this
 allows about 11,000.) A result below 1e-290 is given that much room instead.
 """
 
+from functools import lru_cache
 from typing import List
 
 import numpy as np
@@ -34,6 +40,7 @@ from n2v.reachability.layers._curve import SmoothFunction, curve_box, curve_star
 from n2v.reachability.layers.silu import times_factor
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, Star, Zono
+from n2v.utils.erf_gelu import ErfGELU
 from n2v.utils.ns_certificate import _add_dir, _mul_dir
 
 _DENSITY_AT_0 = 0.3989422804014327       # 1 / sqrt(2 pi)
@@ -49,18 +56,26 @@ def _nearest_to_0(p: np.ndarray, q: np.ndarray) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 # GELU                                                                          #
 # --------------------------------------------------------------------------- #
-def _exact_enclosure(x: np.ndarray):
-    """x times bounds of P(x) (module docstring)."""
+def _probability(x: np.ndarray, side: float) -> np.ndarray:
+    """A bound of P(x) on the side given (module docstring)."""
     with np.errstate(under='ignore', over='ignore'):
         p = ndtr(x)
         error = np.minimum(p * (4.0 + x * x) * 2.0 ** -50, 1.0) + 1e-290
-    return times_factor(x, np.clip(_add_dir(p, -error, -1.0), 0.0, 1.0),
-                        np.clip(_add_dir(p, error, 1.0), 0.0, 1.0))
+    return np.clip(_add_dir(p, side * error, side), 0.0, 1.0)
+
+
+def _exact_enclosure(x: np.ndarray):
+    """x times bounds of P(x)."""
+    return times_factor(x, _probability(x, -1.0), _probability(x, 1.0))
 
 
 def _exact_curvature(p: np.ndarray, q: np.ndarray) -> np.ndarray:
     """See the module docstring."""
-    near = _nearest_to_0(p, q)
+    return _bend(_nearest_to_0(p, q))
+
+
+def _bend(near: np.ndarray) -> np.ndarray:
+    """The largest size of the second derivative of GELU on |x| >= near."""
     with np.errstate(under='ignore', over='ignore'):
         tail = _DENSITY_AT_0 * np.exp(-0.5 * np.minimum(near, 1e3) ** 2) * (near ** 2 - 2.0)
     return np.where(near >= 2.0, tail, np.where(near >= 1.4143, 0.108, 0.7979))
@@ -114,8 +129,21 @@ GELU_TANH = SmoothFunction(value=_tanh_value, enclosure=_tanh_enclosure,
                            low=-0.17004075057125407, high=np.inf)
 
 
+@lru_cache(maxsize=16)
+def _scaled_gelu(low: float, high: float) -> SmoothFunction:
+    """x P(k x) for a k in [low, high], near 1 (module docstring)."""
+    def enclosure(x):
+        near, far = np.where(x >= 0.0, low, high), np.where(x >= 0.0, high, low)
+        return times_factor(x, _probability(_mul_dir(x, near, -1.0), -1.0), _probability(_mul_dir(x, far, 1.0), 1.0))
+    return SmoothFunction(value=lambda x: x * ndtr(0.5 * (low + high) * x), enclosure=enclosure,
+                          curvature=lambda p, q: high * _bend(low * _nearest_to_0(p, q)), steepness=GELU.steepness,
+                          low=float(np.nextafter(GELU.low / low, -np.inf)), high=np.inf)
+
+
 def _function(layer) -> SmoothFunction:
     """The function that the module computes."""
+    if isinstance(layer, ErfGELU):
+        return _scaled_gelu(*layer.scale)
     return GELU_TANH if getattr(layer, 'approximate', 'none') == 'tanh' else GELU
 
 
@@ -124,7 +152,8 @@ def gelu_star_approx(layer, sets: List[Star], node: NodeInputs, options: RuleOpt
     and above the graph (curve_star of n2v.reachability.layers._curve).
 
     Args:
-        layer: The GELU module; `approximate` is read.
+        layer: The GELU module; `approximate` is read, or the constant of an
+            ErfGELU.
         sets: The input Stars; an ImageStar comes back as an ImageStar.
         node: Not read.
         options: `smooth_method` and, with 'band', `ranges` are read as in
