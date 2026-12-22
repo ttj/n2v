@@ -106,10 +106,14 @@ def _on_alarm(signum, frame):
 def _arm_timeout(timeout):
     """Self-enforce TIMEOUT via SIGALRM where available (POSIX competition host).
     On platforms without setitimer/SIGALRM (e.g. Windows, for local testing) this
-    is a no-op and we rely on the harness's hard kill at TIMEOUT+60."""
+    is a no-op and we rely on the harness's hard kill at TIMEOUT+60.
+
+    The alarm repeats every second until it is disarmed. One alarm can be
+    lost: Python drops an exception that is raised in a hook of a fork, and
+    the exact reach forks its workers all the time."""
     if hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"):
         signal.signal(signal.SIGALRM, _on_alarm)
-        signal.setitimer(signal.ITIMER_REAL, max(1.0, timeout))
+        signal.setitimer(signal.ITIMER_REAL, max(1.0, timeout), 1.0)
 
 
 def _disarm_timeout():
@@ -1062,5 +1066,16 @@ def main():
     return 0
 
 
+def _leave(code):
+    """End the process now, with its workers. A normal exit waits until every
+    LP worker has finished the task it holds, which after a timeout can take
+    longer than the instance had."""
+    for worker in multiprocessing.active_children():
+        worker.kill()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    _leave(main())
