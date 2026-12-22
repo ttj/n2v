@@ -185,12 +185,13 @@ def reach_layer(
         layer: The layer, a torch module (nn.Linear, nn.ReLU, nn.Conv2d, a
             module of a converted ONNX file, ...).
         input_sets: The input sets, all of one class (Star, ImageStar, Zono,
-            ImageZono, Box, Hexatope or Octatope).
+            ImageZono, Box, Hexatope, Octatope or ImplicitStar).
         method: 'exact' or 'approx'.
         node: What the node of the layer carries besides the sets: its
             other operands, its constants and plain arguments, the tracked
             tensor shapes and the bounds of its input. None means none.
-        options: The options of the rules. None means the defaults.
+        options: The options of the rules. None means the defaults. An
+            ImplicitStar always runs with smooth_method 'band'.
 
     Returns:
         The output sets.
@@ -223,6 +224,8 @@ def reach_layer(
     _check_layer(layer)
     node = NodeInputs() if node is None else node
     options = RuleOptions() if options is None else options
+    if set_class is ImplicitStar:
+        options = replace(options, smooth_method='band')       # the one relaxation it has rules for
 
     # Per-layer profiling region (a true no-op when profiling is disabled).
     with region(type(layer).__name__, LAYER, layer_type=type(layer).__name__):

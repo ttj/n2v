@@ -747,7 +747,7 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
 # These rules of a Star select, scale and add entries or call the functions of
 # _band.py, which take an ImplicitStar as well (n2v.reachability.layers._implicit).
 _SHARED_WITH_IMPLICIT_STAR = (
-    'Sigmoid', 'Tanh', 'GELU', 'SiLU', 'Erf', 'Sqrt', 'Reciprocal', 'Clip', 'LayerNorm', 'RMSNorm',
+    'Sigmoid', 'Tanh', 'GELU', 'SiLU', 'Erf', 'Clip', 'LayerNorm', 'RMSNorm',
     'Flatten', 'Reshape', 'Transpose', 'Squeeze', 'Unsqueeze', 'Slice', 'Gather', 'Split', 'Concat',
     'Identity', 'Cast', 'Dropout', 'Add', 'Sub', 'Mul', 'Div',
 )

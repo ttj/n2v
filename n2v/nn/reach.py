@@ -544,8 +544,6 @@ def reach_pytorch_model(
             f"Unsupported input set type: {type(input_set).__name__}. "
             f"Supported types: Star, ImageStar, ImplicitStar, Zono, ImageZono, Box, Hexatope, Octatope"
         )
-    if isinstance(input_set, ImplicitStar):
-        kwargs['smooth_method'] = 'band'          # the one relaxation it has rules for
     if method == 'exact' and not isinstance(input_set, (Star, ImageStar)):
         raise UnsupportedError(
             f"method='exact' has no rules for a {type(input_set).__name__}; "

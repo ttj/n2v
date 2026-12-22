@@ -59,7 +59,7 @@ from n2v.nn.layer_ops.dispatcher import reach_layer
 from n2v.nn.reach import reach_pytorch_model
 from n2v.reachability.registry import RULES, support_table
 from n2v.reachability.rule import NodeInputs
-from n2v.sets import Box, Hexatope, Octatope, Star, Zono
+from n2v.sets import Box, Hexatope, ImplicitStar, Octatope, Star, Zono
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.utils.model_loader import load_onnx
@@ -544,69 +544,69 @@ def test_a_smooth_torch_function_gets_the_rule_of_its_own_form(fn, kind):
 # --------------------------------------------------------------------------- #
 # The support table                                                             #
 # --------------------------------------------------------------------------- #
-_TABLE_SETS = (Star, ImageStar, Zono, ImageZono, Box, Hexatope, Octatope)
+_TABLE_SETS = (Star, ImageStar, Zono, ImageZono, Box, Hexatope, Octatope, ImplicitStar)
 
 # What n2v answers, cell by cell: a layer word on a set class, with the
 # methods that have a rule of their own there. "E" is a rule of the exact
 # method (the image of the set in real arithmetic), "A" a rule of the approx
 # method (a set that holds the image), "EA" both, "-" no rule: the cell is
-# refused. The columns are Star, ImageStar, Zono, ImageZono, Box, Hexatope and
-# Octatope.
+# refused. The columns are Star, ImageStar, Zono, ImageZono, Box, Hexatope,
+# Octatope and ImplicitStar.
 _SUPPORT = {
-    "Linear":          "E  -  E  -  A  E  E",
-    "ReLU":            "EA EA A  A  E  A  A",
-    "LeakyReLU":       "EA EA A  A  E  -  -",
-    "Sigmoid":         "A  A  A  A  E  -  -",
-    "Tanh":            "A  A  A  A  E  -  -",
-    "GELU":            "A  A  A  A  A  -  -",
-    "SiLU":            "A  A  A  A  A  -  -",
-    "Erf":             "A  A  A  A  A  -  -",
-    "Sqrt":            "A  A  A  A  E  -  -",
-    "Reciprocal":      "A  A  A  A  E  -  -",
-    "Clip":            "A  A  A  A  E  -  -",
-    "LayerNorm":       "A  A  A  A  A  -  -",
-    "RMSNorm":         "A  A  A  A  A  -  -",
-    "Sin":             "A  A  A  A  E  -  -",
-    "Cos":             "A  A  A  A  E  -  -",
-    "Softmax":         "A  -  A  -  A  -  -",
-    "Conv2d":          "-  E  -  E  -  -  -",
-    "Conv1d":          "E  -  E  -  A  -  -",
-    "ConvTranspose2d": "-  E  -  E  -  -  -",
-    "MaxPool2d":       "-  EA -  A  -  -  -",
-    "AvgPool2d":       "-  E  -  E  -  -  -",
-    "GlobalAvgPool":   "-  E  -  E  -  -  -",
-    "Flatten":         "E  E  E  E  E  E  E",
-    "BatchNorm":       "E  E  E  E  E  E  E",
-    "Pad":             "-  E  -  E  -  -  -",
-    "ReduceSum":       "E  E  E  E  E  -  -",
-    "ReduceMean":      "E  E  E  E  E  -  -",
-    "ReduceMax":       "E  E  E  E  E  -  -",
-    "ReduceMin":       "E  E  E  E  E  -  -",
-    "ReduceProd":      "E  E  E  E  E  -  -",
-    "ReduceLogSumExp": "E  E  E  E  E  -  -",
-    "Upsample":        "-  E  -  E  -  -  -",
-    "Neg":             "E  E  E  E  E  E  E",
-    "Round":           "A  A  A  A  A  -  -",
-    "Floor":           "A  A  A  A  A  -  -",
-    "Ceil":            "A  A  A  A  A  -  -",
-    "Cast":            "E  E  E  E  E  E  E",
-    "Transpose":       "E  E  E  E  E  -  -",
-    "Sign":            "EA EA A  A  A  -  -",
-    "Squeeze":         "E  -  E  -  E  E  E",
-    "Unsqueeze":       "E  -  E  -  E  E  E",
-    "Identity":        "E  E  E  E  E  E  E",
-    "Dropout":         "E  E  E  E  E  E  E",
-    "Reshape":         "E  E  E  E  E  E  E",
-    "Slice":           "E  E  E  E  E  -  -",
-    "Gather":          "E  E  E  E  E  -  -",
-    "Split":           "E  E  E  E  E  -  -",
-    "Concat":          "EA EA A  A  A  -  -",
-    "Add":             "EA EA EA EA EA E  E",
-    "Sub":             "EA EA EA EA EA E  E",
-    "Mul":             "EA EA EA EA EA -  -",
-    "Div":             "EA EA EA EA EA -  -",
-    "MatMul":          "EA -  EA -  A  E  E",
-    "Pow":             "EA EA EA EA E  -  -",
+    "Linear":          "E  -  E  -  A  E  E  E",
+    "ReLU":            "EA EA A  A  E  A  A  A",
+    "LeakyReLU":       "EA EA A  A  E  -  -  -",
+    "Sigmoid":         "A  A  A  A  E  -  -  A",
+    "Tanh":            "A  A  A  A  E  -  -  A",
+    "GELU":            "A  A  A  A  A  -  -  A",
+    "SiLU":            "A  A  A  A  A  -  -  A",
+    "Erf":             "A  A  A  A  A  -  -  A",
+    "Sqrt":            "A  A  A  A  E  -  -  -",
+    "Reciprocal":      "A  A  A  A  E  -  -  -",
+    "Clip":            "A  A  A  A  E  -  -  A",
+    "LayerNorm":       "A  A  A  A  A  -  -  A",
+    "RMSNorm":         "A  A  A  A  A  -  -  A",
+    "Sin":             "A  A  A  A  E  -  -  -",
+    "Cos":             "A  A  A  A  E  -  -  -",
+    "Softmax":         "A  -  A  -  A  -  -  A",
+    "Conv2d":          "-  E  -  E  -  -  -  -",
+    "Conv1d":          "E  -  E  -  A  -  -  -",
+    "ConvTranspose2d": "-  E  -  E  -  -  -  -",
+    "MaxPool2d":       "-  EA -  A  -  -  -  -",
+    "AvgPool2d":       "-  E  -  E  -  -  -  -",
+    "GlobalAvgPool":   "-  E  -  E  -  -  -  -",
+    "Flatten":         "E  E  E  E  E  E  E  E",
+    "BatchNorm":       "E  E  E  E  E  E  E  -",
+    "Pad":             "-  E  -  E  -  -  -  -",
+    "ReduceSum":       "E  E  E  E  E  -  -  E",
+    "ReduceMean":      "E  E  E  E  E  -  -  E",
+    "ReduceMax":       "E  E  E  E  E  -  -  -",
+    "ReduceMin":       "E  E  E  E  E  -  -  -",
+    "ReduceProd":      "E  E  E  E  E  -  -  -",
+    "ReduceLogSumExp": "E  E  E  E  E  -  -  -",
+    "Upsample":        "-  E  -  E  -  -  -  -",
+    "Neg":             "E  E  E  E  E  E  E  E",
+    "Round":           "A  A  A  A  A  -  -  -",
+    "Floor":           "A  A  A  A  A  -  -  -",
+    "Ceil":            "A  A  A  A  A  -  -  -",
+    "Cast":            "E  E  E  E  E  E  E  E",
+    "Transpose":       "E  E  E  E  E  -  -  E",
+    "Sign":            "EA EA A  A  A  -  -  -",
+    "Squeeze":         "E  -  E  -  E  E  E  E",
+    "Unsqueeze":       "E  -  E  -  E  E  E  E",
+    "Identity":        "E  E  E  E  E  E  E  E",
+    "Dropout":         "E  E  E  E  E  E  E  E",
+    "Reshape":         "E  E  E  E  E  E  E  E",
+    "Slice":           "E  E  E  E  E  -  -  E",
+    "Gather":          "E  E  E  E  E  -  -  E",
+    "Split":           "E  E  E  E  E  -  -  E",
+    "Concat":          "EA EA A  A  A  -  -  A",
+    "Add":             "EA EA EA EA EA E  E  A",
+    "Sub":             "EA EA EA EA EA E  E  A",
+    "Mul":             "EA EA EA EA EA -  -  A",
+    "Div":             "EA EA EA EA EA -  -  A",
+    "MatMul":          "EA -  EA -  A  E  E  A",
+    "Pow":             "EA EA EA EA E  -  -  -",
 }
 
 _TH, _TW, _TC = 2, 4, 2                 # the image of the table's cells
@@ -628,6 +628,8 @@ def _table_set(set_class, word=None):
                                      shape=shape)
     if set_class is Box:
         return Box(lo, hi)
+    if set_class is ImplicitStar:
+        return ImplicitStar.from_box(lo, hi)
     return set_class.from_bounds(lo.reshape(-1, 1), hi.reshape(-1, 1))
 
 
@@ -756,16 +758,19 @@ def test_every_rule_is_filed_under_its_own_name():
     `<layer>_<set>_<method>`, and it is filed under that method, under a set
     class of that set word, and with the rules that share its layer part.
     Catches a row of the table that points at the rule of another layer
-    word, of another set type or of the other method."""
+    word, of another set type or of the other method. An ImplicitStar has
+    rules of its own and shares others with the Star."""
     set_words = {Star: "star", ImageStar: "star", Zono: "zono",
                  ImageZono: "zono", Box: "box", Hexatope: "hexatope",
-                 Octatope: "octatope"}
+                 Octatope: "octatope", ImplicitStar: "implicit"}
     layer_parts = {}
     for (word, set_class, method), rule in RULES.items():
         layer_part, set_word, method_word = rule.__name__.rsplit("_", 2)
         filed = f"{rule.__name__} under ({word}, {set_class.__name__}, {method})"
         assert method_word == method, filed
-        assert set_word == set_words[set_class], filed
+        shared_with_star = (set_class is ImplicitStar
+                            and rule is RULES.get((word, Star, method)))
+        assert set_word == set_words[set_class] or shared_with_star, filed
         layer_parts.setdefault(word, set()).add(layer_part)
     shared = {word: parts for word, parts in layer_parts.items()
               if len(parts) != 1}
