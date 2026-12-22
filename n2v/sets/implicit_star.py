@@ -42,6 +42,18 @@ Rounding
     absolute values alone would multiply the matrices |W| of all layers instead,
     which grows with the depth like a product of norms.
 
+Known sums
+    The exact values of a softmax sum to 1, those of a LayerNorm before its
+    scale and shift to 0. For entries y with the sum S and any number c,
+        g y = sum_i (g_i - c) y_i + c S,
+    so a pass that reaches y may take the same c from all their coefficients.
+    What the errors of y add to the bound is then sum_i |g_i - c| r_i, which the
+    median of the g_i with the weights r_i makes smallest. The affine part of y
+    changes by c (sum_i W_i) x, which is small, since the sum over the group
+    hardly depends on x: to first order it is S. Every c is right, so its choice
+    needs no proof. The subtraction rounds, which costs at most
+    u |g_i - c| |y_i|.
+
 Products
     A product of two entries is (x - q) (y - k) plus terms that are linear in x
     and y. product_rest bounds the first part, summed over the terms of a matrix
@@ -88,6 +100,8 @@ _CUT_TO_INTERVAL = True
 # Whether a product uses what ties its factors (product_rest). The band of a
 # Star uses the ranges only, so tests that compare turn it off.
 _JOINT_PRODUCTS = True
+# Whether the pass uses the sums that a rule knows. A Star does not.
+_KNOWN_SUMS = True
 # product_rest takes ellipsoids for sums of at least, and sums and differences
 # for sums of at most this many products.
 _ELLIPSOID_FROM, _PAIRS_UP_TO = 8, 32
@@ -122,11 +136,15 @@ class _Step:
         estimate: The bounds from the pass, once they were asked for.
         floor: What underflow in the maps can cost at most.
         widest: The largest number of entries of this step and all before it.
+        sums: Entries of the shape (groups, n), none of them twice, and the
+            number S that the exact values of each group sum to, or None
+            (module docstring, Known sums).
     """
 
     def __init__(self, terms: Sequence[Tuple['_Step', object]], constant: np.ndarray,
                  error: Optional[np.ndarray] = None, kept: Optional[np.ndarray] = None,
-                 low: Optional[np.ndarray] = None, high: Optional[np.ndarray] = None):
+                 low: Optional[np.ndarray] = None, high: Optional[np.ndarray] = None,
+                 sums: Optional[Tuple[np.ndarray, float]] = None):
         self.number = next(_numbers)
         self.constant = np.asarray(constant, dtype=np.float64).reshape(-1)
         m = self.dim = self.constant.size
@@ -136,6 +154,7 @@ class _Step:
         self.low = np.full(m, -np.inf) if low is None else np.asarray(low, dtype=np.float64).reshape(-1)
         self.high = np.full(m, np.inf) if high is None else np.asarray(high, dtype=np.float64).reshape(-1)
         self.estimate = None
+        self.sums = sums
         self.widest = max([m] + [source.widest for source, _ in self.terms])
         size = _add_dir(np.abs(self.constant), self.error, 1.0)
         # g b_k is a sum of m products.
@@ -158,6 +177,26 @@ class _Step:
             raise ValueError("a step of an implicit star has an entry without a finite bound")
 
 
+def _without_common_part(step: _Step, g: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The coefficients g of a step with known sums, less one number c per row
+    and group (module docstring, Known sums).
+
+    Returns:
+        The new coefficients, the computed sum of the c S of each row, and a
+        bound of what rounding costs each row.
+    """
+    groups, total = step.sums
+    values = g[:, groups]                                                       # (rows, groups, n)
+    order = np.argsort(values, axis=2)
+    below = np.cumsum(np.take_along_axis(np.broadcast_to(step.width[groups], values.shape), order, axis=2), axis=2)
+    middle = np.argmax(below >= 0.5 * below[:, :, -1:], axis=2)[:, :, None]
+    c = np.take_along_axis(values, np.take_along_axis(order, middle, axis=2), axis=2)
+    out = g.copy()
+    out[:, groups] = values - c
+    return out, c.sum(axis=(1, 2)) * total, (_U * (np.abs(out) @ step.size)
+                                             + _gamma(len(groups) + 1) * abs(total) * np.abs(c).sum(axis=(1, 2)))
+
+
 def _go_back(seeds: Sequence[Tuple[_Step, np.ndarray]], visit) -> Tuple[np.ndarray, np.ndarray, float, int]:
     """Goes back from the functions sum_i G_i x_i, one per row, to the input
     box. `seeds` holds the steps x_i with their coefficients G_i. visit(step, g)
@@ -173,7 +212,7 @@ def _go_back(seeds: Sequence[Tuple[_Step, np.ndarray]], visit) -> Tuple[np.ndarr
     """
     rows = seeds[0][1].shape[0]
     center, lost = np.zeros(rows), np.zeros(rows)
-    floor, visited, longest = _FLOOR, 0, 0
+    floor, visited, longest, edges = _FLOOR, 0, 0, len(seeds)
     waiting = {}
     for step, G in seeds:
         waiting[step.number] = (step, G + waiting[step.number][1] if step.number in waiting else G)
@@ -183,20 +222,25 @@ def _go_back(seeds: Sequence[Tuple[_Step, np.ndarray]], visit) -> Tuple[np.ndarr
     while waiting:
         step, g = waiting.pop(max(waiting))
         visited, longest = visited + 1, max(longest, step.dim)
+        if step.sums is not None:
+            g, shift, cost = _without_common_part(step, g)
+            center = center + shift
+            lost += cost + _U * np.abs(center)
         center = center + g @ step.constant
         lost += _U * np.abs(center)
         floor += step.floor
         visit(step, g)
         if step.kept is not None:
             g = np.where(step.kept, g, 0.0)
+        edges += len(step.terms)
         for source, W in step.terms:
             back = W.back(g)
             if source.number in waiting:
                 back = back + waiting[source.number][1]
                 lost += _U * (np.abs(back) @ source.size)
             waiting[source.number] = (source, back)
-    # `lost` has two sums over the entries of a step for every step.
-    return center, lost, floor, longest + 4 * visited + 8
+    # `lost` has at most three sums over the entries of a step for every step, and one per edge of the graph.
+    return center, lost, floor, longest + edges + 6 * visited + 8
 
 
 def _bounds_back(step: _Step, G: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -434,10 +478,15 @@ class ImplicitStar:
         return cls.combined([(s, SelectMap(np.arange(s.dim), s.dim, start + np.arange(s.dim), ends[-1]))
                              for s, start in zip(pieces, ends)], np.zeros(ends[-1]))
 
-    def within_band(self, error: np.ndarray, low: np.ndarray, high: np.ndarray) -> 'ImplicitStar':
+    def within_band(self, error: np.ndarray, low: np.ndarray, high: np.ndarray,
+                    sums: Optional[Tuple[np.ndarray, float]] = None) -> 'ImplicitStar':
         """All y with low <= y <= high and |y - x| <= error for a point x of
         this set, entry by entry. An entry whose error is not below half of its
-        interval is a variable over the interval."""
+        interval is a variable over the interval.
+
+        `sums` holds entries of the shape (groups, n), none of them twice, and a
+        number: the exact y of each group sum to it. Bounds use that, and the
+        sets computed from this one keep it for this one."""
         s = self._step
         middle, half = outward_center_radius(low, high)
         error = np.asarray(error, dtype=np.float64).reshape(-1)
@@ -447,7 +496,8 @@ class ImplicitStar:
             terms, constant = s.terms, s.constant
         else:
             terms, constant = [(s, identity(s.dim))], np.zeros(s.dim)
-        return ImplicitStar(_Step(terms, np.where(tied, constant, middle), error, tied, low, high))
+        return ImplicitStar(_Step(terms, np.where(tied, constant, middle), error, tied, low, high,
+                                  sums if _KNOWN_SUMS else None))
 
     def ranges(self) -> Tuple[np.ndarray, np.ndarray]:
         """Bounds of every entry, two arrays of `dim` numbers."""

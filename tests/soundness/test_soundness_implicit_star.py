@@ -10,11 +10,12 @@ Three oracles:
   but rounding is left, joins of branches, and coefficients that cancel.
 * The layers. For exact points x of the box the exact output y is computed with
   60 digits, and linear functions of the pair (x, y) must keep their bounds.
-* The Star. Without the cut to the interval of a rule and without the joint
-  bounds of products, both sets hold the same lines and errors, so their
+* The Star. Without the cut to the interval of a rule, the joint bounds of
+  products and the known sums, both sets hold the same lines and errors, so their
   interval estimates agree up to rounding.
 
-Products of two entries and the rest of the softmax are bounded by functions
+Known sums are rows over the set, so there a linear program is the oracle: its
+optimum must lie inside the bounds. Products of two entries and the rest of the softmax are bounded by functions
 of their own, which are tested at exact points and where the bound is attained.
 """
 
@@ -27,6 +28,7 @@ import onnx
 import pytest
 import torch
 import torch.nn as nn
+from scipy.optimize import linprog
 
 import n2v
 import n2v.sets.implicit_star as implicit
@@ -40,9 +42,11 @@ from n2v.sets.structured_maps import DiagonalMap, GroupedMap, SelectMap, identit
 from n2v.sets.implicit_star import product_rest
 from n2v.utils.ns_certificate import _gamma
 from tests.cell_support import replay_onnx
-from tests.soundness.test_soundness_band import MP, _INPUTS, _OPS, _star
+from tests.soundness.test_soundness_band import _EPS, MP, _INPUTS, _OPS, _groups, _norm, _one, _softmax, _star
 
 BAND = RuleOptions(smooth_method='band')
+# The exact values have 60 digits, so their known sum is off by about 1e-58 while the bounds may be 0 -+ 1e-270.
+_DIGITS = Fraction(1, 10 ** 50)
 _BOXES = [name for name, (_, _, row) in _INPUTS.items() if row is None]
 
 
@@ -282,6 +286,142 @@ def test_a_box_that_is_none_is_refused():
 
 
 # --------------------------------------------------------------------------- #
+# Known sums                                                                    #
+# --------------------------------------------------------------------------- #
+def _program(s):
+    """The set as a linear program over the errors e of all its steps, each in
+    [-1, 1]: x = V e + c for the last step, and rows A e = b for the known sums."""
+    steps, waiting = {}, [s._step]
+    while waiting:
+        step = waiting.pop()
+        steps[step.number] = step
+        waiting += [source for source, _ in step.terms if source.number not in steps]
+    n, first, form, A, b = sum(step.dim for step in steps.values()), 0, {}, [], []
+    for number in sorted(steps):
+        step = steps[number]
+        V, c = np.zeros((step.dim, n)), step.constant.copy()
+        for source, W in step.terms:
+            M = W.dense() * (1.0 if step.kept is None else step.kept[:, None])
+            V, c = V + M @ form[source.number][0], c + M @ form[source.number][1]
+        V[:, first:first + step.dim] += np.diag(step.error)
+        first, form[number] = first + step.dim, (V, c)
+        if step.sums is not None:
+            groups, total = step.sums
+            A += [V[at].sum(axis=0) for at in groups]
+            b += [total - c[at].sum() for at in groups]
+    A, b = np.array(A), np.array(b)
+    size = np.abs(A).max(axis=1)                       # the tolerance of the solver is absolute
+    return form[s._step.number] + (A / size[:, None], b / size)
+
+
+def _two_layers(rng, first, second, half):
+    """A layer with known sums, a matrix, and another one or None."""
+    c = rng.normal(size=6)
+    (s,) = _OPS[first][0](ImplicitStar.from_box(c - half, c + half), BAND)
+    if second is not None:
+        (s,) = _OPS[second][0](s.affine_map(2.0 * rng.normal(size=(6, 6)), rng.normal(size=6)), BAND)
+    return s
+
+
+@pytest.mark.parametrize("half", [0.01, 0.2, 1.0])
+@pytest.mark.parametrize("first, second", [("Softmax", None), ("LayerNorm", None), ("Softmax", "LayerNorm"),
+                                           ("LayerNorm", "Softmax"), ("LayerNorm", "LayerNorm")])
+def test_known_sums_against_a_linear_program(first, second, half):
+    """The largest value of a function over the set with the rows of the sums
+    is below its bound: any c is a multiplier of those rows. Most bounds are
+    closer together than without the sums."""
+    narrower = []
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        s = _two_layers(rng, first, second, half)
+        V, c, A, b = _program(s)
+        assert len(A) in ((2, 4) if second else (2,))        # 2: nothing ties the second layer to the first
+        G = np.vstack([np.eye(6)[:2], rng.normal(size=(6, 6))])
+        low, high = s.function_bounds(G)
+        for g, a, z in zip(G, low, high):
+            for sign, end in ((1.0, a), (-1.0, -z)):
+                found = linprog(sign * (g @ V), A_eq=A, b_eq=b, bounds=(-1.0, 1.0), method="highs",
+                                options={"primal_feasibility_tolerance": 1e-10, "dual_feasibility_tolerance": 1e-10})
+                assert found.status == 0 and end <= found.fun + sign * (g @ c) + 1e-8
+        tagged, waiting = [], [s._step]
+        while waiting:
+            step = waiting.pop()
+            waiting += [source for source, _ in step.terms]
+            if step.sums is not None:
+                tagged.append((step, step.sums))
+                step.sums = None
+        plain = s.function_bounds(G)
+        for step, sums in tagged:
+            step.sums = sums
+        narrower.append(high - low < 0.999 * (plain[1] - plain[0]))
+    assert np.mean(narrower) > 0.5
+
+
+@pytest.mark.parametrize("given", _BOXES)
+@pytest.mark.parametrize("op, total", [("Softmax", 1.0), ("LayerNorm", 0.0)])
+def test_a_known_sum_is_known_up_to_rounding(op, total, given):
+    """The entries of a group with one coefficient, however wide the box is."""
+    _, out, _, _ = _reached(op, given)
+    C = np.kron(np.eye(2), np.ones(3)) * np.array([[3.0], [-0.7]])
+    low, high = out.function_bounds(C)
+    exact = C.sum(axis=1) / 3.0 * total
+    assert np.all(low <= exact) and np.all(exact <= high) and np.max(high - low) < 1e-13
+
+
+@pytest.mark.parametrize("half", [0.0, 0.1, 3.0])
+def test_the_sum_belongs_to_the_groups_of_the_layer(half):
+    """With a scale and a shift the outputs of a LayerNorm do not sum to 0, and a
+    softmax over the first axis sums to 1 along that axis."""
+    scaled = nn.LayerNorm(3, eps=_EPS).double()
+    weight, bias = [1.0, 2.0, -1.0], [0.5, 0.0, 0.25]
+    with torch.no_grad():
+        scaled.weight.copy_(torch.tensor(weight))
+        scaled.bias.copy_(torch.tensor(bias))
+    norm = _groups(_norm(True), 3)
+    cases = [(_one('LayerNorm', scaled, shapes=((2, 3),), dtype='float64'),
+              lambda x: [w * v + b for w, v, b in zip(weight * 2, norm(x), bias * 2)]),
+             (_one('Softmax', nn.Softmax(0), shapes=((2, 3),)),
+              lambda x: list(np.array([_softmax(x[k::3]) for k in range(3)], dtype=object).T.ravel()))]
+    rng = np.random.default_rng(0)
+    c = rng.normal(size=6)
+    C = np.vstack([np.kron(np.eye(2), np.ones(3)), np.tile(np.eye(3), 2), rng.normal(size=(20, 6))])
+    for reach, f in cases:
+        (out,) = reach(ImplicitStar.from_box(c - half, c + half), BAND)
+        low, high = out.function_bounds(C)
+        for t in np.vstack([np.zeros(6), np.ones(6), rng.integers(0, 2, (20, 6))]):
+            x = [Fraction(a) + Fraction(w) * (Fraction(b) - Fraction(a)) for a, b, w in zip(c - half, c + half, t)]
+            values = _fractions(C) @ np.array(_exact_y(f, x), dtype=object)
+            assert all(Fraction(a) - _DIGITS <= v <= Fraction(b) + _DIGITS for a, v, b in zip(low, values, high))
+
+
+@pytest.mark.parametrize("total", [0.0, 1.0, 0.75])
+def test_what_a_known_sum_costs_in_rounding(total, monkeypatch):
+    """Points whose groups of four sum to `total` exactly: multiples of 2^-50
+    below 8. With coefficients of all sizes, g x differs from the new
+    coefficients times x plus the common part by no more than the stated cost,
+    and that is no more than a few times too much."""
+    used = []
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        x, groups = rng.integers(-2 ** 50, 2 ** 50, 8) / 2.0 ** 50, rng.permutation(8).reshape(2, 4)
+        x[groups[:, 0]] = total - x[groups[:, 1:]].sum(axis=1)
+        s = ImplicitStar.from_box(x, x).within_band(np.zeros(8), x - 1.0, x + 1.0, (groups, total))
+        g = sum(rng.normal(size=(8, n)) * 10.0 ** rng.integers(-6, 7, (8, 1)) for n in (8, 1))
+        rest, shift, cost = implicit._without_common_part(s._step, g)
+        off = (_fractions(g) - _fractions(rest)) @ _fractions(x) - _fractions(shift)
+        assert all(abs(v) <= Fraction(c) for v, c in zip(off, cost))
+        used += [float(abs(v)) / c for v, c in zip(off, cost)]
+        low, high = s.function_bounds(g)
+        assert all(Fraction(a) <= v <= Fraction(b) for a, v, b in zip(low, _fractions(g) @ _fractions(x), high))
+    assert max(used) > 0.1
+    # The other roundings are larger than this one here, so the bounds alone would not show that it is added.
+    plain = implicit._without_common_part
+    monkeypatch.setattr(implicit, "_without_common_part", lambda step, g: plain(step, g)[:2] + (np.ones(len(g)),))
+    wide = s.function_bounds(g)
+    assert np.all(wide[0] <= low - 0.99) and np.all(wide[1] >= high + 0.99)
+
+
+# --------------------------------------------------------------------------- #
 # The layers                                                                    #
 # --------------------------------------------------------------------------- #
 def _reached(op, given):
@@ -296,10 +436,12 @@ def _reached(op, given):
 @pytest.mark.parametrize("op", list(_OPS))
 def test_a_layer_holds_every_input_with_its_output(op, given):
     """Every entry of y, and linear functions of x and y together: a set that
-    lost the tie between the two, or has it with a wrong sign, fails there."""
+    lost the tie between the two, or has it with a wrong sign, fails there.
+    With the sums of neighbours in y, a wrong known sum fails as well."""
     box, out, l, u = _reached(op, given)
     rng = np.random.default_rng(0)
-    C = np.vstack([np.eye(6 + out.dim), rng.normal(size=(20, 6 + out.dim))])
+    sums = np.array([[float(i <= k < i + 3) for k in range(out.dim)] for i in range(out.dim)])
+    C = np.vstack([np.eye(6 + out.dim), np.hstack([np.zeros((out.dim, 6)), sums]), rng.normal(size=(20, 6 + out.dim))])
     low, high = ImplicitStar.stacked([box, out]).function_bounds(C)
     least, most = out.ranges()
     T = np.vstack([np.zeros((1, 6)), np.ones((1, 6)), rng.integers(0, 2, (10, 6)), rng.integers(0, 9, (10, 6)) / 8.0])
@@ -308,7 +450,7 @@ def test_a_layer_holds_every_input_with_its_output(op, given):
         y = _exact_y(_OPS[op][1], x)
         assert all(Fraction(a) <= v <= Fraction(b) for a, v, b in zip(least, y, most))
         values = _fractions(C) @ np.array(x + y, dtype=object)
-        assert all(Fraction(a) <= v <= Fraction(b) for a, v, b in zip(low, values, high)), (op, given)
+        assert all(Fraction(a) - _DIGITS <= v <= Fraction(b) + _DIGITS for a, v, b in zip(low, values, high)), (op, given)
 
 
 @pytest.mark.parametrize("given", [name for name in _BOXES if name != "a point"])
@@ -324,6 +466,7 @@ def test_the_bounds_are_the_estimate_of_the_star(op, given, monkeypatch):
     cut_low, cut_high = _reached(op, given)[1].ranges()
     monkeypatch.setattr(implicit, "_CUT_TO_INTERVAL", False)
     monkeypatch.setattr(implicit, "_JOINT_PRODUCTS", False)
+    monkeypatch.setattr(implicit, "_KNOWN_SUMS", False)
     low, high = _reached(op, given)[1].ranges()
     size = 1.0 + np.abs(lo) + np.abs(hi)
     less, more = 1e-9 * (hi - lo) + 1e-11 * size, 1e-13 * size
@@ -665,5 +808,6 @@ def test_a_transformer(transformer, eps, monkeypatch):
     assert np.all(low >= lo - room) and np.all(high <= hi + room)
     monkeypatch.setattr(implicit, "_CUT_TO_INTERVAL", False)
     monkeypatch.setattr(implicit, "_JOINT_PRODUCTS", False)
+    monkeypatch.setattr(implicit, "_KNOWN_SUMS", False)
     (plain,) = net.reach(ImplicitStar.from_box(l, u), method='approx')
     assert np.allclose(plain.ranges(), (lo, hi), rtol=1e-9, atol=1e-10)
