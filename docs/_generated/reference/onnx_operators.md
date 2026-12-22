@@ -11,10 +11,16 @@
 | `LeakyRelu` | LeakyReLU |
 | `Sigmoid` | Sigmoid |
 | `Tanh` | Tanh |
+| `Erf` | Erf |
+| `Clip` | Clip |
 | `Sign` | Sign |
 | `Sin` | Sin |
 | `Cos` | Cos |
+| `Sqrt` | Sqrt |
+| `Reciprocal` | Reciprocal |
 | `Softmax` | Softmax |
+| `LayerNormalization` | LayerNorm |
+| `Pow, ReduceMean, Add, Sqrt, Div of an RMSNorm` | RMSNorm |
 | `MaxPool` | MaxPool2d |
 | `Pad` | Pad |
 | `Resize` | Upsample |

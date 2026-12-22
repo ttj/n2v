@@ -180,6 +180,9 @@ from n2v.reachability.layers.layer_norm import (
     layer_norm_box_approx,
     layer_norm_star_approx,
     layer_norm_zono_approx,
+    rms_norm_box_approx,
+    rms_norm_star_approx,
+    rms_norm_zono_approx,
 )
 from n2v.reachability.layers.reciprocal import (
     reciprocal_box_exact,
@@ -238,6 +241,7 @@ from n2v.sets import Box, Hexatope, Octatope, Star, Zono
 from n2v.utils import onnx_modules
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
+from n2v.utils.rms_norm import RMSNorm
 
 # The function that an OnnxFunction module wraps, and the word of the layer.
 _FUNCTION_WORDS = (
@@ -289,6 +293,8 @@ def layer_word(layer: nn.Module) -> Optional[str]:
         return 'Reciprocal'
     if isinstance(layer, (nn.LayerNorm, OnnxLayerNorm)):
         return 'LayerNorm'
+    if isinstance(layer, RMSNorm):
+        return 'RMSNorm'
     if isinstance(layer, (OnnxClip, nn.Hardtanh)):          # nn.ReLU6 is a Hardtanh
         return 'Clip'
     if isinstance(layer, OnnxFunction):
@@ -426,8 +432,16 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
     ('Sqrt', Box, 'exact'): sqrt_box_exact,
 
     ('LayerNorm', Star, 'approx'): layer_norm_star_approx,
+    ('LayerNorm', ImageStar, 'approx'): layer_norm_star_approx,
     ('LayerNorm', Zono, 'approx'): layer_norm_zono_approx,
+    ('LayerNorm', ImageZono, 'approx'): layer_norm_zono_approx,
     ('LayerNorm', Box, 'approx'): layer_norm_box_approx,
+
+    ('RMSNorm', Star, 'approx'): rms_norm_star_approx,
+    ('RMSNorm', ImageStar, 'approx'): rms_norm_star_approx,
+    ('RMSNorm', Zono, 'approx'): rms_norm_zono_approx,
+    ('RMSNorm', ImageZono, 'approx'): rms_norm_zono_approx,
+    ('RMSNorm', Box, 'approx'): rms_norm_box_approx,
 
     ('Reciprocal', Star, 'approx'): reciprocal_star_approx,
     ('Reciprocal', ImageStar, 'approx'): reciprocal_star_approx,

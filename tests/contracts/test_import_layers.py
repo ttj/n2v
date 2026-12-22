@@ -71,6 +71,7 @@ MOVES = {
     "n2v.utils.model_preprocessing": "models",
     "n2v.utils.onnx_modules": "models",
     "n2v.utils.onnx_resize": "models",
+    "n2v.utils.rms_norm": "models",
     "n2v.utils.quant_converters": "models",
     "n2v.utils.bounds_precomputation": "reachability",
     "n2v.utils.falsify": "verification",

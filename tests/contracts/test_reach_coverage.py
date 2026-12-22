@@ -13,9 +13,8 @@ answers; any other cell is refused with UnsupportedError. A change of what
 n2v supports changes that table.
 
 It also holds the refusals that no operation's own cells hold: an operation
-for which n2v has no rule at all (ONNX Clip, which ``load_onnx`` turns into
-``nn.ReLU6`` or ``OnnxClip``; torch functions next to the ones the graph walk
-converts, such as ``F.relu6`` and ``torch.clamp``), and ``method='exact'`` on
+for which n2v has no rule at all (torch functions next to the ones the graph
+walk converts, such as ``F.relu6`` and ``torch.clamp``), and ``method='exact'`` on
 a set type that has no exact rules. Each is checked on every set type: the
 promise is a refusal, or an answer that holds every true output.
 
@@ -64,6 +63,7 @@ from n2v.sets import Box, Hexatope, Octatope, Star, Zono
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.utils.model_loader import load_onnx
+from n2v.utils.rms_norm import RMSNorm
 from tests._oracles.membership import hwc
 from tests.cell_support import (assert_covered, flat_set, image_set, pixel_box,
                                 reach_model, reach_one_layer, replay_onnx,
@@ -545,6 +545,8 @@ _SUPPORT = {
     "Sqrt":            "A  A  A  A  E  -  -",
     "Reciprocal":      "A  A  A  A  E  -  -",
     "Clip":            "A  A  A  A  E  -  -",
+    "LayerNorm":       "A  A  A  A  A  -  -",
+    "RMSNorm":         "A  A  A  A  A  -  -",
     "Sin":             "A  A  A  A  E  -  -",
     "Cos":             "A  A  A  A  E  -  -",
     "Softmax":         "A  -  A  -  A  -  -",
@@ -647,6 +649,10 @@ def _table_layer(word, set_class):
         return OnnxSplit13(2, last), tracked
     if word in ("Sin", "Cos", "Sign"):
         return OnnxFunction(word), None
+    if word == "LayerNorm":
+        return nn.LayerNorm(shape[last]), tracked
+    if word == "RMSNorm":
+        return RMSNorm([last], 0.5), tracked
     if word in ("Round", "Floor", "Ceil"):
         return OnnxRound(word), None
     if word == "ReduceSum":

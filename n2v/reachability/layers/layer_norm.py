@@ -4,8 +4,9 @@ LayerNorm and RMSNorm: a group of k entries divided by its size.
     LayerNorm   y_i = w_i c_i / sqrt(mean(c^2) + eps) + b_i  with  c = x - mean(x)
     RMSNorm     the same with  c = x
 
-A group is k consecutive entries of the tensor in row-major order: the last
-axes of the tensor are the normalized ones. The mean divides by k, not by
+A group is the k entries that the mean gathers. A LayerNorm normalizes the last
+axes of the tensor, an RMSNorm the axes it names; the rules bring the entries
+of a group next to each other and put them back. The mean divides by k, not by
 k - 1. Below, s is the root and y the quotient c / s, before w and b.
 
 The range of y_i
@@ -46,18 +47,23 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
+import torch.nn as nn
 
 from n2v.config import resolve_lp_solver
 from n2v.errors import ModelError, UnsupportedError
 from n2v.nn.layer_ops._profiling import record_layer_neurons
 from n2v.nn.layer_ops.pow_reach import _pow_single_star
 from n2v.reachability.layers._curve import _tight_ranges, curve_star
+from n2v.reachability.layers._layout import image_index_tensor
 from n2v.reachability.layers._mccormick import mccormick_quotient
 from n2v.reachability.layers._scale_shift import scale_shift
 from n2v.reachability.layers.sqrt import SQRT
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, Star, Zono
 from n2v.sets._rounding import widened
+from n2v.sets.image_star import ImageStar
+from n2v.sets.image_zono import ImageZono
+from n2v.utils.lpsolver import _outward_lp_ranges
 from n2v.utils.ns_certificate import _add_dir, _div_dir, _mul_dir, outward_center_radius
 
 
@@ -165,12 +171,13 @@ def _quotient_star(star: Star, norm: _Norm, lp_solver: str) -> Star:
     """See the module docstring, "Star"."""
     k, groups = norm.size, star.dim // norm.size
     numerator = star.affine_map(_centering(groups, k)) if norm.centered else star
-    a, b = _tight_ranges(numerator, lp_solver)
+    stored = _outward_lp_ranges(*numerator._stored_ranges(lp_solver), numerator.V)
+    a, b = _tight_ranges(numerator, lp_solver, stored)
     low, high = (end.reshape(-1) for end in _quotient_range(
         a.reshape(groups, k), b.reshape(groups, k), norm))
     if not np.all(np.isfinite(a) & np.isfinite(b)):
         return Star.fresh_from_bounds(low.reshape(-1, 1), high.reshape(-1, 1))
-    squares = _pow_single_star(numerator, 2, lp_solver)
+    squares = _pow_single_star(numerator, 2, lp_solver, ranges=stored)
     mean = squares.affine_map(np.kron(np.eye(groups), np.full((1, k), 1.0 / k)),
                               np.full(groups, norm.eps[0]))
     if norm.eps[1] > norm.eps[0]:
@@ -247,87 +254,186 @@ def _quotient_box(box: Box, norm: _Norm) -> Box:
 # --------------------------------------------------------------------------- #
 # The layer                                                                     #
 # --------------------------------------------------------------------------- #
-def _read(layer, node: NodeInputs) -> _Norm:
-    """The numbers of a normalization layer: torch's nn.LayerNorm, or the
-    module of an ONNX LayerNormalization whose scale and bias are operands of
-    the node."""
-    shape = node.shapes[0] if node.shapes else None
-    if hasattr(layer, 'normalized_shape'):
-        axes = tuple(int(n) for n in layer.normalized_shape)
-        eps, weight, bias = layer.eps, layer.weight, getattr(layer, 'bias', None)
-        weight, bias = (None if t is None else t.detach().cpu().numpy() for t in (weight, bias))
+def _eps(eps: float, node: NodeInputs) -> Tuple[float, float]:
+    """Bounds of the number the network adds (module docstring)."""
+    if not eps > 0.0:
+        raise UnsupportedError(f"a normalization with eps = {eps}: a group of zeros has no quotient")
+    single = float(np.float32(eps))
+    return {'float32': (single, single), 'float64': (eps, eps)}.get(
+        node.dtype, (min(eps, single), max(eps, single)))
+
+
+def _read_layer_norm(layer, shape: Optional[Tuple[int, ...]], node: NodeInputs) -> _Norm:
+    """The numbers of a LayerNorm: torch's nn.LayerNorm, or the module of an
+    ONNX LayerNormalization whose scale and bias are operands of the node."""
+    if isinstance(layer, nn.LayerNorm):
+        group = tuple(int(n) for n in layer.normalized_shape)
+        eps = layer.eps
+        weight, bias = (None if t is None else t.detach().cpu().numpy() for t in (layer.weight, layer.bias))
     else:
         if shape is None:
             raise UnsupportedError("LayerNorm needs the tensor shape of its input, which is not known")
         if node.position != 0 or any(isinstance(operand, list) for operand in node.operands):
             raise UnsupportedError("LayerNorm with a computed scale or bias has no rule")
-        axes, eps = tuple(shape[layer.axis:]), layer.epsilon
+        group, eps = tuple(shape[layer.axis:]), layer.epsilon
         weight, bias = (tuple(node.operands) + (None, None))[:2]
-    size = int(np.prod(axes))
-    if size < 1 or (shape is not None and tuple(shape[len(shape) - len(axes):]) != axes):
-        raise ModelError(f"LayerNorm over the last axes {axes} of a tensor of shape {shape}")
-    if not eps > 0.0:
-        raise UnsupportedError(f"LayerNorm with eps = {eps}: a group of equal entries has no quotient")
+    size = int(np.prod(group))
+    if size < 1 or (shape is not None and tuple(shape[max(len(shape) - len(group), 0):]) != group):
+        raise ModelError(f"LayerNorm over the last axes {group} of a tensor of shape {shape}")
 
     def per_entry(values, default):
         if values is None:
             return np.full(size, default)
-        return np.broadcast_to(np.asarray(values, dtype=np.float64), axes).reshape(-1)
-    single = float(np.float32(eps))
-    both = {'float32': (single, single), 'float64': (eps, eps)}.get(
-        node.dtype, (min(eps, single), max(eps, single)))
-    return _Norm(size, True, both, per_entry(weight, 1.0), per_entry(bias, 0.0))
+        return np.broadcast_to(np.asarray(values, dtype=np.float64), group).reshape(-1)
+    return _Norm(size, True, _eps(eps, node), per_entry(weight, 1.0), per_entry(bias, 0.0))
 
 
-def _normalized(layer, sets: List, node: NodeInputs, quotient) -> List:
-    """The rule of every set type: quotient(set, norm), then the scale and
-    the bias."""
-    norm = _read(layer, node)
+def _positions(s, shape: Optional[Tuple[int, ...]]) -> np.ndarray:
+    """The tensor of the set, holding at each entry its position among the
+    stored entries of the set. A flat set without a known shape is one axis."""
+    if isinstance(s, (ImageStar, ImageZono)):
+        found = image_index_tensor(s)
+        if shape is not None and tuple(shape) != found.shape:
+            raise ModelError(f"the tracked shape {shape} is not that of the image, {found.shape}")
+        return found
+    if shape is not None and int(np.prod(shape)) != s.dim:
+        raise ModelError(f"the tracked shape {shape} is not that of a set of dimension {s.dim}")
+    return np.arange(s.dim) if shape is None else np.arange(s.dim).reshape(shape)
+
+
+def _rows(s: Union[Star, Zono, Box], order: np.ndarray) -> Union[Star, Zono, Box]:
+    """The flat set with its entries in another order."""
+    if np.array_equal(order, np.arange(s.dim)):
+        return s
+    if isinstance(s, Star):
+        return Star._trusted(s.V[order], s.C, s.d, s.predicate_lb, s.predicate_ub,
+                             rounding_radius=s.rounding_radius[order])
+    if isinstance(s, Zono):
+        return Zono._trusted(s.center[order], s.generators[order],
+                             rounding_radius=s.rounding_radius.reshape(-1)[order])
+    return Box(s.lb[order], s.ub[order])
+
+
+def _normalized(s, norm: _Norm, order: np.ndarray, quotient):
+    """One set of any type: the entries in the order of the groups,
+    quotient(set, norm), the scale and the bias, and the stored order again."""
+    flat = s.to_star() if isinstance(s, ImageStar) else s.to_zono() if isinstance(s, ImageZono) else s
+    flat = _rows(flat, order)
+    groups = flat.dim // norm.size
+    weight, bias = np.tile(norm.weight, groups), np.tile(norm.bias, groups)
+    if norm.centered and norm.size == 1:                      # x - mean(x) is 0
+        flat, weight = scale_shift(flat, np.zeros(flat.dim), np.zeros(flat.dim)), np.zeros(flat.dim)
+    else:
+        flat = quotient(flat, norm)
+    if np.any(weight != 1.0) or np.any(bias != 0.0):
+        flat = scale_shift(flat, weight, bias)
+    flat = _rows(flat, np.argsort(order))
+    if isinstance(s, ImageStar):
+        return ImageStar._from_star(flat, s.height, s.width, s.num_channels)
+    if isinstance(s, ImageZono):
+        return ImageZono._trusted(flat.center, flat.generators, s.height, s.width, s.num_channels,
+                                  rounding_radius=flat.rounding_radius.reshape(s.height, s.width, s.num_channels))
+    return flat
+
+
+def _layer_norm(layer, sets: List, node: NodeInputs, quotient) -> List:
+    """LayerNorm on sets of one type, whose quotient is the function given."""
     record_layer_neurons(sets)
     out = []
     for s in sets:
+        positions = _positions(s, node.shapes[0] if node.shapes else None)
+        known = node.shapes or isinstance(s, (ImageStar, ImageZono))
+        norm = _read_layer_norm(layer, positions.shape if known else None, node)
         if s.dim % norm.size:
             raise ModelError(f"LayerNorm over {norm.size} entries of a set of dimension {s.dim}")
-        groups = s.dim // norm.size
-        weight, bias = np.tile(norm.weight, groups), np.tile(norm.bias, groups)
-        if norm.centered and norm.size == 1:
-            # x - mean(x) is 0
-            s, weight = scale_shift(s, np.zeros(s.dim), np.zeros(s.dim)), np.zeros(s.dim)
-        else:
-            s = quotient(s, norm)
-        out.append(scale_shift(s, weight, bias))
+        out.append(_normalized(s, norm, positions.reshape(-1), quotient))
+    return out
+
+
+def _rms_norm(layer, sets: List, node: NodeInputs, quotient) -> List:
+    """RMSNorm on sets of one type, whose quotient is the function given."""
+    record_layer_neurons(sets)
+    out = []
+    for s in sets:
+        if not node.shapes and not isinstance(s, (ImageStar, ImageZono)):
+            raise UnsupportedError("RMSNorm needs the tensor shape of its input, which is not known")
+        positions = _positions(s, node.shapes[0] if node.shapes else None)
+        axes = sorted({a % positions.ndim for a in layer.axes})
+        positions = np.moveaxis(positions, axes, range(positions.ndim - len(axes), positions.ndim))
+        size = int(np.prod(positions.shape[positions.ndim - len(axes):]))
+        norm = _Norm(size, False, _eps(layer.eps, node), np.ones(size), np.zeros(size))
+        out.append(_normalized(s, norm, positions.reshape(-1), quotient))
     return out
 
 
 def layer_norm_star_approx(layer, sets: List[Star], node: NodeInputs, options: RuleOptions) -> List[Star]:
-    """LayerNorm on Stars: a star that holds the image (module docstring).
+    """LayerNorm on Stars and ImageStars: a set that holds the image (module
+    docstring).
 
     Args:
         layer: nn.LayerNorm, or the module of an ONNX LayerNormalization.
-        sets: The input Stars, flat.
+        sets: The input Stars; an ImageStar comes back as an ImageStar.
         node: The tracked shape, the type of the network, and the scale and
             bias of an ONNX LayerNormalization.
         options: Only `lp_solver` is read: the solver of the LPs that give
             the ranges, None for the solver of the settings.
 
     Returns:
-        One star per input star. The variables and rows of the input come
+        One set per input set. The variables and rows of the input come
         first in it.
 
     Raises:
         UnsupportedError: A computed scale or bias, or eps = 0.
+        ModelError: The normalized axes do not fit the tensor.
     """
     lp_solver = resolve_lp_solver(options.lp_solver)
-    return _normalized(layer, sets, node, lambda s, norm: _quotient_star(s, norm, lp_solver))
+    return _layer_norm(layer, sets, node, lambda s, norm: _quotient_star(s, norm, lp_solver))
 
 
 def layer_norm_zono_approx(layer, sets: List[Zono], node: NodeInputs, options: RuleOptions) -> List[Zono]:
-    """LayerNorm on Zonos: a zonotope that holds the image (module docstring).
-    The arguments are those of layer_norm_star_approx; `options` is not read."""
-    return _normalized(layer, sets, node, _quotient_zono)
+    """LayerNorm on Zonos and ImageZonos: a set that holds the image (module
+    docstring). The arguments are those of layer_norm_star_approx; `options`
+    is not read."""
+    return _layer_norm(layer, sets, node, _quotient_zono)
 
 
 def layer_norm_box_approx(layer, sets: List[Box], node: NodeInputs, options: RuleOptions) -> List[Box]:
     """LayerNorm on Boxes: the range of each entry (module docstring). The
     arguments are those of layer_norm_star_approx; `options` is not read."""
-    return _normalized(layer, sets, node, _quotient_box)
+    return _layer_norm(layer, sets, node, _quotient_box)
+
+
+def rms_norm_star_approx(layer, sets: List[Star], node: NodeInputs, options: RuleOptions) -> List[Star]:
+    """RMSNorm on Stars and ImageStars: a set that holds the image (module
+    docstring).
+
+    Args:
+        layer: The RMSNorm of n2v.utils.rms_norm, which names the axes.
+        sets: The input Stars; an ImageStar comes back as an ImageStar.
+        node: The tracked shape, which a flat set needs, and the type of the
+            network.
+        options: Only `lp_solver` is read, as in layer_norm_star_approx.
+
+    Returns:
+        One set per input set. The variables and rows of the input come
+        first in it.
+
+    Raises:
+        UnsupportedError: A flat set without a tracked shape, or eps = 0.
+        ModelError: The tracked shape does not fit the set.
+    """
+    lp_solver = resolve_lp_solver(options.lp_solver)
+    return _rms_norm(layer, sets, node, lambda s, norm: _quotient_star(s, norm, lp_solver))
+
+
+def rms_norm_zono_approx(layer, sets: List[Zono], node: NodeInputs, options: RuleOptions) -> List[Zono]:
+    """RMSNorm on Zonos and ImageZonos: a set that holds the image (module
+    docstring). The arguments are those of rms_norm_star_approx; `options`
+    is not read."""
+    return _rms_norm(layer, sets, node, _quotient_zono)
+
+
+def rms_norm_box_approx(layer, sets: List[Box], node: NodeInputs, options: RuleOptions) -> List[Box]:
+    """RMSNorm on Boxes: the range of each entry (module docstring). The
+    arguments are those of rms_norm_star_approx; `options` is not read."""
+    return _rms_norm(layer, sets, node, _quotient_box)

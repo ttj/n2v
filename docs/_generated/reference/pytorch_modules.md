@@ -12,6 +12,11 @@
 | `nn.LeakyReLU` | LeakyReLU |
 | `nn.Sigmoid` | Sigmoid |
 | `nn.Tanh` | Tanh |
+| `nn.GELU` | GELU |
+| `nn.SiLU` | SiLU |
+| `nn.ReLU6` | Clip |
+| `nn.Hardtanh` | Clip |
+| `nn.LayerNorm` | LayerNorm |
 | `nn.Softmax` | Softmax |
 | `nn.MaxPool2d` | MaxPool2d |
 | `nn.ZeroPad2d` | Pad |

@@ -24,13 +24,15 @@ from onnx import helper
 from n2v.errors import ModelError, UnsupportedError
 from n2v.nn.layer_ops.dispatcher import reach_layer
 from n2v.nn.reach import reach_pytorch_model
-from n2v.reachability.layers.layer_norm import _quotient_range, _read
+from n2v.reachability.layers.layer_norm import _Norm, _eps, _quotient_range
 from n2v.reachability.rule import NodeInputs
 from n2v.sets import Box, Star, Zono
 from n2v.utils.model_loader import load_onnx
+from n2v.utils.rms_norm import RMSNorm
 from tests._oracles import interval_proof as proof
 from tests._oracles import rational
-from tests.cell_support import assert_covered, flat_set, image_set, replay_onnx, samples, save_onnx
+from tests.cell_support import (assert_covered, flat_set, image_set, replay_onnx, replay_torch, samples,
+                                save_onnx)
 from tests.contracts.test_smooth_rounding import _with_its_input
 
 IV = proof.IV
@@ -149,8 +151,7 @@ def test_the_range_of_an_entry_is_attained_or_close(centered):
     a range that is only the cap sqrt(k - 1) fails. Catches the two ends of the sum
     of the other squares swapped."""
     rng = np.random.default_rng(5)
-    norm = _read(_layer(4), NodeInputs())
-    norm = type(norm)(4, centered, norm.eps, norm.weight, norm.bias)
+    norm = _Norm(4, centered, (2.0 ** -4, 2.0 ** -4), np.ones(4), np.zeros(4))
     for scale in (0.01, 0.3, 2.0):
         middle = rng.normal(size=4)
         lo, hi = middle - scale * rng.uniform(size=4), middle + scale * rng.uniform(size=4)
@@ -226,6 +227,116 @@ def test_small_groups_near_eps(kind):
 
 
 # --------------------------------------------------------------------------- #
+# RMSNorm, spelled out in a file, and image sets                                #
+# --------------------------------------------------------------------------- #
+def _chain(form, axes, eps=1e-5):
+    """The nodes of an RMSNorm of X in one of the forms files have."""
+    square = helper.make_node("Pow", ["X", "two"], ["s"]) if form != "x * x" else \
+        helper.make_node("Mul", ["X", "X"], ["s"])
+    nodes = [square, helper.make_node("ReduceMean", ["s"], ["m"], axes=axes, keepdims=1),
+             helper.make_node("Add", ["m", "eps"], ["a"]), helper.make_node("Sqrt", ["a"], ["r"])]
+    if form == "x / root":
+        nodes.append(helper.make_node("Div", ["X", "r"], ["Y"]))
+    else:
+        inverse = helper.make_node("Div", ["one", "r"], ["i"]) if form == "1 / root" else \
+            helper.make_node("Reciprocal", ["r"], ["i"])
+        nodes += [inverse, helper.make_node("Mul", ["i", "X"] if form == "x * x" else ["X", "i"], ["Y"])]
+    used = {name for node in nodes for name in node.input}
+    inits = {"two": np.float32(2), "eps": np.float32(eps), "one": np.float32(1)}
+    return nodes, {k: v for k, v in inits.items() if k in used}
+
+
+@pytest.mark.parametrize("width", ["near", "small", "wide"])
+@pytest.mark.parametrize("form, shape, axes", [
+    ("x / root", [1, 3, 4], [-1]), ("1 / root", [1, 3, 4], [2]), ("reciprocal", [1, 3, 4], [1]),
+    ("x * x", [1, 2, 3, 2], [1, 3])], ids=["quotient", "one over", "other axis", "two axes apart"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_rms_norm_that_is_spelled_out_is_one_layer(tmp_path, kind, form, shape, axes, width):
+    """Every form becomes one module, which is held against onnxruntime, also
+    where the mean gathers entries that are not next to each other. Catches a
+    group along the wrong axis, the entries not put back in their order, and
+    a quotient without the cap sqrt(k)."""
+    nodes, inits = _chain(form, axes)
+    path = save_onnx(tmp_path, nodes, shape, shape, inits=inits, opset=16)
+    model = load_onnx(path)
+    assert [type(m) for m in model.children()] == [RMSNorm], [type(m).__name__ for m in model.children()]
+    n = int(np.prod(shape))
+    middle = np.random.default_rng(4).normal(size=n).astype(np.float32).astype(np.float64)
+    half = {"near": 2.0 ** -12, "small": 0.05, "wide": 3.0}[width]
+    lo, hi = middle - half, middle + half
+    points = np.array(samples(lo, hi))
+    sets = reach_pytorch_model(model, flat_set(kind, lo, hi), method="approx", input_shape=tuple(shape))
+    assert_covered(sets, replay_onnx(path, points.astype(np.float32), shape), f"{form}, {width}, {kind}", tol=2e-5)
+    low, high = sets[0].bounds()
+    cap = np.sqrt(np.prod([shape[a] for a in axes])) + 1e-6
+    assert np.all(high <= cap) and np.all(low >= -cap)
+    if width == "near":
+        assert np.max(high - low) <= 60 * half
+
+
+def _changed(change):
+    """The chain x * (1 / root) with one thing changed."""
+    nodes, inits = _chain("reciprocal", [-1])
+    if change == "a third power":
+        inits["two"] = np.float32(3)
+    elif change == "a sum":
+        nodes[1] = helper.make_node("ReduceSum", ["s", "axes"], ["m"], keepdims=1)
+        inits["axes"] = np.array([-1])
+    elif change == "a maximum":
+        nodes[1] = helper.make_node("ReduceMax", ["s"], ["m"], axes=[-1], keepdims=1)
+    elif change == "another numerator":
+        nodes[-1:] = [helper.make_node("Neg", ["X"], ["n"]), helper.make_node("Mul", ["n", "i"], ["Y"])]
+    elif change == "an eps per entry":
+        inits["eps"] = np.float32([[[1e-5]] * 3 + [[1e-3]]])
+    elif change == "two over the root":
+        nodes, inits = _chain("1 / root", [-1])
+        inits["one"] = np.float32(2)
+    elif change == "the mean without its axis":
+        nodes[1] = helper.make_node("ReduceMean", ["s"], ["m"], axes=[-1], keepdims=0)
+    return nodes, inits
+
+
+@pytest.mark.parametrize("change", ["a third power", "a sum", "a maximum", "another numerator", "an eps per entry",
+                                    "two over the root", "the mean without its axis"])
+def test_what_is_not_an_rms_norm_is_left_alone(tmp_path, change):
+    """Near misses keep their nodes. The tensor is square, so that a mean
+    without its axis broadcasts along the other one. The third power has no
+    root at some inputs, so that file is not compared with onnxruntime."""
+    nodes, inits = _changed(change)
+    path = save_onnx(tmp_path, nodes, [1, 4, 4], [1, 4, 4], inits=inits, opset=16)
+    model = load_onnx(path, check_onnxruntime=change != "a third power")
+    assert not any(isinstance(m, RMSNorm) for m in model.modules())
+
+
+def test_a_part_of_the_chain_that_is_read_elsewhere_stays(tmp_path):
+    """Y + root: the root is still computed for its second reader."""
+    nodes, inits = _chain("x / root", [-1])
+    nodes[-1] = helper.make_node("Div", ["X", "r"], ["q"])
+    nodes.append(helper.make_node("Add", ["q", "r"], ["Y"]))
+    path = save_onnx(tmp_path, nodes, [1, 2, 4], [1, 2, 4], inits=inits, opset=16)
+    model = load_onnx(path)                       # compares with onnxruntime
+    assert sum(isinstance(m, RMSNorm) for m in model.modules()) == 1
+
+
+@pytest.mark.parametrize("layer, axes", [("LayerNorm", (3,)), ("LayerNorm", (1, 2, 3)), ("RMSNorm", (1,)),
+                                         ("RMSNorm", (2, 3))])
+@pytest.mark.parametrize("kind", ["ImageStar", "ImageZono"])
+def test_an_image_set_is_normalized_in_its_own_order(kind, layer, axes):
+    """An image is stored as (H, W, C) and named as (1, C, H, W). Catches a
+    group read in the stored order."""
+    chw = (2, 3, 4)
+    middle = np.random.default_rng(6).normal(size=chw)
+    lo, hi = middle - 0.02, middle + 0.02
+    module = _layer([(1, *chw)[a] for a in axes], weight=np.random.default_rng(1).normal(
+        size=[(1, *chw)[a] for a in axes])) if layer == "LayerNorm" else RMSNorm(axes, 2.0 ** -4)
+    sets = reach_layer(module, [image_set(kind, lo, hi)], "approx")
+    assert type(sets[0]).__name__ == kind
+    points = np.array(samples(lo.reshape(-1), hi.reshape(-1)))
+    outputs = replay_torch(module, points, (1, *chw))
+    assert_covered(sets, outputs, f"{layer} over {axes} on an {kind}", out_chw=chw)
+
+
+# --------------------------------------------------------------------------- #
 # Limits                                                                        #
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("size", [10.0, 1e6, 1e12])
@@ -297,17 +408,13 @@ def test_eps_is_the_number_of_the_network():
     """torch adds eps in the type of the tensor. float32(1e-5) is not 1e-5;
     where the type is not known both are covered."""
     single = float(np.float32(1e-5))
-    layer = _layer(4, eps=1e-5)
-    assert _read(layer, NodeInputs(dtype="float32")).eps == (single, single)
-    assert _read(layer, NodeInputs(dtype="float64")).eps == (1e-5, 1e-5)
-    assert _read(layer, NodeInputs()).eps == (min(single, 1e-5), max(single, 1e-5))
+    assert _eps(1e-5, NodeInputs(dtype="float32")) == (single, single)
+    assert _eps(1e-5, NodeInputs(dtype="float64")) == (1e-5, 1e-5)
+    assert _eps(1e-5, NodeInputs()) == (min(single, 1e-5), max(single, 1e-5))
 
 
 def test_what_has_no_rule_is_refused(tmp_path):
-    """An image set, eps = 0, a set of another size, and a computed scale."""
-    ones = np.ones((2, 1, 2))
-    with pytest.raises(NotImplementedError, match="LayerNorm"):
-        reach_layer(_layer(2), [image_set("ImageStar", -ones, ones)], "approx")
+    """eps = 0, a set of another size, and a computed scale."""
     with pytest.raises(UnsupportedError, match="eps"):
         reach_layer(_layer(2, eps=0.0), [flat_set("Star", -np.ones(2), np.ones(2))], "approx")
     with pytest.raises(ModelError, match="dimension 3"):

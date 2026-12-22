@@ -401,6 +401,7 @@ FUNCTION_TO_MODULE_CLS: dict[type, type[nn.Module]] = {
     torch.relu: nn.ReLU,
     torch.sigmoid: nn.Sigmoid,
     torch.tanh: nn.Tanh,
+    F.silu: nn.SiLU,
 }
 
 
@@ -593,6 +594,9 @@ def _function_node_to_module(
                 and not isinstance(node.args[1], fx.Node)):
             slope = node.args[1]
         return nn.LeakyReLU(negative_slope=slope)
+
+    if fn is F.gelu:
+        return nn.GELU(approximate=node.kwargs.get('approximate', 'none'))
 
     if fn is torch.flatten:
         start_dim = node.kwargs.get('start_dim', 0)   # torch's default
