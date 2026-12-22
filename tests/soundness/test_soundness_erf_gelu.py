@@ -8,6 +8,7 @@ test_soundness_curves.py ("GELU-erf").
 
 import numpy as np
 import pytest
+import torch
 from onnx import helper
 
 from n2v.nn.reach import reach_pytorch_model
@@ -103,6 +104,21 @@ def test_a_part_of_a_gelu_that_is_read_elsewhere_stays(tmp_path):
     path = save_onnx(tmp_path, nodes, [1, 6], [1, 6], inits=inits, opset=16)
     model = load_onnx(path)                       # compares with onnxruntime
     assert sum(isinstance(m, ErfGELU) for m in model.modules()) == 1
+
+
+def test_a_node_of_the_file_may_have_the_name_of_a_new_module(tmp_path):
+    """The converter names a module after its node. A Neg called erf_gelu_0
+    stays in front of the GELU."""
+    nodes, inits = _chain("torch")
+    for node in nodes:
+        node.input[:] = ["n" if name == "X" else name for name in node.input]
+    nodes = [helper.make_node("Neg", ["X"], ["n"], name="erf_gelu_0"), *nodes]
+    path = save_onnx(tmp_path, nodes, [1, 6], [1, 6], inits=inits, opset=16)
+    model = load_onnx(path)                       # compares with onnxruntime
+    assert len(list(model.children())) == 2
+    x = np.linspace(-2.0, 2.0, 6).reshape(1, 6)
+    assert np.allclose(model(torch.tensor(x, dtype=torch.float32)).detach().numpy().ravel(),
+                       replay_onnx(path, x.astype(np.float32), [1, 6])[0].ravel(), atol=1e-6)
 
 
 @pytest.mark.parametrize("number, divides", [(1.4143, True), (float(ROOT), False), (0.7071, False), (-float(ROOT), True)])

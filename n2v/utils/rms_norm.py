@@ -155,6 +155,8 @@ def replace_chains(model: nn.Module, matcher: Callable, prefix: str) -> nn.Modul
             continue
         x, layer = found
         name = f"{prefix}_{fused}"
+        while hasattr(model, name):              # a node of the file may have this name
+            name += "_"
         fused += 1
         model.add_module(name, layer)
         with model.graph.inserting_before(node):
