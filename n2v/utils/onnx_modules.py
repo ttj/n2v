@@ -18,6 +18,7 @@ from torch import nn
 from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes
 from onnx2torch.node_converters.registry import _CONVERTER_REGISTRY, OperationDescription
 from onnx2torch.node_converters.reshape import OnnxReshape
+from onnx2torch.node_converters.split import OnnxSplit, OnnxSplit13
 from onnx2torch.onnx_graph import OnnxGraph
 from onnx2torch.onnx_node import OnnxNode
 from onnx2torch.utils.common import (
@@ -25,6 +26,7 @@ from onnx2torch.utils.common import (
     OnnxToTorchModule,
     OperationConverterResult,
     get_const_value,
+    get_shape_from_value_info,
     onnx_mapping_from_node,
 )
 
@@ -136,12 +138,38 @@ def _convert_reduce_18(node: OnnxNode, graph: OnnxGraph) -> OperationConverterRe
         onnx_mapping=OnnxMapping(inputs=(node.input_values[0],), outputs=node.output_values))
 
 
+def _convert_split_18(node: OnnxNode, graph: OnnxGraph) -> OperationConverterResult:
+    """Split of opset 18. With the sizes as an input it is the Split of
+    opset 13. With the attribute num_outputs every part has the length of the
+    axis over num_outputs, rounded up, and the last part what is left; the
+    sizes are worked out here from the inferred shape."""
+    axis, parts = node.attributes.get('axis', 0), len(node.output_values)
+    if len(node.input_values) > 1 and node.input_values[1]:
+        return OperationConverterResult(
+            torch_module=OnnxSplit13(axis=axis, num_splits=parts), onnx_mapping=onnx_mapping_from_node(node))
+    info = graph.value_info.get(node.input_values[0])
+    shape = [] if info is None else get_shape_from_value_info(info)
+    length = shape[axis] if -len(shape) <= axis < len(shape) else 0
+    if length <= 0:
+        raise NotImplementedError('Split with "num_outputs" over an axis of unknown length is not implemented')
+    size = -(-length // parts)
+    last = length - size * (parts - 1)
+    if node.attributes.get('num_outputs', parts) != parts or last <= 0:
+        raise NotImplementedError(f'Split of {length} entries into {parts} outputs with num_outputs='
+                                  f'{node.attributes.get("num_outputs")} is not implemented')
+    return OperationConverterResult(
+        torch_module=OnnxSplit(axis=axis, num_splits=parts, split=[size] * (parts - 1) + [last]),
+        onnx_mapping=OnnxMapping(inputs=(node.input_values[0],), outputs=node.output_values))
+
+
 # The versions of Flatten, Slice and Reshape are the ones the vendored
-# converters are registered for; the reductions of opset 18 have none there.
+# converters are registered for; Split and the reductions of opset 18 have
+# none there.
 _REPLACEMENTS = (
     ('Flatten', (1, 9, 11, 13), _convert_flatten),
     ('Slice', (10, 11, 13), _convert_slice),
     ('Reshape', (5, 13, 14), _convert_reshape),
+    ('Split', (18,), _convert_split_18),
     ('ReduceMax', (18, 20), _convert_reduce_18),
     ('ReduceMin', (18, 20), _convert_reduce_18),
 ) + tuple((word, (18,), _convert_reduce_18) for word in (

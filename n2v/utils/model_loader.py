@@ -2,6 +2,7 @@
 Model loading utilities for PyTorch and ONNX models.
 """
 
+import inspect
 import itertools
 import math
 from collections import OrderedDict
@@ -54,10 +55,23 @@ def _is_upgradeable_conversion_error(exc) -> bool:
     return any(m in str(exc) for m in _UPGRADEABLE_CONVERSION_ERRORS)
 
 
+# onnx-simplifier 0.9 merges the nodes of an attention block into one node of
+# another operator set (com.microsoft Attention), which has no converter here.
+# Older versions neither do this nor know the argument.
+_SIMPLIFY_OPTIONS = {'attention_fusion_backend': 'none'} \
+    if 'attention_fusion_backend' in inspect.signature(onnxsim.simplify).parameters else {}
+
+
+def _domains(onnx_model) -> set:
+    """The operator sets that the nodes of the graph are from."""
+    return {node.domain or 'ai.onnx' for node in onnx_model.graph.node}
+
+
 def _simplify(onnx_model):
     """Constant-fold/simplify via onnx-simplifier with the batch axis of
     the first input fixed to 1. Returns the original model unchanged on any
-    failure of the simplifier.
+    failure of the simplifier, and where the result uses an operator set that
+    the model does not.
 
     Raises:
         UnsupportedError: The model reads the shape of its input and an
@@ -75,8 +89,8 @@ def _simplify(onnx_model):
     try:
         shape = [d.dim_value if d.dim_value > 0 else 1 for d in dims]
         simplified, ok = onnxsim.simplify(
-            onnx_model, overwrite_input_shapes={inp.name: shape})
-        if ok:
+            onnx_model, overwrite_input_shapes={inp.name: shape}, **_SIMPLIFY_OPTIONS)
+        if ok and _domains(simplified) <= _domains(onnx_model):
             return simplified
     except Exception:  # noqa: BLE001 — fall back to the original model
         pass
