@@ -61,6 +61,15 @@ def fresh_predicate_tag() -> float:
                   + next(_FRESH_TAGS) % (1 << 30)) * 2.0 ** -52
 
 
+def is_predicate_tag(value: float) -> bool:
+    """Does the number have the form of a tag of this process
+    (:func:`fresh_predicate_tag`)? A tag of another process, for example of a
+    worker, is not recognized."""
+    if not 1.0 <= value < 2.0:
+        return False
+    return int((value - 1.0) * 2.0 ** 52) >> 30 == os.getpid() % (1 << 22)
+
+
 class Star(ReachableSet):
     """
     Star set class.

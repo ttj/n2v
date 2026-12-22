@@ -12,7 +12,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from n2v.reachability.layers._join import block_system, same_predicate_system
+from n2v.reachability.layers._join import over_one_system
 from n2v.sets import Star
 from n2v.utils.lpsolver import _bound_lp_solver, _outward_lp_ranges
 from n2v.utils.ns_certificate import _ETA, _add_dir, _div_dir, _mul_dir, outward_center_radius
@@ -104,10 +104,9 @@ def mccormick_product(sa: 'Star', sb: 'Star', lp_solver: Optional[str] = None) -
     """
     Element-wise multiplication of two Stars using McCormick relaxation.
 
-    If the two Stars constrain the identical predicate system (see
-    :func:`same_predicate_system`), the shared coupling is kept exactly;
-    otherwise their predicate systems are joined block-diagonally
-    (`block_system`) — sound, over-approximate.
+    The predicate variables that the two Stars share are kept once, with the
+    coupling they carry; what they do not share is put side by side
+    (`over_one_system`).
 
     For z_i = x_i * y_i with x_i in [a_i, b_i], y_i in [c_i, d_i]:
       z >= a*y + c*x - a*c   (lower envelope 1)
@@ -123,36 +122,20 @@ def mccormick_product(sa: 'Star', sb: 'Star', lp_solver: Optional[str] = None) -
             f"McCormick mul: operand dims differ ({sa.dim} vs {sb.dim}); "
             f"broadcasting must be resolved by the caller")
 
-    if same_predicate_system(sa, sb):
-        # Identical predicate systems: keep the shared (exact) coupling.
-        n = sa.num_generators
-        sa_V, sb_V = sa.V, sb.V
-        joint_C = (np.asarray(sa.C, dtype=np.float64).reshape(-1, n)
-                   if np.asarray(sa.C).size else np.zeros((0, n)))
-        joint_d = (np.asarray(sa.d, dtype=np.float64).reshape(-1, 1)
-                   if np.asarray(sa.d).size else np.zeros((0, 1)))
-        joint_pred_lb, joint_pred_ub = sa.predicate_lb, sa.predicate_ub
-    else:
-        # Different predicate systems (e.g. approx-star ReLU appended
-        # relaxation predicates on one branch): block-diagonal join —
-        # sound, over-approximate (inter-branch correlation dropped).
-        # Zero-padding the smaller system instead would silently
-        # identify UNRELATED predicate variables and can produce an
-        # under-approximation.
-        joint_C, joint_d, joint_pred_lb, joint_pred_ub = \
-            block_system([sa, sb])
-        n1, n2 = sa.num_generators, sb.num_generators
-        n = n1 + n2
-        sa_V = np.hstack([sa.V, np.zeros((sa.V.shape[0], n2))])
-        sb_V = np.hstack([sb.V[:, :1],
-                          np.zeros((sb.V.shape[0], n1)),
-                          sb.V[:, 1:]])
+    # The ranges below are those of the operands on their own systems.
+    first, second = sa, sb
+    sa, sb = over_one_system(sa, sb)
+    n = sa.num_generators
+    sa_V, sb_V = sa.V, sb.V
+    joint_d = np.asarray(sa.d, dtype=np.float64).reshape(-1, 1)
+    joint_C = np.asarray(sa.C, dtype=np.float64).reshape(joint_d.size, n)
+    joint_pred_lb, joint_pred_ub = sa.predicate_lb, sa.predicate_ub
 
     # Get bounds for both operands via LP (HiGHS whatever lp_solver is: the
     # outward pad below is sized for it, see _bound_lp_solver)
     solver = _bound_lp_solver(lp_solver)
-    lbs_a, ubs_a = _mccormick_operand_ranges(sa, solver, "first operand")
-    lbs_b, ubs_b = _mccormick_operand_ranges(sb, solver, "second operand")
+    lbs_a, ubs_a = _mccormick_operand_ranges(first, solver, "first operand")
+    lbs_b, ubs_b = _mccormick_operand_ranges(second, solver, "second operand")
 
     # SOUNDNESS: the envelopes and the z box below are valid only on a box
     # that contains the operands; pad the LP ranges outward.
@@ -271,8 +254,7 @@ def mccormick_quotient(sa: 'Star', sb: 'Star', lp_solver: Optional[str] = None, 
     [z_lb, z_ub] x [y_lb, y_ub] couple x, y and z. Sound
     over-approximation; raises if any denominator range straddles zero.
 
-    Predicate systems are kept shared when identical and joined
-    block-diagonally otherwise (same policy as mccormick_product).
+    The predicate systems are joined as in mccormick_product.
 
     Args:
         sa: The numerator.
@@ -290,30 +272,21 @@ def mccormick_quotient(sa: 'Star', sb: 'Star', lp_solver: Optional[str] = None, 
             f"McCormick div: operand dims differ ({sa.dim} vs {sb.dim}); "
             f"broadcasting must be resolved by the caller")
 
-    if same_predicate_system(sa, sb):
-        n = sa.num_generators
-        sa_V, sb_V = sa.V, sb.V
-        joint_C = (np.asarray(sa.C, dtype=np.float64).reshape(-1, n)
-                   if np.asarray(sa.C).size else np.zeros((0, n)))
-        joint_d = (np.asarray(sa.d, dtype=np.float64).reshape(-1, 1)
-                   if np.asarray(sa.d).size else np.zeros((0, 1)))
-        joint_pred_lb, joint_pred_ub = sa.predicate_lb, sa.predicate_ub
-    else:
-        joint_C, joint_d, joint_pred_lb, joint_pred_ub = \
-            block_system([sa, sb])
-        n1, n2 = sa.num_generators, sb.num_generators
-        n = n1 + n2
-        sa_V = np.hstack([sa.V, np.zeros((sa.V.shape[0], n2))])
-        sb_V = np.hstack([sb.V[:, :1],
-                          np.zeros((sb.V.shape[0], n1)),
-                          sb.V[:, 1:]])
+    # The ranges below are those of the operands on their own systems.
+    first, second = sa, sb
+    sa, sb = over_one_system(sa, sb)
+    n = sa.num_generators
+    sa_V, sb_V = sa.V, sb.V
+    joint_d = np.asarray(sa.d, dtype=np.float64).reshape(-1, 1)
+    joint_C = np.asarray(sa.C, dtype=np.float64).reshape(joint_d.size, n)
+    joint_pred_lb, joint_pred_ub = sa.predicate_lb, sa.predicate_ub
 
     # Per-dimension ranges of numerator x and denominator y via LP (HiGHS,
     # see mccormick_product)
     if ranges is None:
         solver = _bound_lp_solver(lp_solver)
-        a, b = _mccormick_operand_ranges(sa, solver, "numerator")
-        c, d = _mccormick_operand_ranges(sb, solver, "denominator")
+        a, b = _mccormick_operand_ranges(first, solver, "numerator")
+        c, d = _mccormick_operand_ranges(second, solver, "denominator")
 
         # SOUNDNESS: pad the LP ranges outward (see mccormick_product),
         # before the zero-straddle check so a denominator that reaches zero
