@@ -97,6 +97,36 @@ def test_groups_are_met_together_and_half_spaces_one_by_one(tmp_path, groups, ex
     assert R._split_inputs(chain, [-1.0], [1.0], groups, 20.0)[0] == expected
 
 
+def _count_calls(monkeypatch):
+    calls, real = [], R.verify_refine_input_crown
+
+    def counted(box, chain, specs, **kwargs):
+        calls.append(len(specs))
+        return real(box, chain, specs, **kwargs)
+    monkeypatch.setattr(R, "verify_refine_input_crown", counted)
+    return calls
+
+
+def test_the_conditions_share_one_tree(tmp_path, monkeypatch):
+    """A classifier with ten classes has nine conditions, and the bounds of a
+    part serve all of them."""
+    calls = _count_calls(monkeypatch)
+    chain = linear_relu_chain(load_onnx(_abs_net(tmp_path)), (1, 1))
+    assert R._split_inputs(chain, [-1.0], [1.0], [[_at_least(1.1 + k) for k in range(9)]], 20.0) == ("UNSAT", None)
+    assert calls == [9]
+
+
+@pytest.mark.parametrize("reached", range(5))
+def test_no_condition_is_lost_between_batches(tmp_path, monkeypatch, reached):
+    monkeypatch.setattr(R, "_SPLIT_CHOICES", 2)
+    calls = _count_calls(monkeypatch)
+    chain = linear_relu_chain(load_onnx(_abs_net(tmp_path)), (1, 1))
+    group = [_at_least(1.1) for _ in range(5)]
+    assert R._split_inputs(chain, [-1.0], [1.0], [group], 20.0)[0] == "UNSAT" and calls == [2, 2, 1]
+    group[reached] = _at_least(0.5)
+    assert R._split_inputs(chain, [-1.0], [1.0], [group], 20.0)[0] == "SAT"
+
+
 def test_two_groups_that_are_reached_apart_are_proved(tmp_path):
     """|x| >= 0.8 and |x| <= 0.2: each group alone is reached, both together are not."""
     chain = linear_relu_chain(load_onnx(_abs_net(tmp_path)), (1, 1))
@@ -161,6 +191,12 @@ def test_wide_networks_are_split_in_smaller_waves(n, widths, parts):
         layers += [torch.nn.Linear(n, rows, device="meta"), torch.nn.ReLU()]
         n = rows
     assert R._split_wave(torch.nn.Sequential(*layers)) == parts
+    assert R._split_wave(torch.nn.Sequential(*layers), 10) == parts
+
+
+def test_many_conditions_take_memory_too():
+    net = torch.nn.Sequential(torch.nn.Linear(784, 250, device="meta"))
+    assert R._split_wave(net, 1000) == 2**29 // (8 * 1000 * 784)
 
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="no alarm on this platform")

@@ -457,6 +457,8 @@ _SPLIT_SECONDS_WITHOUT_ALARM = 60.0
 # coefficient array may take.
 _SPLIT_WAVE = 1024
 _SPLIT_WAVE_BYTES = 2**29
+# The conditions on the output that share one tree of parts.
+_SPLIT_CHOICES = 256
 
 
 def _split_seconds(n_inputs):
@@ -466,13 +468,13 @@ def _split_seconds(n_inputs):
     return share * left if left > 0.0 else _SPLIT_SECONDS_WITHOUT_ALARM
 
 
-def _split_wave(chain):
+def _split_wave(chain, conditions=0):
     """The number of parts of the box to bound at once. The bounds of one
-    part hold a matrix from the widest layer to the widest layer or the
-    input."""
+    part hold a matrix from the widest layer, or from the conditions on the
+    output, to the widest layer or the input."""
     widths = [layer.weight.shape for layer in chain if isinstance(layer, torch.nn.Linear)]
     widest = max(rows for rows, _ in widths)
-    entries = widest * max(widest, widths[0][1])
+    entries = max(widest, conditions) * max(widest, widths[0][1])
     return max(1, min(_SPLIT_WAVE, _SPLIT_WAVE_BYTES // (8 * entries)))
 
 
@@ -482,17 +484,21 @@ def _split_inputs(chain, lb, ub, groups, seconds):
 
     An unsafe output lies in one HalfSpace of every group. So the region is
     safe when no choice of one HalfSpace per group has an output in all of
-    them. Each choice gets an equal share of the time that is left. Returns
+    them. Up to _SPLIT_CHOICES choices share one tree of parts, and each
+    such batch gets an equal share of the time that is left. Returns
     ('UNSAT', None), ('SAT', x) with a candidate that is still to be
     replayed, or ('UNKNOWN', None).
     """
     end = time.monotonic() + seconds
-    box, wave = create_input_set(lb, ub, (np.size(lb),)), _split_wave(chain)
-    left, proved = math.prod(len(group) for group in groups), True
-    for chosen in itertools.product(*groups):
-        spec = LinearSpec(np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen]))
+    box, proved = create_input_set(lb, ub, (np.size(lb),)), True
+    choices = itertools.product(*groups)
+    left = math.ceil(math.prod(len(group) for group in groups) / _SPLIT_CHOICES)
+    while batch := list(itertools.islice(choices, _SPLIT_CHOICES)):
+        specs = [LinearSpec(np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen]))
+                 for chosen in batch]
         result = verify_refine_input_crown(
-            box, chain, spec, time_budget=max(0.0, end - time.monotonic()) / left, wave=wave)
+            box, chain, specs, time_budget=max(0.0, end - time.monotonic()) / left,
+            wave=_split_wave(chain, sum(spec.g.size for spec in specs)))
         if result.status is Status.SAT:
             return "SAT", np.asarray(result.counterexample_x, dtype=np.float64).reshape(-1)
         proved &= result.status is Status.UNSAT

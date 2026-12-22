@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 def verify_refine_input_crown(
     input_star: Star,
     model,
-    spec: LinearSpec,
+    spec: Union[LinearSpec, Sequence[LinearSpec]],
     *,
     layers=None,
     node_budget: int = 2_000_000,
@@ -62,10 +62,15 @@ def verify_refine_input_crown(
     one batched EXACT forward pass (SAT), and survivors bisect on the
     CROWN-smear dimension (vectorized; children pushed as one chunk).
 
+    ``spec`` is one unsafe region or a list of them (unsafe is an output in
+    ANY of the list, as in ``verify_refine``). One tree serves the whole list:
+    a box is bounded once, a region refuted on a box is refuted on its parts,
+    and the box is dropped when every region is.
+
     Soundness mirrors the other drivers: a box is pruned only when a sound
     CROWN bound (float64, widened outward by a rigorous rounding bound)
-    proves every point violates some unsafe-region row; a box that cannot be
-    split further degrades the verdict to UNKNOWN, never a false UNSAT. The
+    proves every point violates some row of every unsafe region; a box that
+    cannot be split further degrades the verdict to UNKNOWN, never a false UNSAT. The
     search runs over the input star's outward bounding box, which
     over-approximates constrained input sets (sound on the UNSAT side; the
     LP-grade drivers may be needed to DECIDE genuinely constrained inputs).
@@ -108,6 +113,12 @@ def verify_refine_input_crown(
 
     from n2v.refine.crown_bounds import CrownBatch, prepare_layers
 
+    several = not isinstance(spec, LinearSpec)
+    specs: List[LinearSpec] = list(spec) if several else [spec]
+    if not specs or not all(isinstance(s, LinearSpec) for s in specs):
+        raise TypeError("spec must be a LinearSpec or a non-empty list of LinearSpec")
+    if any(s.g.size == 0 for s in specs):
+        raise ValueError("an unsafe region without a row holds every output")
     _require_float64_model(model, "verify_refine_input_crown")
     model = _eval_mode_model(model)
     # Interval bounds (the CROWN search box) are undefined on infinite
@@ -123,8 +134,11 @@ def verify_refine_input_crown(
     prepared = prepare_layers(layers, device=device)
     model_device = next(model.parameters()).device
 
-    G = np.asarray(spec.G, dtype=np.float64)
-    g = np.asarray(spec.g, dtype=np.float64).flatten()
+    # The rows of all regions, stacked. Region s owns the rows of_row == s.
+    G = np.vstack([s.G for s in specs])
+    g = np.concatenate([s.g for s in specs])
+    of_row = np.repeat(np.arange(len(specs)), [s.g.size for s in specs])
+    first_row = np.flatnonzero(np.diff(of_row, prepend=-1))
     lb0, ub0 = input_star._stored_estimate()
 
     # SAT candidates. The search box is the input star's OUTWARD interval (a
@@ -159,10 +173,11 @@ def verify_refine_input_crown(
                              axis=1)
         return c_in + A * diag, member
 
-    # chunked frontier: [(LB (K, n), UB (K, n), depth (K,))] — one chunk per
-    # producing wave; avoids per-node tuple objects at ~10^6-node scale
-    chunks: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = [
-        (lb0[None, :], ub0[None, :], np.zeros(1, dtype=np.int64))]
+    # chunked frontier: [(LB (K, n), UB (K, n), depth (K,), open (K, S))], with
+    # open[k, s] False where region s is refuted on a box that holds box k. One
+    # chunk per producing wave; avoids per-node tuple objects at ~10^6-node scale
+    chunks: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
+        (lb0[None, :], ub0[None, :], np.zeros(1, dtype=np.int64), np.ones((1, len(specs)), dtype=bool))]
     n_pending = 1
     nodes = 0
     max_depth = 0
@@ -177,23 +192,25 @@ def verify_refine_input_crown(
         take = min(wave, n_pending, node_budget - nodes)
         got, parts = 0, []
         while got < take:
-            LBc, UBc, Dc = chunks.pop()
-            if LBc.shape[0] > take - got:
-                keep = LBc.shape[0] - (take - got)
-                chunks.append((LBc[:keep], UBc[:keep], Dc[:keep]))
-                LBc, UBc, Dc = LBc[keep:], UBc[keep:], Dc[keep:]
-            parts.append((LBc, UBc, Dc))
-            got += LBc.shape[0]
-        LB = np.concatenate([p[0] for p in parts])
-        UB = np.concatenate([p[1] for p in parts])
-        DEPTH = np.concatenate([p[2] for p in parts])
+            chunk = chunks.pop()
+            size = chunk[0].shape[0]
+            if size > take - got:
+                keep = size - (take - got)
+                chunks.append(tuple(part[:keep] for part in chunk))
+                chunk = tuple(part[keep:] for part in chunk)
+            parts.append(chunk)
+            got += chunk[0].shape[0]
+        LB, UB, DEPTH, OPEN = (np.concatenate(part) for part in zip(*parts))
         n_pending -= got
         nodes += got
         max_depth = max(max_depth, int(DEPTH.max()))
 
         cb = CrownBatch(prepared, LB, UB, device=device)
-        margin_lo, vertices, smear = cb.margin_report(G, g, row_rule=row_rule)
-        undecided = np.flatnonzero(~(margin_lo > 0.0).any(axis=1))
+        kw = dict(spec_of_row=of_row, open_specs=OPEN) if several else {}
+        margin_lo, vertices, smear = cb.margin_report(G, g, row_rule=row_rule, **kw)
+        # a region is refuted where one of its rows is violated everywhere
+        OPEN = OPEN & ~np.logical_or.reduceat(margin_lo > 0.0, first_row, axis=1)
+        undecided = np.flatnonzero(OPEN.any(axis=1))
 
         if undecided.size:
             # batched EXACT forward on every undecided box's candidate vertex,
@@ -202,8 +219,8 @@ def verify_refine_input_crown(
             with torch.no_grad():
                 Y = model(torch.as_tensor(X, dtype=torch.float64)
                           .to(model_device)).cpu().numpy()
-            hits = np.flatnonzero((G @ Y.T - g[:, None] <= 0.0).all(axis=0)
-                                  & member)
+            unsafe = np.logical_and.reduceat(G @ Y.T - g[:, None] <= 0.0, first_row, axis=0)
+            hits = np.flatnonzero(unsafe.any(axis=0) & member)
             for h in hits:
                 x = clip_to_raw_box(X[int(h)], input_star)
                 # SOUNDNESS OF THE WITNESS: the batched GEMM margin rounds
@@ -213,7 +230,7 @@ def verify_refine_input_crown(
                     y1 = (model(torch.as_tensor(x, dtype=torch.float64)
                                 .unsqueeze(0).to(model_device))
                           .cpu().numpy().flatten())
-                if bool(np.all(G @ y1 - g <= 0.0)):
+                if any(bool(np.all(s.G @ y1 - s.g <= 0.0)) for s in specs):
                     return RefineResult(Status.SAT, nodes, max_depth,
                                         counterexample_x=x)
 
@@ -233,9 +250,11 @@ def verify_refine_input_crown(
                 ub_a = ub_s.copy(); ub_a[rows, d] = mid
                 lb_b = lb_s.copy(); lb_b[rows, d] = mid
                 child_depth = DEPTH[undecided][splittable] + 1
+                still_open = OPEN[undecided][splittable]
                 chunks.append((np.concatenate([lb_s, lb_b]),
                                np.concatenate([ub_a, ub_s]),
-                               np.concatenate([child_depth, child_depth])))
+                               np.concatenate([child_depth, child_depth]),
+                               np.concatenate([still_open, still_open])))
                 n_pending += 2 * d.size
 
     final = Status.UNKNOWN if inconclusive else Status.UNSAT
