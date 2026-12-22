@@ -68,7 +68,7 @@ class _SquareRoot:
         return Lines([(chord, under, np.ones(l.size, dtype=bool))], upper, low, high)
 
     @staticmethod
-    def check_domain(l: np.ndarray) -> None:
+    def check_domain(l: np.ndarray, u: np.ndarray) -> None:
         """Refuse a range that holds a negative number."""
         if np.any(l < 0.0):
             raise UnsupportedError(

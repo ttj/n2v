@@ -33,6 +33,7 @@ from onnx2torch.node_converters.global_average_pool import (
 from onnx2torch.node_converters.matmul import OnnxMatMul
 from onnx2torch.node_converters.neg import OnnxNeg
 from onnx2torch.node_converters.pow import OnnxPow, OnnxSqrt
+from onnx2torch.node_converters.reciprocal import OnnxReciprocal
 from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes, OnnxReduceSumStaticAxes
 from onnx2torch.node_converters.reshape import OnnxReshape
 from onnx2torch.node_converters.resize import OnnxResize
@@ -138,6 +139,7 @@ from n2v.reachability.layers.div import (
     div_box_exact,
     div_star_approx,
     div_star_exact,
+    div_zono_approx,
     div_zono_exact,
 )
 from n2v.reachability.layers.dropout import (
@@ -172,6 +174,11 @@ from n2v.reachability.layers.neg import (
     neg_octatope_exact,
     neg_star_exact,
     neg_zono_exact,
+)
+from n2v.reachability.layers.reciprocal import (
+    reciprocal_box_exact,
+    reciprocal_star_approx,
+    reciprocal_zono_approx,
 )
 from n2v.reachability.layers.reduce_log_sum_exp import (
     reduce_log_sum_exp_box_exact,
@@ -272,6 +279,8 @@ def layer_word(layer: nn.Module) -> Optional[str]:
         return 'Erf'
     if isinstance(layer, OnnxSqrt):
         return 'Sqrt'
+    if isinstance(layer, OnnxReciprocal):
+        return 'Reciprocal'
     if isinstance(layer, (OnnxClip, nn.Hardtanh)):          # nn.ReLU6 is a Hardtanh
         return 'Clip'
     if isinstance(layer, OnnxFunction):
@@ -407,6 +416,12 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
     ('Sqrt', Zono, 'approx'): sqrt_zono_approx,
     ('Sqrt', ImageZono, 'approx'): sqrt_zono_approx,
     ('Sqrt', Box, 'exact'): sqrt_box_exact,
+
+    ('Reciprocal', Star, 'approx'): reciprocal_star_approx,
+    ('Reciprocal', ImageStar, 'approx'): reciprocal_star_approx,
+    ('Reciprocal', Zono, 'approx'): reciprocal_zono_approx,
+    ('Reciprocal', ImageZono, 'approx'): reciprocal_zono_approx,
+    ('Reciprocal', Box, 'exact'): reciprocal_box_exact,
 
     ('Clip', Star, 'approx'): clip_star_approx,
     ('Clip', ImageStar, 'approx'): clip_star_approx,
@@ -660,7 +675,9 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
     ('Div', ImageStar, 'exact'): div_star_exact,
     ('Div', ImageStar, 'approx'): div_star_approx,
     ('Div', Zono, 'exact'): div_zono_exact,
+    ('Div', Zono, 'approx'): div_zono_approx,
     ('Div', ImageZono, 'exact'): div_zono_exact,
+    ('Div', ImageZono, 'approx'): div_zono_approx,
     ('Div', Box, 'exact'): div_box_exact,
     ('Div', Box, 'approx'): div_box_approx,
 

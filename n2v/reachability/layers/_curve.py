@@ -75,8 +75,8 @@ class Function(Protocol):
     def lines(self, l: np.ndarray, u: np.ndarray) -> Lines:
         """Lines around the graph over finite ranges [l, u]."""
 
-    def check_domain(self, l: np.ndarray) -> None:
-        """Refuse ranges, given by their lower ends, that leave the domain."""
+    def check_domain(self, l: np.ndarray, u: np.ndarray) -> None:
+        """Refuse ranges [l, u] that leave the domain."""
 
 
 # --------------------------------------------------------------------------- #
@@ -115,7 +115,7 @@ class SmoothFunction:
     kinks: Tuple[float, ...] = ()
     increasing: bool = False
 
-    def check_domain(self, l: np.ndarray) -> None:
+    def check_domain(self, l: np.ndarray, u: np.ndarray) -> None:
         """Every number is in the domain."""
 
     def spread(self, l: np.ndarray, u: np.ndarray, radius: np.ndarray) -> np.ndarray:
@@ -233,7 +233,7 @@ def _relaxed_star(I: Star, f: Function, lp_solver: str) -> Star:
         return Star._trusted(I.V, I.C, I.d, I.predicate_lb, I.predicate_ub,
                              rounding_radius=I.rounding_radius)
     l, u = _tight_ranges(I, lp_solver)
-    f.check_domain(l)
+    f.check_domain(l, u)
     n = I.num_generators
     radius = I.rounding_radius
     no_generator = ~np.any(I.V[:, 1:] != 0.0, axis=1)
@@ -342,7 +342,7 @@ def curve_zono(zono: Union[Zono, ImageZono], f: Function) -> Union[Zono, ImageZo
 def _enclosed_zono(Z: Zono, f: Function) -> Zono:
     """curve_zono of a flat zonotope."""
     l, u = Z.bounds()
-    f.check_domain(l)
+    f.check_domain(l, u)
     c = Z.center.reshape(-1)
     radius = Z.rounding_radius
     no_generator = ~np.any(Z.generators != 0.0, axis=1)
@@ -384,7 +384,7 @@ def curve_box(box: Box, f: Function) -> Box:
     """Bounds of f on each entry of a Box. An entry without finite bounds
     gets the range of f."""
     l, u = np.asarray(box.lb).reshape(-1), np.asarray(box.ub).reshape(-1)
-    f.check_domain(l)
+    f.check_domain(l, u)
     low, high = np.full(l.size, f.low), np.full(l.size, f.high)
     bounded = np.isfinite(l) & np.isfinite(u)
     lines = f.lines(l[bounded], u[bounded])

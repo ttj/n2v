@@ -1,4 +1,4 @@
-"""GELU, SiLU, Erf, Sqrt and Clip: the reach set of one entry holds the graph
+"""GELU, SiLU, Erf, Sqrt, Reciprocal and Clip: the reach set of one entry holds the graph
 of the function (rules of n2v/reachability/layers/_curve.py).
 
 The reference is ``tests/_oracles/interval_proof.py``, a proof in rationals
@@ -31,6 +31,7 @@ import torch.nn as nn
 from onnx2torch.node_converters.activations import OnnxErf
 from onnx2torch.node_converters.clip import OnnxClip
 from onnx2torch.node_converters.pow import OnnxSqrt
+from onnx2torch.node_converters.reciprocal import OnnxReciprocal
 
 from n2v.errors import UnsupportedError
 from n2v.nn.layer_ops.dispatcher import reach_layer
@@ -159,7 +160,7 @@ def _unproved(module, pieces, kind, lo, hi):
     input to the proofs that together cover it: triples (enclosure of the
     value and of the graph, low, high)."""
     input_set = _input(kind, lo, hi)
-    method = "exact" if kind == "Box" and isinstance(module, OnnxSqrt) else "approx"
+    method = "exact" if kind == "Box" and isinstance(module, (OnnxSqrt, OnnxReciprocal)) else "approx"
     sets = reach_layer(module, [input_set], method)
     assert sets, "no reach sets"
     if kind == "Star":
@@ -328,6 +329,35 @@ def test_sqrt_refuses_a_negative_number(kind):
 
 
 # --------------------------------------------------------------------------- #
+# Reciprocal                                                                    #
+# --------------------------------------------------------------------------- #
+_RECIPROCAL = proof.chain(proof.smooth(lambda t: 1 / t, lambda t: -1 / t ** 2))
+# At 1 the quotient is exact and a line may touch the graph there, which no
+# interval enclosure can decide; so 1 is not an end of a range.
+_RIGHT = [(0.1, 0.3), (1.1, 4.3), (2.0, 2.0 + 2.0 ** -20), (1e-3, 1.1), (0.7, 0.7), (3.0, 300.0)]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("side", ["positive", "negative"])
+def test_reciprocal_is_held_on_every_range(side, kind):
+    """Soundness test on both branches of 1 / x. Catches lines of the branch
+    x > 0 used below 0 without turning them, a chord taken for the lower
+    line, and a bound rounded inward."""
+    ranges = _RIGHT if side == "positive" else [(-hi, -lo) for lo, hi in _RIGHT]
+    pieces = lambda low, high: [((_RECIPROCAL, proof.graph(_RECIPROCAL)), low, high)]  # noqa: E731
+    found = [_unproved(OnnxReciprocal(), pieces, kind, lo, hi) for lo, hi in ranges]
+    assert not any(found), f"Reciprocal on {kind}: " + "; ".join(filter(None, found))
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("lo,hi", [(-0.1, 1.0), (0.0, 1.0), (-1.0, 0.0)])
+def test_reciprocal_refuses_a_range_that_holds_0(lo, hi, kind):
+    """Catches an answer for a set whose image has no bound."""
+    with pytest.raises(UnsupportedError, match="holds 0"):
+        reach_layer(OnnxReciprocal(), [_input(kind, lo, hi)], "approx" if kind != "Box" else "exact")
+
+
+# --------------------------------------------------------------------------- #
 # Clip                                                                          #
 # --------------------------------------------------------------------------- #
 _CLIPS = [(-1.0, 0.5), (0.1, None), (None, -0.3), (0.25, 0.25), (None, None)]
@@ -372,31 +402,30 @@ def test_clip_with_crossed_bounds_is_refused():
 class _Block(nn.Module):
     """x + W2 act(W1 norm(x)) with norm(x) = x / sqrt(mean(x^2) + eps): the
     feed-forward block of a transformer, with the RMSNorm spelled out as an
-    ONNX file has it. ``normed`` False leaves the norm out: n2v has no
-    quotient of two Zonos."""
+    ONNX file has it: as a quotient, or as a product with 1 / sqrt(...)."""
 
-    def __init__(self, act, normed, width=4, hidden=6):
+    def __init__(self, act, quotient, width=4, hidden=6):
         super().__init__()
-        self.normed = normed
+        self.quotient = quotient
         self.up, self.act, self.down = nn.Linear(width, hidden), act, nn.Linear(hidden, width)
 
     def forward(self, x):
-        if not self.normed:
-            return x + self.down(self.act(self.up(x)))
-        scale = torch.sqrt(torch.mean(x * x, dim=-1, keepdim=True) + 1e-5)
-        return x + self.down(self.act(self.up(x / scale)))
+        scale = torch.sqrt(torch.mean(x.pow(2), dim=-1, keepdim=True) + 1e-5)
+        normed = x / scale if self.quotient else x * (1.0 / scale)
+        return x + self.down(self.act(self.up(normed)))
 
 
 @pytest.mark.parametrize("name", ["GELU", "GELU-tanh", "SiLU"])
 @pytest.mark.parametrize("kind", ["Star", "Zono", "Box"])
-def test_a_transformer_block_is_held(name, kind, tmp_path):
+@pytest.mark.parametrize("quotient", [True, False], ids=["quotient", "product"])
+def test_a_transformer_block_is_held(name, kind, quotient, tmp_path):
     """The feed-forward block through ``load_onnx``: the outputs of sampled
     inputs are in the reach set. Catches a rule that does not carry the
     rounding radius or the predicate variables of its input, and an entry
     order that differs between rules."""
     from n2v.utils.model_loader import load_onnx
     torch.manual_seed(3)
-    block = _Block(FUNCTIONS[name][0](), normed=kind != "Zono").eval()
+    block = _Block(FUNCTIONS[name][0](), quotient).eval()
     path = str(tmp_path / "block.onnx")
     torch.onnx.export(block, (torch.ones(1, 4),), path, opset_version=17, dynamo=False)
     model = load_onnx(path)

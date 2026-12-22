@@ -44,6 +44,7 @@ from onnx2torch.node_converters.gather import OnnxGather
 from onnx2torch.node_converters.matmul import OnnxMatMul
 from onnx2torch.node_converters.neg import OnnxNeg
 from onnx2torch.node_converters.pow import OnnxPow, OnnxSqrt
+from onnx2torch.node_converters.reciprocal import OnnxReciprocal
 from onnx2torch.node_converters.reduce import (OnnxReduceStaticAxes,
                                                OnnxReduceSumStaticAxes)
 from onnx2torch.node_converters.reshape import OnnxReshape
@@ -542,6 +543,7 @@ _SUPPORT = {
     "SiLU":            "A  A  A  A  A  -  -",
     "Erf":             "A  A  A  A  A  -  -",
     "Sqrt":            "A  A  A  A  E  -  -",
+    "Reciprocal":      "A  A  A  A  E  -  -",
     "Clip":            "A  A  A  A  E  -  -",
     "Sin":             "A  A  A  A  E  -  -",
     "Cos":             "A  A  A  A  E  -  -",
@@ -581,7 +583,7 @@ _SUPPORT = {
     "Add":             "EA EA EA EA EA E  E",
     "Sub":             "EA EA EA EA EA E  E",
     "Mul":             "EA EA EA EA EA -  -",
-    "Div":             "EA EA E  E  EA -  -",
+    "Div":             "EA EA EA EA EA -  -",
     "MatMul":          "EA -  EA -  A  E  E",
     "Pow":             "EA EA EA EA E  -  -",
 }
@@ -594,10 +596,10 @@ _IMAGE_SETS = (ImageStar, ImageZono)
 def _table_set(set_class, word=None):
     """A set of the class over a box of 16 entries, 14 of them in
     [1/4, 3/4] and two in [-1/2, 3/4], so that a rule that splits makes few
-    pieces; for Sqrt, which refuses a negative number, all in [1/4, 3/4]. An
-    image set is a 2 x 4 image of 2 channels."""
+    pieces; for Sqrt and Reciprocal, which have no value at some of these,
+    all in [1/4, 3/4]. An image set is a 2 x 4 image of 2 channels."""
     lo, hi = np.full(_TN, 0.25), np.full(_TN, 0.75)
-    if word != "Sqrt":
+    if word not in ("Sqrt", "Reciprocal"):
         lo[[3, 8]] = -0.5
     if set_class in _IMAGE_SETS:
         shape = (_TH, _TW, _TC)
@@ -663,6 +665,7 @@ def _table_layer(word, set_class):
         "SiLU": nn.SiLU,
         "Erf": OnnxErf,
         "Sqrt": OnnxSqrt,
+        "Reciprocal": OnnxReciprocal,
         "Clip": lambda: OnnxClip(-0.25, 0.5),
         "Softmax": lambda: nn.Softmax(dim=-1),
         "Conv2d": lambda: nn.Conv2d(_TC, 2, 3, padding=1),
