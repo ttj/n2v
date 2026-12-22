@@ -223,6 +223,28 @@ def test_the_alarm_interrupts_work_that_runs_past_the_deadline(
     assert 0.95 <= elapsed < 2.0, f"written after {elapsed:.2f} s"
 
 
+def test_an_alarm_during_the_disarming_does_not_leave_the_timer_on(
+        monkeypatch, tmp_path, capsys, alarm_restored):
+    """The alarm repeats. One that comes just before the timer is switched
+    off ends the disarming, and the next one would come while the result is
+    written."""
+    disarm, calls = R._disarm_timeout, []
+
+    def interrupted_once():
+        calls.append(1)
+        if len(calls) == 1:
+            raise R._Timeout()
+        disarm()
+
+    monkeypatch.setattr(R, "_disarm_timeout", interrupted_once)
+
+    def in_time(onnx_path, vnnlib_path, category):
+        return {"result": R.RESULT_UNSAT, "counterexample": None}
+
+    assert _run_main(monkeypatch, tmp_path, 30, in_time) == R.RESULT_TIMEOUT
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
 def test_a_lost_alarm_is_followed_by_another(monkeypatch, tmp_path, capsys, alarm_restored):
     """The first alarm is raised in a place that drops it, as a hook of a fork
     does, and the work would go on for 20 s: the next alarm ends it."""

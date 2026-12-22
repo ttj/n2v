@@ -1078,6 +1078,9 @@ def _decided_in_time(work, timeout, what):
         finally:
             _disarm_timeout()
     except _Timeout:
+        # An alarm that came during the disarming above left the timer on.
+        # The next one is a second away.
+        _disarm_timeout()
         result = {"result": RESULT_TIMEOUT, "counterexample": None,
                   "reason": "the time limit ended the run"}
     except Exception as e:  # noqa: BLE001
