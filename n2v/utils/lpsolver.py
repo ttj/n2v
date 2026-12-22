@@ -1129,15 +1129,15 @@ def _optima_highspy(
         return _one_by_one(
             lambda f, do_min: _solve_lp_highspy(f, A, b, lb, ub, do_min),
             objectives, minimize_flags)
-    h = _highs_model(n, system)
+    h, presolve = _highs_model(n, system), True
 
     optima: List[_Optimum] = []
     certify = []    # optima to push outward (see _outward_optima)
     for k, (f, do_min) in enumerate(zip(objectives, minimize_flags)):
         model_status = _run_highs(h, n, f, do_min)
-        if model_status == highspy.HighsModelStatus.kIterationLimit:
+        if presolve and model_status == highspy.HighsModelStatus.kIterationLimit:
             # The next objectives would cycle on these rows as well.
-            h = _highs_model(n, system, presolve=False)
+            h, presolve = _highs_model(n, system, presolve=False), False
             model_status = _run_highs(h, n, f, do_min)
         if model_status == highspy.HighsModelStatus.kOptimal:
             y = _highs_row_multipliers(h, system.row_scale, do_min)
@@ -1149,6 +1149,10 @@ def _optima_highspy(
             optima.append((None, 'infeasible', False))
         elif model_status == highspy.HighsModelStatus.kUnbounded:
             optima.append((None, 'unbounded', False))
+        elif not presolve:
+            # Undecided with presolve off as well: the retry is this solve.
+            logger.debug("objective %d of a batch gave no answer: %s", k, model_status.name)
+            optima.append((None, 'failed', False))
         else:
             # Not decided: retry with presolve off (see _HIGHS_DECIDED). Its
             # optimum is already pushed outward, so it is not certified again.

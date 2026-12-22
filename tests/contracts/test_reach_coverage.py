@@ -522,6 +522,25 @@ def test_a_torch_function_without_a_reach_rule_refuses_or_is_sound(
         outputs, kind, what)
 
 
+@pytest.mark.parametrize("kind", ["Star", "Zono", "Box"])
+@pytest.mark.parametrize("fn", [F.gelu, lambda x: F.gelu(x, approximate="tanh"), F.silu],
+                         ids=["gelu", "gelu-tanh", "silu"])
+def test_a_smooth_torch_function_gets_the_rule_of_its_own_form(fn, kind):
+    """On a box of width 2^-19 the image is known to 1e-5. Catches the tanh
+    form of F.gelu given the rule of the exact one: they are 1e-4 or more
+    apart at these points."""
+    centers = np.array([-2.5, -1.75, 1.75, 2.5])
+    lo, hi = centers - 2.0 ** -20, centers + 2.0 ** -20
+    s = Box(lo, hi) if kind == "Box" else {"Star": Star, "Zono": Zono}[kind].from_bounds(
+        lo.reshape(-1, 1), hi.reshape(-1, 1))
+    low, high = reach_pytorch_model(_Calls(fn), s, method="approx", input_shape=(1, 4))[0].bounds() \
+        if kind != "Box" else (lambda b: (b.lb, b.ub))(
+            reach_pytorch_model(_Calls(fn), s, method="approx", input_shape=(1, 4))[0])
+    low, high = low.reshape(-1), high.reshape(-1)
+    value = fn(torch.tensor(centers)).numpy()
+    assert np.all(low <= value) and np.all(value <= high) and np.all(high - low < 1e-5)
+
+
 # --------------------------------------------------------------------------- #
 # The support table                                                             #
 # --------------------------------------------------------------------------- #

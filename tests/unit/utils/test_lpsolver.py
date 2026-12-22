@@ -357,8 +357,12 @@ class TestHighspyIterationLimit:
                     lb.reshape(-1, 1), ub.reshape(-1, 1))
         lo, hi = star._stored_ranges(parallel=False)
         monkeypatch.setattr(lpsolver, "_iteration_limit", lambda rows, n, presolve: 1)
+        solves = []
+        real = lpsolver._run_highs
+        monkeypatch.setattr(lpsolver, "_run_highs", lambda *a, **k: (solves.append(1), real(*a, **k))[1])
         assert solve_lp_batch(objectives, A, b, lb, ub, [True] * 30,
                               lp_solver='highs') == [None] * 30
+        assert len(solves) == 31            # the first objective twice, the others once
         _, fval, status, _ = solve_lp(objectives[0], A, b, lb=lb, ub=ub,
                                       lp_solver='highs', minimize=True)
         assert status == 'failed' and fval is None
@@ -366,6 +370,30 @@ class TestHighspyIterationLimit:
             low, high = star._stored_ranges(parallel=parallel)
             np.testing.assert_allclose(high, 5.0 * np.abs(objectives).sum(axis=1))
             assert np.all(low <= lo) and np.all(high >= hi)
+
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_a_feasibility_question_at_the_limit_is_not_answered(self, monkeypatch, empty):
+        """Neither a system with a point nor one without is called empty by
+        a solve that did not end. Catches the limit read as 'infeasible': an
+        empty set is vacuously safe."""
+        import n2v.utils.lpsolver as lpsolver
+        A, b, lb, ub, objectives = _dense_polytope()
+        # f x is at least the minimum everywhere, so f x <= minimum - 1 cuts
+        # all points off, and f x <= minimum / 2 leaves some
+        lowest = solve_lp_batch(objectives[:1], A, b, lb, ub, [True], lp_solver='highs')[0]
+        A = np.vstack([A, objectives[0]])
+        b = np.append(b, lowest - 1.0 if empty else lowest / 2)
+        assert lpsolver.check_feasibility(A, b, lb=lb, ub=ub) is not empty
+        assert lpsolver.confirm_infeasible(A, b, lb, ub) is empty
+        monkeypatch.setattr(lpsolver, "_iteration_limit", lambda rows, n, presolve: 0)
+        statuses = []
+        real = lpsolver._run_highs
+        monkeypatch.setattr(lpsolver, "_run_highs", lambda *a, **k: (
+            statuses.append(real(*a, **k)), statuses[-1])[1])
+        with pytest.raises(lpsolver.LPFailure):
+            lpsolver.check_feasibility(A, b, lb=lb, ub=ub)
+        assert lpsolver.confirm_infeasible(A, b, lb, ub) is False
+        assert {s.name for s in statuses} == {"kIterationLimit"}
 
     def test_the_limit_is_one_of_each_solve(self, monkeypatch):
         """30 objectives on one model take more iterations together than the
