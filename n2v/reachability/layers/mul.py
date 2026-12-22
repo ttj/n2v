@@ -23,7 +23,7 @@ from n2v.reachability.layers._elementwise import (
 )
 from n2v.reachability.layers._mccormick import mccormick_product
 from n2v.reachability.rule import NodeInputs, RuleOptions
-from n2v.sets import Box, Star, Zono
+from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets.image_zono import ImageZono
 from n2v.utils.ns_certificate import _mul_dir
 
@@ -88,6 +88,8 @@ def product_sets(sets: List, others: List, lp_solver: Optional[str] = None,
             output_sets.append(product_of_boxes(sa, sb))
         elif isinstance(sa, (Zono, ImageZono)) and isinstance(sb, (Zono, ImageZono)):
             output_sets.append(product_of_zonos(sa, sb))
+        elif isinstance(sa, ImplicitStar) and isinstance(sb, ImplicitStar):
+            output_sets.append(entry_product_band(sa, sb, (*finite_ranges(sa, options), *finite_ranges(sb, options))))
         elif isinstance(sa, Star) and isinstance(sb, Star):
             band = options is not None and options.smooth_method == 'band' and sa.dim == sb.dim
             ranges = [finite_ranges(s, options) for s in (sa, sb)] if band else [None]

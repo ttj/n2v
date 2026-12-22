@@ -1,0 +1,167 @@
+"""
+Linear maps of a layer, stored by their structure instead of as a matrix.
+
+A linear map y = W x of a layer has far fewer numbers than the matrix W of all
+its entries: a function of each entry has one slope per entry, a reshaping
+copies entries, and a layer that acts on the last axis of a tensor repeats one
+small matrix. The three classes here store just that:
+
+    DiagonalMap     y_i = d_i x_i
+    SelectMap       y[at_i] = x[rows_i], the other entries of y are 0
+    GroupedMap      y[rows_bs] = M_b x[columns_bs], for groups b, s
+
+Each gives the matrix itself (dense), which a Star multiplies its generators
+with, and what a pass from the outputs of a network to its inputs needs: the
+product G W for rows G (back), the product |W| v (absolute), and for the
+rounding of both the largest number of terms of a sum (back_terms,
+forward_terms). A computed entry of back(G) is off by at most
+
+    gamma_k (|G| |W|)  +  k eta        with k = back_terms,
+
+for every order of the summation, and an entry of absolute(v) likewise with
+forward_terms (n2v.utils.ns_certificate, section "Rounding"). A map whose
+back_terms is 0 only copies numbers and changes signs, which is exact.
+"""
+
+from typing import Optional, Tuple
+
+import numpy as np
+
+
+def _is_natural(index: np.ndarray, size: int) -> bool:
+    """Whether the index array lists 0 .. size - 1 in order."""
+    return index.size == size and bool(np.array_equal(index.reshape(-1), np.arange(size)))
+
+
+class _Scatter:
+    """The sum of the columns of an array into the entries `at` of a result
+    with `size` columns. An entry may be named several times."""
+
+    def __init__(self, at: np.ndarray, size: int):
+        self.at, self.size = at.reshape(-1), size
+        self.copies = int(np.bincount(self.at, minlength=1).max()) if self.at.size else 0
+        if self.copies > 1:
+            self.order = np.argsort(self.at, kind='stable')
+            self.found, self.starts = np.unique(self.at[self.order], return_index=True)
+
+    def __call__(self, values: np.ndarray) -> np.ndarray:
+        out = np.zeros((values.shape[0], self.size))
+        if self.copies > 1:
+            out[:, self.found] = np.add.reduceat(values[:, self.order], self.starts, axis=1)
+        else:
+            out[:, self.at] = values
+        return out
+
+
+class DiagonalMap:
+    """y_i = d_i x_i."""
+
+    def __init__(self, d: np.ndarray):
+        self.d = np.array(d, dtype=np.float64).reshape(-1)
+        self.shape = (self.d.size, self.d.size)
+        exact = bool(np.all((self.d == 0.0) | (np.abs(self.d) == 1.0)))
+        self._one = bool(np.all(self.d == 1.0))
+        self.back_terms = self.forward_terms = 0 if exact else 1
+
+    def dense(self) -> np.ndarray:
+        return np.diag(self.d)
+
+    def back(self, G: np.ndarray) -> np.ndarray:
+        return G if self._one else G * self.d
+
+    def absolute(self, v: np.ndarray) -> np.ndarray:
+        return np.abs(self.d) * v
+
+
+class SelectMap:
+    """y[at_i] = x[rows_i]; y has `size` entries, and those that `at` does not
+    name are 0. Without `at`, y = x[rows]."""
+
+    def __init__(self, rows: np.ndarray, columns: int, at: Optional[np.ndarray] = None,
+                 size: Optional[int] = None):
+        self.rows = np.array(rows, dtype=np.intp).reshape(-1)
+        self.at = np.arange(self.rows.size) if at is None else np.array(at, dtype=np.intp).reshape(-1)
+        self.shape = (self.rows.size if size is None else int(size), int(columns))
+        if self.at.size != self.rows.size or np.unique(self.at).size != self.at.size:
+            raise ValueError("a selection needs one place of its own for every entry it copies")
+        self._scatter = _Scatter(self.rows, self.shape[1])
+        self._all = _is_natural(self.at, self.shape[0])
+        # An entry that is copied several times adds up as many terms.
+        self.back_terms = 0 if self._scatter.copies <= 1 else self._scatter.copies
+        self.forward_terms = 0
+
+    def dense(self) -> np.ndarray:
+        W = np.zeros(self.shape)
+        W[self.at, self.rows] = 1.0
+        return W
+
+    def back(self, G: np.ndarray) -> np.ndarray:
+        return self._scatter(G if self._all else G[:, self.at])
+
+    def absolute(self, v: np.ndarray) -> np.ndarray:
+        out = np.zeros(self.shape[0])
+        out[self.at] = v[self.rows]
+        return out
+
+
+class GroupedMap:
+    """y[rows[b, s]] = M[b] x[columns[b, s]] for every b and s.
+
+    Args:
+        matrices: M, of shape (B, p, q).
+        rows: The entries of y of every group, of shape (B, S, p). No entry
+            may be in two groups. None for the order b, s, i.
+        columns: The entries of x of every group, of shape (B, S, q). An entry
+            may be in several groups. None for the order b, s, k.
+        copies: S, where neither rows nor columns is given.
+        shape: The numbers of entries of y and of x, where the groups do not
+            hold all of them.
+    """
+
+    def __init__(self, matrices: np.ndarray, rows: Optional[np.ndarray] = None,
+                 columns: Optional[np.ndarray] = None, copies: int = 1,
+                 shape: Optional[Tuple[int, int]] = None):
+        self.M = np.asarray(matrices, dtype=np.float64)
+        B, p, q = self.M.shape
+        given = rows if rows is not None else columns
+        S = copies if given is None else given.shape[1]
+        self._size = (B, S, p, q)
+        self.rows = np.arange(B * S * p).reshape(B, S, p) if rows is None else np.asarray(rows, dtype=np.intp)
+        self.columns = (np.arange(B * S * q).reshape(B, S, q) if columns is None
+                        else np.asarray(columns, dtype=np.intp))
+        if self.rows.shape != (B, S, p) or self.columns.shape != (B, S, q):
+            raise ValueError(f"groups of the shapes {self.rows.shape} and {self.columns.shape} for "
+                             f"{B} matrices of the shape {(p, q)}")
+        self.shape = (self.rows.size, self.columns.size) if shape is None else tuple(shape)
+        if np.unique(self.rows).size != self.rows.size:
+            raise ValueError("an entry of the result is in two groups")
+        self._rows_natural = _is_natural(self.rows, self.shape[0])
+        self._scatter = None if _is_natural(self.columns, self.shape[1]) else _Scatter(self.columns, self.shape[1])
+        self.back_terms = p + (0 if self._scatter is None else self._scatter.copies - 1)
+        self.forward_terms = q
+
+    def dense(self) -> np.ndarray:
+        W = np.zeros(self.shape)
+        W[self.rows[:, :, :, None], self.columns[:, :, None, :]] = self.M[:, None]
+        return W
+
+    def back(self, G: np.ndarray) -> np.ndarray:
+        B, S, p, q = self._size
+        R = G.shape[0]
+        given = G if self._rows_natural else G[:, self.rows.reshape(-1)]
+        if B == 1:
+            out = (given.reshape(R * S, p) @ self.M[0]).reshape(R, -1)
+        else:
+            by_matrix = given.reshape(R, B, S * p).swapaxes(0, 1).reshape(B, R * S, p)
+            out = np.matmul(by_matrix, self.M).reshape(B, R, S * q).swapaxes(0, 1).reshape(R, -1)
+        return out if self._scatter is None else self._scatter(out)
+
+    def absolute(self, v: np.ndarray) -> np.ndarray:
+        out = np.zeros(self.shape[0])
+        out[self.rows] = np.matmul(v[self.columns], np.abs(self.M).swapaxes(-1, -2))
+        return out
+
+
+def identity(n: int) -> DiagonalMap:
+    """y = x."""
+    return DiagonalMap(np.ones(n))

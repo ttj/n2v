@@ -109,6 +109,15 @@ from n2v.nn.layer_ops.sign_reach import sign_box_approx, sign_star_approx, sign_
 from n2v.nn.layer_ops.softmax_reach import softmax_box_approx, softmax_star_approx, softmax_zono_approx
 from n2v.nn.layer_ops.tanh_reach import tanh_box_exact, tanh_star_approx, tanh_zono_approx
 from n2v.nn.layer_ops.upsample_reach import upsample_star_exact, upsample_zono_exact
+from n2v.reachability.layers._implicit import (
+    linear_implicit_exact,
+    matmul_implicit_approx,
+    neg_implicit_exact,
+    reduce_mean_implicit_exact,
+    reduce_sum_implicit_exact,
+    relu_implicit_approx,
+    softmax_implicit_approx,
+)
 from n2v.reachability.layers.add import (
     add_box_approx,
     add_box_exact,
@@ -237,7 +246,7 @@ from n2v.reachability.layers.unsqueeze import (
     unsqueeze_star_exact,
     unsqueeze_zono_exact,
 )
-from n2v.sets import Box, Hexatope, Octatope, Star, Zono
+from n2v.sets import Box, Hexatope, ImplicitStar, Octatope, Star, Zono
 from n2v.utils import onnx_modules
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
@@ -725,7 +734,26 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
     ('Pow', ImageZono, 'exact'): pow_zono_exact,
     ('Pow', ImageZono, 'approx'): pow_zono_approx,
     ('Pow', Box, 'exact'): pow_box_exact,
+
+    ('Linear', ImplicitStar, 'exact'): linear_implicit_exact,
+    ('MatMul', ImplicitStar, 'approx'): matmul_implicit_approx,
+    ('Softmax', ImplicitStar, 'approx'): softmax_implicit_approx,
+    ('ReLU', ImplicitStar, 'approx'): relu_implicit_approx,
+    ('Neg', ImplicitStar, 'exact'): neg_implicit_exact,
+    ('ReduceSum', ImplicitStar, 'exact'): reduce_sum_implicit_exact,
+    ('ReduceMean', ImplicitStar, 'exact'): reduce_mean_implicit_exact,
 }
+
+# These rules of a Star select, scale and add entries or call the functions of
+# _band.py, which take an ImplicitStar as well (n2v.reachability.layers._implicit).
+_SHARED_WITH_IMPLICIT_STAR = (
+    'Sigmoid', 'Tanh', 'GELU', 'SiLU', 'Erf', 'Sqrt', 'Reciprocal', 'Clip', 'LayerNorm', 'RMSNorm',
+    'Flatten', 'Reshape', 'Transpose', 'Squeeze', 'Unsqueeze', 'Slice', 'Gather', 'Split', 'Concat',
+    'Identity', 'Cast', 'Dropout', 'Add', 'Sub', 'Mul', 'Div',
+)
+RULES.update({(_word, ImplicitStar, 'approx' if (_word, Star, 'approx') in RULES else 'exact'):
+              RULES[(_word, Star, 'approx' if (_word, Star, 'approx') in RULES else 'exact')]
+              for _word in _SHARED_WITH_IMPLICIT_STAR})
 
 
 class SupportedCell(NamedTuple):
