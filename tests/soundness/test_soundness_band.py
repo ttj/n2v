@@ -152,6 +152,9 @@ _INPUTS = {
     "8": (_CENTER, np.full(6, 8.0), None),
     "far": (np.array([30.0, -30.0, 5.0, -5.0, 40.0, -9.0]), np.full(6, 0.75), None),
     "around 0": (np.zeros(6), np.full(6, 0.1), None),
+    # From just above 0 to far out, and very narrow around the inflection points of GELU and SiLU
+    "beside a bend": (np.array([2.5 + 2.0 ** -14, 1.4142135, -1.4142135, 2.3993573, -2.3993573, 2.0025]),
+                      np.array([2.5 - 2.0 ** -14, 2.0 ** -10, 2.0 ** -10, 2.0 ** -10, 2.0 ** -10, 1.9975]), None),
 }
 
 

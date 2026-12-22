@@ -14,7 +14,8 @@ the proof on one value tells apart.
 
 GELU and SiLU fall and then rise. Their families hold ranges with the
 minimum inside, at an end and outside, ranges around the two inflection
-points, ranges in both tails, and wide ones.
+points (wide and very narrow), ranges in both tails, wide ones, and wide ones that
+begin or end just beside 0: a tangent from the bent end must hold down to there.
 
 Sqrt is proved over x where the range is away from 0. The lowest quarter of a
 range that starts at 0 is proved over the value y, on the curve (y^2, y): the
@@ -158,6 +159,7 @@ def _ranges_of(name):
         (-k - 0.5, -k + 0.5), (k - 0.5, k + 0.5), (-k, k), (-2.0 ** -20, 2.0 ** -20),
         (0.0, 1.0), (-1.0, 0.0), (0.1, 0.3), (-0.5, 0.25),
         (3.0, 6.0), (-6.0, -3.0), (-5.0, 5.0),
+        (2.0 ** -13, 5.0), (-5.0, -2.0 ** -13), (k - 2.0 ** -20, k + 2.0 ** -20), (-k - 2.0 ** -20, -k + 2.0 ** -20),
         # where a function is closer to its asymptote than the 100 bits of the
         # proof tell, no proof is possible
         *{"Erf": [(-6.0, 6.0)], "GELU-tanh": [(-9.0, -7.0), (-9.0, 5.0)]}.get(
