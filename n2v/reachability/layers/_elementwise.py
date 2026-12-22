@@ -23,7 +23,7 @@ from n2v.reachability.layers._join import same_predicate_system, shared_system
 from n2v.reachability.layers._layout import in_stored_order, select_entries
 from n2v.reachability.layers._scale_shift import scale_shift
 from n2v.reachability.rule import NodeInputs
-from n2v.sets import Box, Hexatope, Octatope, Star, Zono
+from n2v.sets import Box, Hexatope, ImplicitStar, Octatope, Star, Zono
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.utils.ns_certificate import _add_dir, _div_dir, _mul_dir
@@ -195,7 +195,7 @@ def shift_sets(sets: List, bias: np.ndarray) -> List:
                     f"{type(s).__name__} of dim {s.dim}")
             output_sets.append(s.affine_map(
                 np.eye(s.dim), np.broadcast_to(shift, (s.dim,)).copy()))
-        elif isinstance(s, (Star, Zono, ImageStar, ImageZono)):
+        elif isinstance(s, (Star, Zono, ImageStar, ImageZono, ImplicitStar)):
             shift = in_stored_order(s, bias)
             output_sets.append(scale_shift(s, np.ones_like(shift), shift))
         elif isinstance(s, Box):
@@ -237,7 +237,7 @@ def scale_sets(input_sets: List, scale: np.ndarray,
     """
     output_sets = []
     for s in input_sets:
-        if isinstance(s, (Star, Zono, ImageStar, ImageZono)):
+        if isinstance(s, (Star, Zono, ImageStar, ImageZono, ImplicitStar)):
             factor = in_stored_order(s, scale)
             es = None if scale_error is None else in_stored_order(s, scale_error)
             output_sets.append(scale_shift(s, factor, np.zeros_like(factor), es))
@@ -371,6 +371,9 @@ def sum_sets(sets: List, others: List, subtract: bool, exact: bool, word: str) -
     output_sets = []
     for sa, sb in zip(sets, others):
         sa, sb = coerce_set_types(sa, sb)
+        if isinstance(sa, ImplicitStar) and isinstance(sb, ImplicitStar):
+            output_sets.append(sa.plus(sb, -1.0 if subtract else 1.0))
+            continue
         both = (type(sa), type(sb))
         if not (both in ((Box, Box), (ImageStar, ImageStar), (ImageZono, ImageZono))
                 or (isinstance(sa, Star) and isinstance(sb, Star))

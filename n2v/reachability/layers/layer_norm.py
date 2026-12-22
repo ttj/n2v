@@ -61,15 +61,16 @@ from n2v.config import resolve_lp_solver
 from n2v.errors import ModelError, UnsupportedError
 from n2v.nn.layer_ops._profiling import record_layer_neurons
 from n2v.nn.layer_ops.pow_reach import _pow_single_star
-from n2v.reachability.layers._band import band_star, curve_band, entry_product_band, finite_ranges
+from n2v.reachability.layers._band import band_star, curve_band, entry_product_band, finite_ranges, mapped
 from n2v.reachability.layers._curve import SmoothFunction, _tight_ranges, curve_star
 from n2v.reachability.layers._layout import image_index_tensor
 from n2v.reachability.layers._mccormick import mccormick_quotient
 from n2v.reachability.layers._scale_shift import scale_shift
 from n2v.reachability.layers.sqrt import SQRT
 from n2v.reachability.rule import NodeInputs, RuleOptions
-from n2v.sets import Box, Star, Zono
+from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets._rounding import widened
+from n2v.sets._structured_maps import GroupedMap
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.utils.lpsolver import _outward_lp_ranges
@@ -172,9 +173,14 @@ def _centering(groups: int, k: int) -> np.ndarray:
     """The matrix of x -> x - mean(x) in every group. An entry is the float64
     number nearest to the exact one; the rounding radius of the affine map
     covers the step between them (_reduce, module docstring)."""
+    return np.kron(np.eye(groups), _centering_block(k))
+
+
+def _centering_block(k: int) -> np.ndarray:
+    """The matrix of _centering for one group."""
     block = np.full((k, k), -1.0 / k)
     np.fill_diagonal(block, (k - 1.0) / k)
-    return np.kron(np.eye(groups), block)
+    return block
 
 
 def _quotient_star(star: Star, norm: _Norm, lp_solver: str) -> Star:
@@ -242,10 +248,10 @@ _INVERSE_ROOT = SmoothFunction(
     curvature=lambda p, q: 0.75 / (p * p * np.sqrt(p)), steepness=np.inf, low=0.0, high=np.inf)
 
 
-def _quotient_band(star: Star, norm: _Norm, options: RuleOptions) -> Star:
+def _quotient_band(star: Union[Star, ImplicitStar], norm: _Norm, options: RuleOptions) -> Union[Star, ImplicitStar]:
     """See the module docstring, "Star under smooth_method 'band'"."""
     size, groups = norm.size, star.dim // norm.size
-    x = star.affine_map(_centering(groups, size)) if norm.centered else star
+    x = mapped(star, GroupedMap(_centering_block(size)[None], copies=groups)) if norm.centered else star
     ranges = finite_ranges(x, options)
     if ranges is None:
         return _quotient_star(star, norm, resolve_lp_solver(options.lp_solver))
@@ -255,12 +261,12 @@ def _quotient_band(star: Star, norm: _Norm, options: RuleOptions) -> Star:
     root = _root_range(a, b, norm)
     m_low, m_high = _mul_dir(root[0], root[0], -1.0), _mul_dir(root[1], root[1], 1.0)
     if not (np.all(m_low > 0.0) and np.all(np.isfinite(m_high))):
+        if isinstance(x, ImplicitStar):
+            return ImplicitStar.free(low, high)
         return Star.fresh_from_bounds(low.reshape(-1, 1), high.reshape(-1, 1))
     c, h = (v.reshape(groups, size) for v in outward_center_radius(lo, hi))
     each = np.repeat(np.arange(groups), size)
     slopes = 2.0 * c / size
-    W = np.zeros((groups, star.dim))
-    W[each, np.arange(star.dim)] = slopes.reshape(-1)
     # m = sum_i (2 c_i / size) x_i + t, with t between these two ends.
     squares, spread = np.sum(c * c, axis=1), np.sum(h * h, axis=1)
     off = rounded_sum_error(squares, size, size)
@@ -272,16 +278,17 @@ def _quotient_band(star: Star, norm: _Norm, options: RuleOptions) -> Star:
     for i in range(size):
         error = _add_dir(error, _mul_dir(np.spacing(np.abs(slopes[:, i])), _add_dir(
             np.abs(c[:, i]), h[:, i], 1.0), 1.0), 1.0)
-    mean = band_star(x.affine_map(W, middle), error, m_low, m_high)
+    mean = band_star(mapped(x, GroupedMap(slopes[:, None, :]), middle), error, m_low, m_high)
     # Both stars below have finite variables, as x has, so finite ranges.
     l, u = finite_ranges(mean, options)
     inverse = curve_band(mean, _INVERSE_ROOT, np.maximum(l, m_low), np.minimum(u, m_high))
     t_low, t_high = finite_ranges(inverse, options)
     t_low = np.maximum(t_low, _div_dir(1.0, root[1], -1.0))
     t_high = np.minimum(t_high, _div_dir(1.0, root[0], 1.0))
-    factor = Star._trusted(inverse.V[each], inverse.C, inverse.d, inverse.predicate_lb, inverse.predicate_ub,
-                           rounding_radius=inverse.rounding_radius.reshape(-1)[each])
-    return entry_product_band(_over_system_of(x, factor), factor, (lo, hi, t_low[each], t_high[each]), (low, high))
+    factor = _rows(inverse, each)
+    if isinstance(x, Star):
+        x = _over_system_of(x, factor)
+    return entry_product_band(x, factor, (lo, hi, t_low[each], t_high[each]), (low, high))
 
 
 def _star_quotient(options: RuleOptions):
@@ -375,10 +382,12 @@ def _positions(s, shape: Optional[Tuple[int, ...]]) -> np.ndarray:
     return np.arange(s.dim) if shape is None else np.arange(s.dim).reshape(shape)
 
 
-def _rows(s: Union[Star, Zono, Box], order: np.ndarray) -> Union[Star, Zono, Box]:
-    """The flat set with its entries in another order."""
+def _rows(s: Union[Star, Zono, Box, ImplicitStar], order: np.ndarray) -> Union[Star, Zono, Box, ImplicitStar]:
+    """The entries of the flat set that `order` names."""
     if np.array_equal(order, np.arange(s.dim)):
         return s
+    if isinstance(s, ImplicitStar):
+        return s.selected(order)
     if isinstance(s, Star):
         return Star._trusted(s.V[order], s.C, s.d, s.predicate_lb, s.predicate_ub,
                              rounding_radius=s.rounding_radius[order])

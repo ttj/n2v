@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from n2v.config import resolve_lp_solver
 from n2v.errors import UnsupportedError
-from n2v.sets import Star, Zono, Box, Hexatope, Octatope
+from n2v.sets import Star, Zono, Box, Hexatope, ImplicitStar, Octatope
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.sets.star import fresh_predicate_tag
@@ -539,11 +539,13 @@ def reach_pytorch_model(
     refuse_training_mode(model)
 
     # The set type and the method.
-    if not isinstance(input_set, (Star, ImageStar, Zono, ImageZono, Box, Hexatope, Octatope)):
+    if not isinstance(input_set, (Star, ImageStar, ImplicitStar, Zono, ImageZono, Box, Hexatope, Octatope)):
         raise TypeError(
             f"Unsupported input set type: {type(input_set).__name__}. "
-            f"Supported types: Star, ImageStar, Zono, ImageZono, Box, Hexatope, Octatope"
+            f"Supported types: Star, ImageStar, ImplicitStar, Zono, ImageZono, Box, Hexatope, Octatope"
         )
+    if isinstance(input_set, ImplicitStar):
+        kwargs['smooth_method'] = 'band'          # the one relaxation it has rules for
     if method == 'exact' and not isinstance(input_set, (Star, ImageStar)):
         raise UnsupportedError(
             f"method='exact' has no rules for a {type(input_set).__name__}; "

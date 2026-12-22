@@ -30,7 +30,7 @@ from n2v.profiling import count
 from n2v.reachability.layers._band import curve_band, finite_ranges
 from n2v.reachability.layers._s_curve import _ranges
 from n2v.reachability.rule import RuleOptions
-from n2v.sets import Box, Star, Zono
+from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets._rounding import radius_after_scaling, widened
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
@@ -227,6 +227,10 @@ def curve_star(star: Union[Star, ImageStar], f: Function, lp_solver: str,
     chord of f plus a bound of the rest instead (_band.curve_band), where
     every range is finite.
     """
+    if isinstance(star, ImplicitStar):
+        if not isinstance(f, SmoothFunction):
+            raise UnsupportedError("an ImplicitStar takes a function with a bound of its second derivative")
+        return curve_band(star, f, *(finite_ranges(star, options) if options is not None else star.ranges()))
     flat = star.to_star() if isinstance(star, ImageStar) else star
     band = options is not None and options.smooth_method == 'band' and isinstance(f, SmoothFunction)
     ranges = finite_ranges(flat, options) if band and flat.dim else None

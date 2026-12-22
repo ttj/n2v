@@ -20,7 +20,7 @@ from n2v.errors import UnsupportedError
 from n2v.nn.layer_ops._profiling import record_layer_neurons
 from n2v.reachability.layers._curve import Lines, curve_box, curve_star, curve_zono
 from n2v.reachability.rule import NodeInputs, RuleOptions
-from n2v.sets import Box, Star, Zono
+from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets.image_star import ImageStar
 from n2v.utils.ns_certificate import _add_dir, _div_dir, _mul_dir
 
@@ -96,7 +96,7 @@ RECIPROCAL = _Reciprocal()
 def reciprocal_sets(sets: List, lp_solver: Optional[str] = None) -> List:
     """An enclosure of the reciprocal of each set, for the rules of Div."""
     solver = resolve_lp_solver(lp_solver)
-    return [curve_star(s, RECIPROCAL, solver) if isinstance(s, (Star, ImageStar))
+    return [curve_star(s, RECIPROCAL, solver) if isinstance(s, (Star, ImageStar, ImplicitStar))
             else curve_box(s, RECIPROCAL) if isinstance(s, Box)
             else curve_zono(s, RECIPROCAL) for s in sets]
 

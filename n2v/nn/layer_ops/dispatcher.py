@@ -16,7 +16,7 @@ from n2v.errors import UnsupportedError
 from n2v.profiling import LAYER, count, is_enabled, region
 from n2v.reachability.registry import RULES, layer_word
 from n2v.reachability.rule import NodeInputs, RuleOptions
-from n2v.sets import Box, Hexatope, Octatope, Star, Zono
+from n2v.sets import Box, Hexatope, ImplicitStar, Octatope, Star, Zono
 from n2v.sets.base import is_probabilistic
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
@@ -29,7 +29,7 @@ _METHODS = ('exact', 'approx')
 _TRAINING_WORDS = ('Dropout', 'BatchNorm')
 
 # The set classes of the table, with the name that a refusal gives the set.
-_SET_CLASSES = (Star, ImageStar, Zono, ImageZono, Box, Hexatope, Octatope)
+_SET_CLASSES = (Star, ImageStar, ImplicitStar, Zono, ImageZono, Box, Hexatope, Octatope)
 
 
 def _set_nbytes(s) -> int:
@@ -43,6 +43,8 @@ def _set_nbytes(s) -> int:
         arrays = (s.lb, s.ub)
     elif isinstance(s, (Star, ImageStar)):
         arrays = (s.V, s.C, s.d, s.predicate_lb, s.predicate_ub)
+    elif isinstance(s, ImplicitStar):
+        arrays = ()        # its steps are shared by the sets of all layers
     else:
         arrays = (s.center, s.generators)
     return sum(a.nbytes for a in arrays if isinstance(a, np.ndarray))
@@ -61,7 +63,7 @@ def _table_class(input_sets: List) -> type:
         if not isinstance(item, _SET_CLASSES):
             raise TypeError(
                 f"Unsupported set type: {type(item).__name__}. "
-                f"Supported: Star, ImageStar, Zono, ImageZono, Box, Hexatope, Octatope"
+                f"Supported: Star, ImageStar, ImplicitStar, Zono, ImageZono, Box, Hexatope, Octatope"
             )
     set_class = type(input_sets[0])
     for position, item in enumerate(input_sets):
