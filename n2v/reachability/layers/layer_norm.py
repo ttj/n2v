@@ -62,15 +62,17 @@ from n2v.config import resolve_lp_solver
 from n2v.errors import ModelError, UnsupportedError
 from n2v.nn.layer_ops._profiling import record_layer_neurons
 from n2v.nn.layer_ops.pow_reach import _pow_single_star
-from n2v.reachability.layers._band import band_star, curve_band, entry_product_band, finite_ranges, mapped
+from n2v.reachability.layers._band import (_with_rest, band_star, curve_band, entry_product_band, finite_ranges,
+                                                mapped)
 from n2v.reachability.layers._curve import SmoothFunction, _tight_ranges, curve_star
 from n2v.reachability.layers._layout import image_index_tensor
 from n2v.reachability.layers._mccormick import mccormick_quotient
 from n2v.reachability.layers._scale_shift import scale_shift
 from n2v.reachability.layers.sqrt import SQRT
 from n2v.reachability.rule import NodeInputs, RuleOptions
-from n2v.sets import Box, ImplicitStar, Star, Zono
+from n2v.sets import Box, ImplicitStar, Star, Zono, implicit_star
 from n2v.sets._rounding import widened
+from n2v.sets.free_lines import SquareRest
 from n2v.sets.structured_maps import GroupedMap
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
@@ -280,6 +282,8 @@ def _quotient_band(star: Union[Star, ImplicitStar], norm: _Norm, options: RuleOp
         error = _add_dir(error, _mul_dir(np.spacing(np.abs(slopes[:, i])), _add_dir(
             np.abs(c[:, i]), h[:, i], 1.0), 1.0), 1.0)
     mean = band_star(mapped(x, GroupedMap(slopes[:, None, :]), middle), error, m_low, m_high)
+    if isinstance(x, ImplicitStar) and implicit_star._IMPROVE is not None:
+        mean = _with_rest(mean, SquareRest(x._step, np.arange(x.dim).reshape(groups, size), c.reshape(-1), h.reshape(-1), norm.eps[0]))
     # Both stars below have finite variables, as x has, so finite ranges.
     l, u = finite_ranges(mean, options)
     inverse = curve_band(mean, _INVERSE_ROOT, np.maximum(l, m_low), np.minimum(u, m_high))

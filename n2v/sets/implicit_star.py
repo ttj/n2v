@@ -105,6 +105,10 @@ _KNOWN_SUMS = True
 # product_rest takes ellipsoids for sums of at least, and sums and differences
 # for sums of at most this many products.
 _ELLIPSOID_FROM, _PAIRS_UP_TO = 8, 32
+# Better bounds than those of the pass: improve(step, G, low, high) gives new
+# ones, or None. While it is set, the steps keep what lines of one's own need
+# (_Step.rest).
+_IMPROVE = None
 
 _numbers = itertools.count()
 
@@ -139,6 +143,8 @@ class _Step:
         sums: Entries of the shape (groups, n), none of them twice, and the
             number S that the exact values of each group sum to, or None
             (module docstring, Known sums).
+        rest: What the entries are as functions of the steps before, for
+            lines of one's own (free_lines), or None.
     """
 
     def __init__(self, terms: Sequence[Tuple['_Step', object]], constant: np.ndarray,
@@ -155,6 +161,7 @@ class _Step:
         self.high = np.full(m, np.inf) if high is None else np.asarray(high, dtype=np.float64).reshape(-1)
         self.estimate = None
         self.sums = sums
+        self.rest = None
         self.widest = max([m] + [source.widest for source, _ in self.terms])
         size = _add_dir(np.abs(self.constant), self.error, 1.0)
         # g b_k is a sum of m products.
@@ -197,10 +204,12 @@ def _without_common_part(step: _Step, g: np.ndarray) -> Tuple[np.ndarray, np.nda
                                              + _gamma(len(groups) + 1) * abs(total) * np.abs(c).sum(axis=(1, 2)))
 
 
-def _go_back(seeds: Sequence[Tuple[_Step, np.ndarray]], visit) -> Tuple[np.ndarray, np.ndarray, float, int]:
+def _go_back(seeds: Sequence[Tuple[_Step, np.ndarray]], visit, lines=None) -> Tuple[np.ndarray, np.ndarray, float, int]:
     """Goes back from the functions sum_i G_i x_i, one per row, to the input
     box. `seeds` holds the steps x_i with their coefficients G_i. visit(step, g)
-    is called for every step with its coefficients.
+    is called for every step with its coefficients. With lines(step, g), which
+    gives a free_lines.Replaced or None, the pass is one for lower bounds only,
+    and visit does not get the entries that have lines.
 
     Returns:
         center: The computed sum of the g b.
@@ -226,21 +235,31 @@ def _go_back(seeds: Sequence[Tuple[_Step, np.ndarray]], visit) -> Tuple[np.ndarr
             g, shift, cost = _without_common_part(step, g)
             center = center + shift
             lost += cost + _U * np.abs(center)
-        center = center + g @ step.constant
+        found = None if lines is None else lines(step, g if step.kept is None else np.where(step.kept, g, 0.0))
+        own = g
+        if found is not None:
+            own = np.where(found.taken, 0.0, g)
+            center = center + found.value
+            lost += found.cost + _U * np.abs(center)
+            if found.maps_stay:
+                lost += np.abs(np.where(found.taken, g, 0.0)) @ step.lost
+            else:
+                g = own
+        center = center + own @ step.constant
         lost += _U * np.abs(center)
         floor += step.floor
-        visit(step, g)
+        visit(step, own)
         if step.kept is not None:
             g = np.where(step.kept, g, 0.0)
-        edges += len(step.terms)
-        for source, W in step.terms:
-            back = W.back(g)
+        read = [(source, W.back(g)) for source, W in step.terms] + ([] if found is None else found.parts)
+        edges += len(read)
+        for source, back in read:
             if source.number in waiting:
                 back = back + waiting[source.number][1]
                 lost += _U * (np.abs(back) @ source.size)
             waiting[source.number] = (source, back)
-    # `lost` has at most three sums over the entries of a step for every step, and one per edge of the graph.
-    return center, lost, floor, longest + edges + 6 * visited + 8
+    # `lost` has at most three sums over the entries of a step for every step, with lines four, and one per edge of the graph.
+    return center, lost, floor, longest + edges + (6 if lines is None else 9) * visited + 8
 
 
 def _bounds_back(step: _Step, G: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -257,6 +276,28 @@ def _bounds_back(step: _Step, G: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         low, high = _add_dir(center, -total, -1.0), _add_dir(center, total, 1.0)
     unknown = ~(np.isfinite(low) & np.isfinite(high))
     return np.where(unknown, -np.inf, low), np.where(unknown, np.inf, high)
+
+
+def _bounds(step: _Step, G: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """_bounds_back, and the better of it and what _IMPROVE gives."""
+    low, high = _bounds_back(step, G)
+    better = None if _IMPROVE is None else _IMPROVE(step, G, low, high)
+    return (low, high) if better is None else (np.fmax(low, better[0]), np.fmin(high, better[1]))
+
+
+def bounds_with_lines(step: _Step, G: np.ndarray, lines) -> np.ndarray:
+    """Lower bounds of G x over the exact values x of a step, where the rows
+    take lines of their own: lines(step, g) names them for a step and its
+    coefficients (free_lines). They need not be better than _bounds_back. A
+    bound that cannot be computed is -inf."""
+    spread = np.zeros(G.shape[0])
+
+    def visit(step, g):
+        spread[:] += np.abs(g) @ step.width
+    with np.errstate(over='ignore', invalid='ignore'):
+        center, lost, floor, terms = _go_back([(step, G)], visit, lines)
+        low = _add_dir(center, -np.nextafter(_raised(spread + lost, terms) + floor, np.inf), -1.0)
+    return np.where(np.isfinite(low), low, -np.inf)
 
 
 def _errors_back(seeds: Sequence[Tuple[_Step, np.ndarray]], middle: np.ndarray, visit) -> Tuple[np.ndarray, int]:
@@ -352,7 +393,7 @@ def _ellipsoids(a: _Step, q: np.ndarray, vectors: np.ndarray) -> Tuple[np.ndarra
 
 
 def product_rest(a: 'ImplicitStar', qa: np.ndarray, ra: np.ndarray, b: 'ImplicitStar', qb: np.ndarray, rb: np.ndarray,
-                 L: np.ndarray, R: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                 L: np.ndarray, R: np.ndarray, each: Optional[list] = None) -> Tuple[np.ndarray, np.ndarray]:
     """Bounds of sum_k (x_k - q_k) (y_k - k_k) for x_k the entries L[c, i, k] of
     a and y_k the entries R[c, j, k] of b (module docstring, Products).
 
@@ -360,6 +401,8 @@ def product_rest(a: 'ImplicitStar', qa: np.ndarray, ra: np.ndarray, b: 'Implicit
         qa, ra: A number q and a bound of |x - q| for every entry x of a.
         qb, rb: The same for b.
         L, R: Entries, of the shapes (C, I, K) and (C, J, K).
+        each: A list that gets three bounds >= 0 of every product, of the
+            shape (C, I, J, K): of its size, of minus it, and of it.
 
     Returns:
         (low, high) of the shape (C, I, J).
@@ -373,6 +416,8 @@ def product_rest(a: 'ImplicitStar', qa: np.ndarray, ra: np.ndarray, b: 'Implicit
                                         R.swapaxes(1, 2).reshape(C * K, J))
             # fmin: a bound that is not a number says nothing.
             low, high = (np.fmin(box, side.reshape(C, K, I, J).transpose(0, 2, 3, 1)) for side in pairs)
+        if each is not None:
+            each += [box, low, high]
         low, high = (_raised(side.sum(axis=3), K) if K > 1 else side[:, :, :, 0] for side in (low, high))
         if _JOINT_PRODUCTS and K >= _ELLIPSOID_FROM:
             S, u, rest_a, m = _ellipsoids(a._step, qa, L.reshape(C * I, K))
@@ -509,7 +554,7 @@ class ImplicitStar:
                 at = np.arange(start, min(start + batch, s.dim))
                 G = np.zeros((at.size, s.dim))
                 G[np.arange(at.size), at] = 1.0
-                low[at], high[at] = _bounds_back(s, G)
+                low[at], high[at] = _bounds(s, G)
             s.estimate = low, high
             s.size = np.minimum(s.size, np.maximum(np.abs(low), np.abs(high)))
         low, high = s.estimate
@@ -533,7 +578,7 @@ class ImplicitStar:
         found: List[Tuple[np.ndarray, np.ndarray]] = []
         batch = max(1, _BATCH_BYTES // (8 * self._step.widest))
         for start in range(0, C.shape[0], batch):
-            found.append(_bounds_back(self._step, C[start:start + batch]))
+            found.append(_bounds(self._step, C[start:start + batch]))
         return np.concatenate([f[0] for f in found]), np.concatenate([f[1] for f in found])
 
 

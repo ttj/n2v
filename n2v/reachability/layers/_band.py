@@ -68,6 +68,8 @@ from n2v.reachability.rule import RuleOptions
 from n2v.sets import ImplicitStar, Star
 from n2v.sets._rounding import widened
 from n2v.sets.structured_maps import DiagonalMap, GroupedMap, identity
+from n2v.sets import implicit_star
+from n2v.sets.free_lines import CurveRest, ProductRest
 from n2v.sets.implicit_star import product_rest
 from n2v.utils.lpsolver import _bound_lp_solver, _outward_lp_ranges
 from n2v.utils.ns_certificate import _add_dir, _mul_dir, outward_center_radius
@@ -205,11 +207,29 @@ def entry_product_band(sa: AnyStar, sb: AnyStar, ranges: Tuple[np.ndarray, ...],
     middle = _mul_dir(q, k, -1.0), _mul_dir(q, k, 1.0)
     if isinstance(sa, ImplicitStar):
         each = np.arange(sa.dim).reshape(-1, 1, 1)
-        constant, error = _middle_and_error(product_rest(sa, q, r, sb, k, s, each, each), middle)
+        rest, constant, error = _product_rest(sa, q, r, sb, k, s, each, each, middle)
     else:
         constant, off = outward_center_radius(*middle)
-        constant, error = -constant, _add_dir(_mul_dir(r, s, 1.0), off, 1.0)
-    return band_star(_sum_of_maps(sa, DiagonalMap(k), sb, DiagonalMap(q), constant), error, low, high, sums)
+        rest, constant, error = None, -constant, _add_dir(_mul_dir(r, s, 1.0), off, 1.0)
+    return _with_rest(band_star(_sum_of_maps(sa, DiagonalMap(k), sb, DiagonalMap(q), constant), error, low, high, sums), rest)
+
+
+def _with_rest(star: AnyStar, rest) -> AnyStar:
+    """The same set, whose entries may also take lines of their own (free_lines)."""
+    if rest is not None:
+        star._step.rest = rest
+    return star
+
+
+def _product_rest(sa: ImplicitStar, q, r, sb: ImplicitStar, k, s, L: np.ndarray, R: np.ndarray, middle):
+    """What lines of one's own need, or None, and middle and half width of the
+    rest of sums of products (product_rest) less their `middle`."""
+    keep = [] if implicit_star._IMPROVE is not None and L.shape[2] <= implicit_star._PAIRS_UP_TO else None
+    low, high = product_rest(sa, q, r, sb, k, s, L, R, keep)
+    shape = low.shape
+    rest = None if keep is None else ProductRest(sa._step, sb._step, L, R, q[L], r[L], k[R], s[R], *keep, low, high,
+                                                 [end.reshape(shape) for end in middle])
+    return (rest, *_middle_and_error((low, high), middle))
 
 
 def _middle_and_error(rest: Tuple[np.ndarray, np.ndarray], product: Tuple[np.ndarray, np.ndarray]
@@ -228,7 +248,9 @@ def curve_band(star: AnyStar, f, lo: np.ndarray, hi: np.ndarray) -> AnyStar:
     if not np.array_equal(slope, other):
         raise ValueError("the first two lines around the graph are not parallel")
     middle, gap = outward_center_radius(below, above)
-    return band_star(mapped(star, DiagonalMap(slope), middle), gap, lines.low, lines.high)
+    keep = isinstance(star, ImplicitStar) and implicit_star._IMPROVE is not None
+    return _with_rest(band_star(mapped(star, DiagonalMap(slope), middle), gap, lines.low, lines.high),
+                      CurveRest(star._step, f.support, lo, hi) if keep else None)
 
 
 def _shifted(star: AnyStar, c: np.ndarray) -> AnyStar:
@@ -286,13 +308,12 @@ def product_band(sa: AnyStar, sb: AnyStar, left: Tuple[int, ...], right: Tuple[i
                             shape=(low.size, sb.dim))
     middle = interval_product(q, q, k, k)
     if isinstance(sa, ImplicitStar):
-        rest = product_rest(sa, q.reshape(-1), r.reshape(-1), sb, k.reshape(-1), s.reshape(-1),
-                            from_left.columns, from_right.columns)
-        constant, error = _middle_and_error(rest, middle)
+        rest, constant, error = _product_rest(sa, q.reshape(-1), r.reshape(-1), sb, k.reshape(-1), s.reshape(-1),
+                                              from_left.columns, from_right.columns, middle)
     else:
         constant, off = outward_center_radius(*(end.reshape(-1) for end in middle))
-        constant, error = -constant, _add_dir(interval_product(r, r, s, s)[1].reshape(-1), off, 1.0)
-    return band_star(_sum_of_maps(sa, from_left, sb, from_right, constant), error, low, high)
+        rest, constant, error = None, -constant, _add_dir(interval_product(r, r, s, s)[1].reshape(-1), off, 1.0)
+    return _with_rest(band_star(_sum_of_maps(sa, from_left, sb, from_right, constant), error, low, high), rest)
 
 
 def softmax_band(star: AnyStar, shape: Tuple[int, ...], axis: int, lo: np.ndarray, hi: np.ndarray,
