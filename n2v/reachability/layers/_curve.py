@@ -34,7 +34,7 @@ from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets._rounding import radius_after_scaling, widened
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
-from n2v.utils.ns_certificate import (_add_dir, _mul_dir, outward_center_radius,
+from n2v.utils.ns_certificate import (_U, _add_dir, _mul_dir, outward_center_radius,
                                       stored_row_slack)
 
 Bounds = Tuple[np.ndarray, np.ndarray]
@@ -136,8 +136,10 @@ class SmoothFunction:
         return Lines(joined("lower"), joined("upper"), np.concatenate([p.low for p in parts]),
                      np.concatenate([p.high for p in parts]))
 
-    def _lines(self, l: np.ndarray, u: np.ndarray) -> Lines:
-        # Knots: any points of [l, u] that include l, u and the kinks inside.
+    def _knots(self, l: np.ndarray, u: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Points x of each range, one range per column: any that include l, u
+        and the kinks inside. With them bounds of f there, and between two
+        neighbours a bound of what f - (a line) can be beyond both."""
         steps = np.linspace(0.0, 1.0, _STEPS + 1)[:, None]
         fixed = np.concatenate([_FOCUS, np.asarray(self.kinks, dtype=np.float64)])[:, None]
         with np.errstate(over='ignore', invalid='ignore'):
@@ -147,7 +149,14 @@ class SmoothFunction:
         f_lo, f_hi = self.enclosure(x)
         gap = _add_dir(x[1:], -x[:-1], 1.0)
         bend = self.curvature(x[:-1], x[1:]) * _ROUND_UP
-        bend = _mul_dir(0.125 * bend, _mul_dir(gap, gap, 1.0), 1.0)      # M (q - p)^2 / 8
+        return x, f_lo, f_hi, _mul_dir(0.125 * bend, _mul_dir(gap, gap, 1.0), 1.0)      # M (q - p)^2 / 8
+
+    def support(self, l: np.ndarray, u: np.ndarray) -> 'Support':
+        """Bounds of f(x) - t x over each range for any slopes t."""
+        return Support(*self._knots(l, u))
+
+    def _lines(self, l: np.ndarray, u: np.ndarray) -> Lines:
+        x, f_lo, f_hi, bend = self._knots(l, u)
 
         def least(slope):
             """A lower bound of f(x) - slope x over each range."""
@@ -172,6 +181,33 @@ class SmoothFunction:
         upper = _distinct([chord, _finite(first[1]), _finite(last[1])], self.steepness, largest)
         low, high = (f_lo[0], f_hi[-1]) if self.increasing else (least(flat), largest(flat))
         return Lines(lower, upper, np.maximum(low, self.low), np.minimum(high, self.high))
+
+
+class Support:
+    """Bounds of f(x) - t x over ranges, for a row of slopes t at a time."""
+
+    def __init__(self, x: np.ndarray, f_lo: np.ndarray, f_hi: np.ndarray, bend: np.ndarray):
+        self.x, self.f_lo, self.f_hi, self.bend = x, f_lo, f_hi, bend
+        self.sizes = tuple(np.max(np.abs(v), axis=0) for v in (x, np.maximum(np.abs(f_lo), np.abs(f_hi)), bend))
+
+    def least(self, t: np.ndarray) -> np.ndarray:
+        """Lower bounds, of the shape (rows, ranges) of t."""
+        return self._below(self.f_lo, t)
+
+    def largest(self, t: np.ndarray) -> np.ndarray:
+        """Upper bounds."""
+        return -self._below(-self.f_hi, -t)
+
+    def _below(self, f: np.ndarray, t: np.ndarray) -> np.ndarray:
+        out = np.empty(t.shape)
+        step = max(1, (1 << 15) // max(1, t.shape[1]))
+        x, y, bend = self.sizes
+        with np.errstate(over='ignore', invalid='ignore'):                      # a slope may be no number
+            for k in range(0, len(t), step):
+                g = f[:, None] - t[k:k + step] * self.x[:, None]
+                out[k:k + step] = np.min(np.minimum(g[:-1], g[1:]) - self.bend[:, None], axis=0)
+            # Four roundings, each of a number of at most this size.
+            return out - (8.0 * _U * (y + np.abs(t) * x + bend) + 2.0 ** -900)
 
 
 def _finite(slope: np.ndarray) -> np.ndarray:
