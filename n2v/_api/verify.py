@@ -2,7 +2,8 @@
 
 `verify` runs its methods in order. 'falsify' searches a counterexample and
 can answer SAT. 'approx' and 'exact' compute reach sets over the input
-region and can answer UNSAT. A property of one network in linear form is
+region and can answer UNSAT, and so can 'backward', which bounds the property
+by a pass from the output back to the input. A property of one network in linear form is
 decided region by region. A property kept as expression trees and a
 property over two networks go to their own checks
 (`n2v.utils.verify_nonlinear`, `n2v.nn.relational`).
@@ -22,7 +23,7 @@ from n2v.nn.reach import ReachConfig, reach
 from n2v.nn.relational import falsify_relational, verify_relational
 from n2v.reachability.registry import RULES, layer_word
 from n2v.results import Counterexample, Stage, VerifyResult
-from n2v.sets import ImageStar, Star
+from n2v.sets import ImageStar, ImplicitStar, Star
 from n2v.specs.types import Spec
 from n2v.utils.falsify import FalsifyConfig
 from n2v.utils.falsify import falsify as search_box
@@ -76,12 +77,14 @@ def _configs(methods) -> list:
             configs.append(FalsifyConfig())
         elif entry in ('approx', 'exact'):
             configs.append(ReachConfig(method=entry))
+        elif isinstance(entry, str) and entry == 'backward':
+            configs.append(entry)
         else:
             raise ValueError(
-                f"a method is 'falsify', 'approx', 'exact', a FalsifyConfig or a ReachConfig, "
+                f"a method is 'falsify', 'approx', 'exact', 'backward', a FalsifyConfig or a ReachConfig, "
                 f"got {entry!r}")
     if not configs:
-        raise ValueError("methods is empty. Pass at least one of 'falsify', 'approx', 'exact'")
+        raise ValueError("methods is empty. Pass at least one of 'falsify', 'approx', 'exact', 'backward'")
     return configs
 
 
@@ -202,12 +205,15 @@ class _Linear:
                 return 'SAT', f"a counterexample in region {index}", Counterexample(*found, index)
         return 'UNKNOWN', f"no counterexample in {len(self.open)} of {len(self.spec.regions)} regions", None
 
-    def prove(self, config: ReachConfig) -> Outcome:
+    def prove(self, config: Union[ReachConfig, str]) -> Outcome:
         input_type = _input_type(self.net.model)
         for index in list(self.open):
             region = self.spec.regions[index]
             lb, ub = _proof_box(region.lb, region.ub, input_type, self.proof_box)
-            sets = reach(self.net, _input_star(self.net, lb, ub), config.method, config=config)
+            if config == 'backward':
+                sets = reach(self.net, ImplicitStar.from_box(lb, ub), 'approx')
+            else:
+                sets = reach(self.net, _input_star(self.net, lb, ub), config.method, config=config)
             if verify_specification(sets, region.prop).verdict == 'UNSAT':
                 self.open.remove(index)
         total = len(self.spec.regions)
@@ -305,8 +311,12 @@ def verify(model, spec, *, methods: Union[Method, Sequence[Method]] = ('falsify'
             layer with a rule for an image star only, such as a convolution
             or a pooling layer, and whose input has the three axes
             (channels, height, width). A FalsifyConfig or a ReachConfig in
-            place of a name runs that method with its options. `verify` runs no
-            method that is not named. For a property kept as expression
+            place of a name runs that method with its options. 'backward' is
+            for the layers of a transformer. It goes from each linear function
+            of the property back to the input, through the errors of all
+            layers, and answers UNSAT or UNKNOWN. It solves no linear program,
+            it has no options, and it takes linear properties of one network.
+            `verify` runs no method that is not named. For a property kept as expression
             trees and for a property over two networks the search draws
             `n_samples` points and reads no other option of a FalsifyConfig.
         proof_box: The box over which an UNSAT is proved. 'outer' (the
@@ -356,9 +366,11 @@ def verify(model, spec, *, methods: Union[Method, Sequence[Method]] = ('falsify'
     stages = []
     for config in configs:
         searching = isinstance(config, FalsifyConfig)
-        name = 'falsify' if searching else config.method
+        name = 'falsify' if searching else config if isinstance(config, str) else config.method
         began = time.perf_counter()
         try:
+            if name == 'backward' and not isinstance(backend, _Linear):
+                raise UnsupportedError("'backward' bounds linear properties of one network only")
             outcome, note, found = backend.search(config) if searching else backend.prove(config)
         except NotImplementedError as error:
             outcome, note, found = 'unsupported', str(error), None
