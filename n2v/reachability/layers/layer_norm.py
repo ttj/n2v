@@ -344,11 +344,17 @@ def _quotient_box(box: Box, norm: _Norm) -> Box:
 # --------------------------------------------------------------------------- #
 def _eps(eps: float, node: NodeInputs) -> Tuple[float, float]:
     """Bounds of the number the network adds (module docstring)."""
-    if not eps > 0.0:
-        raise UnsupportedError(f"a normalization with eps = {eps}: a group of zeros has no quotient")
-    single = float(np.float32(eps))
-    return {'float32': (single, single), 'float64': (eps, eps)}.get(
-        node.dtype, (min(eps, single), max(eps, single)))
+    if not 0.0 < eps < np.inf:
+        raise UnsupportedError(f"normalization needs a finite positive eps, got {eps}")
+    if node.dtype == 'float64':
+        return eps, eps
+    with np.errstate(over='ignore', under='ignore'):
+        single = float(np.float32(eps))
+    if not 0.0 < single < np.inf:
+        raise UnsupportedError(f"normalization eps = {eps} becomes {single} in float32")
+    if node.dtype == 'float32':
+        return single, single
+    return min(eps, single), max(eps, single)
 
 
 def _read_layer_norm(layer, shape: Optional[Tuple[int, ...]], node: NodeInputs) -> _Norm:

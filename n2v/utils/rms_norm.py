@@ -19,6 +19,8 @@ from onnx2torch.node_converters.pow import OnnxPow, OnnxSqrt
 from onnx2torch.node_converters.reciprocal import OnnxReciprocal
 from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes
 
+from n2v.errors import ModelError
+
 
 class RMSNorm(nn.Module):
     """x / sqrt(mean(x^2) + eps), with the mean over the given axes.
@@ -31,6 +33,8 @@ class RMSNorm(nn.Module):
     def __init__(self, axes: Sequence[int], eps: float):
         super().__init__()
         self.axes, self.eps = tuple(int(a) for a in axes), float(eps)
+        if not self.axes:
+            raise ModelError("an RMSNorm needs the axes of its mean")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """The normalized tensor."""

@@ -491,9 +491,10 @@ class ImplicitStar:
         return self.combined([(self, W)], np.zeros(W.shape[0]) if constant is None else constant)
 
     def affine_map(self, W: np.ndarray, b: Optional[np.ndarray] = None) -> 'ImplicitStar':
-        """The image under x -> W x + b for a matrix W."""
+        """The image under x -> W x + b for a matrix W. The set keeps copies
+        of W and b."""
         W, b = affine_operands(W, b, self.dim, finite=True)
-        return self.mapped(GroupedMap(W[None]), b)
+        return self.mapped(GroupedMap(W[None].copy()), None if b is None else b.copy())
 
     def selected(self, rows: np.ndarray) -> 'ImplicitStar':
         """The entries x[rows]. An entry may be named several times."""

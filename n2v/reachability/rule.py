@@ -43,10 +43,9 @@ class NodeInputs:
             name.
         arguments: The arguments of the call that are not tensors, by name.
         bounds: Bounds of the node's input from the bounds pass, or None.
-        dtype: The floating type of the network, 'float32' or 'float64',
-            when all its parameters and buffers share one; None when they
-            do not or the caller does not know it. A rule reads it where
-            the network writes a constant of its own into the tensor.
+        dtype: The type of the input tensor at this node, or None if
+            unknown. A rule reads it when the network writes a constant
+            of its own into the tensor.
     """
 
     operands: Tuple = ()

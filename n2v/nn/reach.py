@@ -885,23 +885,21 @@ def _handle_graphmodule(
     # those ops raise loudly — never guess.
     input_shape = kwargs.pop('input_shape', None)
     _refuse_reads_after_inplace(graph_module)
-    node_shapes = _propagate_shapes(graph_module, input_sets, input_shape)
+    node_dtypes = {}
+    node_shapes = _propagate_shapes(graph_module, input_sets, input_shape, node_dtypes=node_dtypes)
     const_names = _constant_node_names(graph_module)
     # The method of every layer, resolved before the first layer runs.
     references = layer_references(graph_module)
     layer_methods = kwargs.pop('layer_methods', None) or {}
     node_methods = _resolve_layer_methods(
         graph_module, references, input_sets[0], method, layer_methods)
-    # The floating type of the network, read once: the type every tensor of
-    # the forward has when all parameters and buffers share it.
-    dtypes = {str(t.dtype).replace('torch.', '') for t in itertools.chain(
-        graph_module.parameters(), graph_module.buffers()) if t.is_floating_point()}
     if record is not None:
+        dtypes = {str(t.dtype).replace('torch.', '') for t in itertools.chain(
+            graph_module.parameters(), graph_module.buffers()) if t.is_floating_point()}
         record.header = _run_header(
             input_sets[0], method, layer_methods, sorted(dtypes),
             getattr(graph_module, 'meta', {}).get('onnx_input_dtype'))
         logger.info(record.header)
-    kwargs['network_dtype'] = dtypes.pop() if len(dtypes) == 1 else None
 
     # The bounds of the bounds pass, by the reference of their layer.
     layer_bounds = {}
@@ -1038,6 +1036,7 @@ def _handle_graphmodule(
                 # stays flat.
                 layer_node, layer_options = _layer_call_inputs(
                     kwargs, () if shape is None else (shape,), constants, arguments,
+                    dtype=node_dtypes.get(first_arg.name),
                     feeds_image=word == 'Reshape' and _reshape_feeds_spatial(node, graph_module),
                     bounds=layer_bounds.get(references[node.name][0]))
             if on_layer_input is not None:
@@ -1508,6 +1507,7 @@ class _ShapeRecorder(fx.Interpreter):
     def __init__(self, module: fx.GraphModule):
         super().__init__(module)
         self.shapes: Dict[str, Tuple[int, ...]] = {}
+        self.dtypes: Dict[str, str] = {}
         self.last_node: Optional[fx.Node] = None
 
     def run_node(self, n: fx.Node) -> Any:
@@ -1515,6 +1515,7 @@ class _ShapeRecorder(fx.Interpreter):
         result = super().run_node(n)
         if isinstance(result, torch.Tensor):
             self.shapes[n.name] = tuple(int(x) for x in result.shape)
+            self.dtypes[n.name] = str(result.dtype).removeprefix('torch.')
         return result
 
 
@@ -1559,7 +1560,7 @@ def _declared_input_shape(declared: Tuple, input_set, input_shape) -> Tuple[int,
 
 
 def _propagate_shapes(graph_module: fx.GraphModule, input_sets: List,
-                      input_shape=None) -> Dict[str, Tuple[int, ...]]:
+                      input_shape=None, *, node_dtypes=None) -> Dict[str, Tuple[int, ...]]:
     """Tensor shape of every fx node, from one forward on a dummy input.
 
     Runs the model's REAL forward on a dummy input. A model loaded from ONNX
@@ -1567,7 +1568,8 @@ def _propagate_shapes(graph_module: fx.GraphModule, input_sets: List,
     shape. For any other model ``input_shape`` is the batch-stripped model
     input shape. Without either the shape of the dummy is a guess from the
     input set, and when the forward raises on every guess the result is {}
-    (consumers then raise when they need a shape).
+    (consumers then raise when they need a shape). When requested, record
+    the tensor types from the successful run only if its input type is known.
 
     Raises:
         ValueError: An ``input_shape`` with another number of entries than
@@ -1606,9 +1608,13 @@ def _propagate_shapes(graph_module: fx.GraphModule, input_sets: List,
                 candidates = [(1, int(s0.dim)), (int(s0.dim),)]
         # The dummy must match the model's floating dtype (a float64 ONNX
         # model rejects a float32 input).
-        dtype = next((t.dtype for t in itertools.chain(
+        input_dtype = next((t.dtype for t in itertools.chain(
             graph_module.parameters(), graph_module.buffers())
-            if t.is_floating_point()), torch.float32)
+            if t.is_floating_point()), None)
+        declared_dtype = getattr(graph_module, 'meta', {}).get('onnx_input_dtype')
+        if declared_dtype in ('float32', 'float64'):
+            input_dtype = getattr(torch, declared_dtype)
+        dtype = input_dtype or torch.float32
         dtypes = [dtype] if dtype == torch.float32 else [dtype, torch.float32]
         # The forward runs on a copy: some converted modules write what
         # they resolve at a call into themselves, and the caller's model
@@ -1624,6 +1630,8 @@ def _propagate_shapes(graph_module: fx.GraphModule, input_sets: List,
                 if failure is None:
                     failure = (recorder.last_node, exc)
                 continue
+            if node_dtypes is not None and dtype == input_dtype:
+                node_dtypes.update(recorder.dtypes)
             return recorder.shapes
     except Exception:  # noqa: BLE001 — absence is handled loudly downstream
         return {}
@@ -1838,19 +1846,17 @@ def _layer_call_inputs(layer_kwargs: dict, shapes: Tuple = (),
                        constants: Optional[Dict[str, Any]] = None,
                        arguments: Optional[Dict[str, Any]] = None, *,
                        operands: Tuple = (), position: int = 0,
+                       dtype: Optional[str] = None,
                        feeds_image: bool = False,
                        bounds: Optional[Tuple] = None) -> Tuple[NodeInputs, RuleOptions]:
-    """The node inputs and the rule options of a reach_layer call. The
-    floating type of the network comes from the keywords of the walk; the
-    operands, the tracked shapes, the constants, the plain arguments of the
-    call and the bounds of the bounds pass are given where the node has
-    them. The options of the run go to the rules."""
+    """The node inputs and the rule options of a reach_layer call. A cast
+    preserves real values but can change the type of the layer's input."""
     node = NodeInputs(operands=operands, position=position,
                       constants=constants or {}, arguments=arguments or {},
                       bounds=bounds,
                       shapes=tuple(tuple(int(v) for v in shape) for shape in shapes),
                       feeds_image=feeds_image,
-                      dtype=layer_kwargs.get('network_dtype'))
+                      dtype=dtype)
     options = RuleOptions(**{name: layer_kwargs[name] for name in (
         'lp_solver', 'parallel', 'n_workers', 'relax_factor', 'relax_method', 'smooth_method',
         'solver', 'verbose',

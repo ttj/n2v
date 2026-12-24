@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 from onnx import helper
 
+import n2v
 from n2v.errors import ModelError, UnsupportedError
 from n2v.nn.layer_ops.dispatcher import reach_layer
 from n2v.nn.reach import reach_pytorch_model
@@ -413,6 +414,44 @@ def test_eps_is_the_number_of_the_network():
     assert _eps(1e-5, NodeInputs()) == (min(single, 1e-5), max(single, 1e-5))
 
 
+@pytest.mark.parametrize("source,target", [(torch.float32, torch.float64), (torch.float64, torch.float32)])
+def test_eps_follows_the_activation_after_a_cast(source, target):
+    """The variance of (x, -x) is x². Compare squares so no rounded root
+    enters the reference. The cast can be several nodes before the norm."""
+    class Pair(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(1, 2, bias=False, dtype=source)
+            with torch.no_grad():
+                self.linear.weight[:, 0] = torch.tensor([1., -1.])
+            self.norm = nn.LayerNorm(2, elementwise_affine=False)
+
+        def forward(self, x):
+            return self.norm(self.linear(x).to(target).reshape(1, 2))
+
+    net = Pair().eval()
+    x = float(np.nextafter(2.0 ** -8, 0.0))
+    eps = torch.tensor(net.norm.eps, dtype=target).item()
+    square = Fraction(x)**2 / (Fraction(x)**2 + Fraction(eps))
+    (out,) = n2v.reach(net, Box([x], [x]), "approx")
+    lo, hi = (float(end.flat[0]) for end in out.bounds())
+    assert 0 < lo <= hi and Fraction(lo)**2 <= square <= Fraction(hi)**2
+    if target == torch.float64:
+        # No float32 witness fits the singleton. The proof still covers x.
+        limit = 0.777237547
+        assert square < Fraction(limit)**2
+        spec = n2v.Spec.from_box([x], [x], n2v.HalfSpace([[1, 0]], [limit]))
+        assert n2v.verify(net, spec).verdict == "UNKNOWN"
+        assert n2v.verify(net, spec, methods="backward").verdict == "UNKNOWN"
+
+
+@pytest.mark.parametrize("eps", [1e-50, 1e40])
+def test_eps_must_stay_positive_and_finite_in_the_tensor_type(eps):
+    with pytest.raises(UnsupportedError, match="eps"):
+        _eps(eps, NodeInputs(dtype="float32"))
+    assert _eps(eps, NodeInputs(dtype="float64")) == (eps, eps)
+
+
 def test_what_has_no_rule_is_refused(tmp_path):
     """eps = 0, a set of another size, and a computed scale."""
     with pytest.raises(UnsupportedError, match="eps"):
@@ -425,3 +464,10 @@ def test_what_has_no_rule_is_refused(tmp_path):
     with pytest.raises(NotImplementedError, match="scale"):
         reach_pytorch_model(load_onnx(path), flat_set("Star", -np.ones(4), np.ones(4)), method="approx",
                             input_shape=(4,))
+
+
+def test_rms_norm_names_its_axes():
+    """Without axes the mean of torch goes over all entries, and the rule took
+    each entry alone. No file gives a chain without axes."""
+    with pytest.raises(ModelError, match="axes"):
+        RMSNorm((), 1e-5)

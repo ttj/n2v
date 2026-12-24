@@ -811,3 +811,13 @@ def test_a_transformer(transformer, eps, monkeypatch):
     monkeypatch.setattr(implicit, "_KNOWN_SUMS", False)
     (plain,) = net.reach(ImplicitStar.from_box(l, u), method='approx')
     assert np.allclose(plain.ranges(), (lo, hi), rtol=1e-9, atol=1e-10)
+
+
+def test_an_image_does_not_follow_later_writes_to_the_caller_s_arrays():
+    """The step keeps the matrix and its error bound. Both belong to the
+    values at the call, also when the caller uses the arrays again."""
+    W, b = np.array([[2.0]]), np.array([1.0])
+    image = ImplicitStar.from_box([1.0], [1.0]).affine_map(W, b)
+    W[0, 0], b[0] = 0.0, -5.0
+    low, high = image.bounds()
+    assert low[0] <= 3.0 <= high[0] and high[0] - low[0] < 1e-12
