@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from n2v.config import resolve_lp_solver
 from n2v.errors import UnsupportedError
-from n2v.sets import Star, Zono, Box, Hexatope, Octatope
+from n2v.sets import Star, Zono, Box, Hexatope, ImplicitStar, Octatope
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.sets.star import fresh_predicate_tag
@@ -40,7 +40,7 @@ from n2v.probabilistic.flow.reach import FlowReachConfig, flow_reach
 from n2v.reachability.layers._layout import entry_count
 from n2v.reachability.layers.reshape import TensorReshape
 from n2v.reachability.registry import RULES, layer_word
-from n2v.reachability.rule import NodeInputs, RuleOptions, check_relaxation
+from n2v.reachability.rule import NodeInputs, RuleOptions, check_relaxation, check_smooth_method
 from n2v.results import LayerRecord, ProvenEmpty, ReachResult, RunRecord
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 # The fields of ReachConfig that are options of a run.
 _CONFIG_FIELDS = ('lp_solver', 'verbose', 'parallel', 'n_workers', 'relax_factor',
-                  'relax_method', 'solver', 'layer_methods', 'bounds_prepass')
+                  'relax_method', 'smooth_method', 'solver', 'layer_methods', 'bounds_prepass')
 # The layer words whose node has several operands: every argument of the call
 # is a list of sets or a constant of the graph.
 _OPERAND_WORDS = ('Add', 'Sub', 'Mul', 'Div', 'MatMul', 'Concat', 'Pow')
@@ -252,6 +252,15 @@ class ReachConfig:
             there, and refused with 'standard', which never reads it. A
             warning says so when the two options are given and no layer
             runs under 'approx'.
+        smooth_method: How the approximate rules of a star enclose smooth
+            functions. 'standard' (the default): each layer in its own way;
+            a product of two sets by MatMul and a Softmax return a box over
+            new variables. 'band': the affine map around the middle of the
+            input ranges plus a bound of the rest, for MatMul and Mul of two
+            sets, Softmax, LayerNorm, RMSNorm, Sigmoid, Tanh, GELU, SiLU, Erf
+            and Clip. It keeps what ties the outputs to the inputs, so it is much
+            tighter on attention blocks with a small input set, and it solves
+            no LP.
         solver: The range query with which the ReLU rule of a Hexatope or
             an Octatope decides the side of a neuron: None for the interval
             estimate, 'lp' for an LP per neuron.
@@ -286,6 +295,7 @@ class ReachConfig:
     n_workers: int = 1
     relax_factor: Optional[float] = None
     relax_method: str = 'standard'
+    smooth_method: str = 'standard'
     solver: Optional[str] = None
     layer_methods: Mapping[str, str] = field(default_factory=dict)
     bounds_prepass: str = 'none'
@@ -297,6 +307,7 @@ class ReachConfig:
                 f"got {self.method!r}"
             )
         check_relaxation(self.relax_method, self.relax_factor)
+        check_smooth_method(self.smooth_method)
         for key, value in dict(self.layer_methods).items():
             if not isinstance(key, str) or value not in ('exact', 'approx'):
                 raise ValueError(
@@ -401,6 +412,7 @@ FUNCTION_TO_MODULE_CLS: dict[type, type[nn.Module]] = {
     torch.relu: nn.ReLU,
     torch.sigmoid: nn.Sigmoid,
     torch.tanh: nn.Tanh,
+    F.silu: nn.SiLU,
 }
 
 
@@ -437,6 +449,7 @@ def reach_pytorch_model(
             - n_workers: Number of parallel workers
             - relax_factor: Relaxation factor for approx methods
             - relax_method: Relaxation strategy
+            - smooth_method: 'standard' or 'band', see ReachConfig
 
             For 'conformal' and 'flow_matching': the fields of
             ConformalReachConfig or FlowReachConfig, as keywords or as one
@@ -526,10 +539,10 @@ def reach_pytorch_model(
     refuse_training_mode(model)
 
     # The set type and the method.
-    if not isinstance(input_set, (Star, ImageStar, Zono, ImageZono, Box, Hexatope, Octatope)):
+    if not isinstance(input_set, (Star, ImageStar, ImplicitStar, Zono, ImageZono, Box, Hexatope, Octatope)):
         raise TypeError(
             f"Unsupported input set type: {type(input_set).__name__}. "
-            f"Supported types: Star, ImageStar, Zono, ImageZono, Box, Hexatope, Octatope"
+            f"Supported types: Star, ImageStar, ImplicitStar, Zono, ImageZono, Box, Hexatope, Octatope"
         )
     if method == 'exact' and not isinstance(input_set, (Star, ImageStar)):
         raise UnsupportedError(
@@ -593,6 +606,9 @@ def _function_node_to_module(
                 and not isinstance(node.args[1], fx.Node)):
             slope = node.args[1]
         return nn.LeakyReLU(negative_slope=slope)
+
+    if fn is F.gelu:
+        return nn.GELU(approximate=node.kwargs.get('approximate', 'none'))
 
     if fn is torch.flatten:
         start_dim = node.kwargs.get('start_dim', 0)   # torch's default
@@ -1836,7 +1852,8 @@ def _layer_call_inputs(layer_kwargs: dict, shapes: Tuple = (),
                       feeds_image=feeds_image,
                       dtype=layer_kwargs.get('network_dtype'))
     options = RuleOptions(**{name: layer_kwargs[name] for name in (
-        'lp_solver', 'parallel', 'n_workers', 'relax_factor', 'relax_method', 'solver', 'verbose',
+        'lp_solver', 'parallel', 'n_workers', 'relax_factor', 'relax_method', 'smooth_method',
+        'solver', 'verbose',
     ) if name in layer_kwargs})
     return node, options
 
@@ -1909,7 +1926,7 @@ _SPATIAL_CONSUMERS = frozenset({
 # toward "keep flat" is soundness-safe (an actual conv reached with a flat set
 # raises loudly), so only well-understood layout-preserving ops are listed.
 _SPATIAL_PASSTHROUGH = frozenset({
-    'ReLU', 'ReLU6', 'LeakyReLU', 'Sigmoid', 'Tanh', 'GELU', 'ELU',
+    'ReLU', 'ReLU6', 'LeakyReLU', 'Sigmoid', 'Tanh', 'GELU', 'ErfGELU', 'ELU',
     'BatchNorm1d', 'BatchNorm2d', 'BatchNorm3d', 'Dropout', 'Dropout2d', 'Identity',
     'ZeroPad2d', 'ConstantPad2d',
     'OnnxBinaryMathOperation', 'OnnxClip', 'OnnxPadStatic', 'OnnxPadDynamic',
