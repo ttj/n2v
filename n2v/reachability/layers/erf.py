@@ -20,13 +20,13 @@ from n2v.nn.layer_ops._profiling import record_layer_neurons
 from n2v.reachability.layers._curve import SmoothFunction, curve_box, curve_star, curve_zono
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, Star, Zono
-from n2v.utils.ns_certificate import _add_dir
+from n2v.utils.ns_certificate import _ETA, _add_dir
 
 
 def _enclosure(x: np.ndarray):
     """The float64 value moved outward (module docstring), inside [-1, 1]."""
     value = erf(x)
-    error = np.abs(value) * 2.0 ** -48 + np.where(x == 0.0, 0.0, 2.0 ** -1074)
+    error = np.abs(value) * 2.0 ** -48 + np.where(x == 0.0, 0.0, _ETA)
     return (np.maximum(_add_dir(value, -error, -1.0), -1.0),
             np.minimum(_add_dir(value, error, 1.0), 1.0))
 

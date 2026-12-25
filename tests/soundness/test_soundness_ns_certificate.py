@@ -39,6 +39,7 @@ engine's ``neuron_bounds``, ``contract_input_boxes`` and
 
 import json
 import math
+import os
 import subprocess
 import sys
 import warnings
@@ -1922,6 +1923,40 @@ def test_require_gradual_underflow_refuses_a_process_that_flushes_tiny_numbers()
         pytest.skip("this processor has no flush-to-zero mode to switch on")
     assert seen["before"] is None and seen["after"] is None, seen
     assert seen["during"] is not None and "flush" in seen["during"], seen
+
+
+# Prints the bits of the smallest number that the bounds add, and of the
+# error of erf at the smallest positive input. "flush" switches the mode on
+# before n2v is imported.
+_SMALLEST = r"""
+import sys
+import torch
+if sys.argv[1] == "flush" and not torch.set_flush_denormal(True):
+    print("no such mode")
+    raise SystemExit
+import numpy as np
+from n2v.reachability.layers.erf import ERF
+from n2v.utils import ns_certificate
+torch.set_flush_denormal(False)
+smallest = np.array([1], dtype=np.uint64).view(np.float64)
+low, high = ERF.enclosure(smallest)
+print(np.array([ns_certificate._ETA]).view(np.uint64)[0], bool(low[0] < high[0]))
+"""
+
+
+def test_the_smallest_number_survives_an_import_that_flushes_tiny_numbers(tmp_path):
+    """Python computes a constant such as 2.0 ** -1074 when it compiles a
+    file, and keeps the result in its bytecode cache. A first import with
+    the mode on must not leave a 0 there for later runs."""
+    env = {**os.environ, "PYTHONPYCACHEPREFIX": str(tmp_path)}
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    for mode in ("flush", "normal"):
+        done = subprocess.run([sys.executable, "-c", _SMALLEST, mode], cwd=_REPO, env=env,
+                              capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, done.stderr
+        if done.stdout.startswith("no such mode"):
+            pytest.skip("this processor has no flush-to-zero mode to switch on")
+        assert done.stdout.split() == ["1", "True"], (mode, done.stdout)
 
 
 
