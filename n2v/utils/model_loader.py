@@ -24,6 +24,7 @@ from n2v.utils.onnx_resize import COORDINATE_RULES, NEAREST_RULES, is_block_copy
 # ships none), letting QDQ-quantized models convert. Import for side effect.
 from n2v.utils import onnx_modules  # noqa: F401
 from n2v.utils import quant_converters  # noqa: F401
+from n2v.utils.onnx_rewrites import spell_out
 
 # Opset to upgrade old models to when onnx2torch lacks a converter for
 # their version (onnx2torch's converters target modern opsets, ~9-17).
@@ -588,6 +589,9 @@ def load_onnx(
     # Q/DQ are left for the runtime converters in quant_converters. No-op
     # when the graph has no Q/DQ nodes.
     onnx_model = quant_converters.fold_constant_qdq(onnx_model)
+
+    # Forms without a converter or with a loose rule, such as auto_pad.
+    onnx_model = spell_out(onnx_model)
 
     # Convert to PyTorch. onnx2torch registers converters per opset
     # version; old models (e.g. vgg16-7 is opset 8, but onnx2torch's Gemm
