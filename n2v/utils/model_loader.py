@@ -25,6 +25,7 @@ from n2v.utils.onnx_resize import COORDINATE_RULES, NEAREST_RULES, is_block_copy
 from n2v.utils import onnx_modules  # noqa: F401
 from n2v.utils import quant_converters  # noqa: F401
 from n2v.utils.onnx_rewrites import spell_out
+from n2v.utils.onnx_tensors import join_tensors
 
 # Opset to upgrade old models to when onnx2torch lacks a converter for
 # their version (onnx2torch's converters target modern opsets, ~9-17).
@@ -408,7 +409,7 @@ _ORT_INPUT_TYPES = {'tensor(float)': np.float32, 'tensor(double)': np.float64,
                     'tensor(float16)': np.float16}
 
 
-def compare_with_onnxruntime(onnx_path: Union[str, Path], model: nn.Module,
+def compare_with_onnxruntime(onnx_path: Union[str, Path, bytes], model: nn.Module,
                              n_points: int = 4, seed: int = 0) -> float:
     """
     The largest difference between a loaded module and onnxruntime on
@@ -419,7 +420,7 @@ def compare_with_onnxruntime(onnx_path: Union[str, Path], model: nn.Module,
     onnxruntime (CPU, one thread) run on the same inputs.
 
     Args:
-        onnx_path: The ONNX file the module was loaded from.
+        onnx_path: The ONNX file the module was loaded from, or its content.
         model: The module load_onnx returned for it.
         n_points: Number of random inputs.
         seed: Seed of the random inputs.
@@ -438,8 +439,11 @@ def compare_with_onnxruntime(onnx_path: Union[str, Path], model: nn.Module,
     """
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
+    source = onnx_path if isinstance(onnx_path, bytes) else str(onnx_path)
+    if isinstance(onnx_path, bytes):
+        onnx_path = "the network with one input and one output"      # for the messages
     try:
-        session = ort.InferenceSession(str(onnx_path), options, providers=['CPUExecutionProvider'])
+        session = ort.InferenceSession(source, options, providers=['CPUExecutionProvider'])
     except Exception as exc:  # noqa: BLE001 — onnxruntime raises classes of its own
         first = str(exc).partition("\n")[0]
         raise UnsupportedError(f"onnxruntime cannot run {onnx_path}: {first}") from exc
@@ -531,6 +535,7 @@ def _convert(onnx_model) -> nn.Module:
 def load_onnx(
     onnx_path: Union[str, Path],
     check_onnxruntime: bool = True,
+    tensors: Optional[dict] = None,
 ) -> nn.Module:
     """
     Load an ONNX model and convert it to a PyTorch module in eval mode.
@@ -548,6 +553,10 @@ def load_onnx(
         check_onnxruntime: Compare the loaded module with onnxruntime on
             random inputs (compare_with_onnxruntime) and refuse a module
             that differs by more than float32 rounding. On by default.
+        tensors: What load_vnnlib returns under 'tensors', for a property
+            over several inputs, several outputs or hidden nodes. The module
+            then has one input vector and one output vector
+            (n2v.utils.onnx_tensors.join_tensors).
 
     Returns:
         The module, in eval mode. Its `meta['onnx_input_shape']` is the
@@ -562,6 +571,7 @@ def load_onnx(
             onnxruntime or raises where onnxruntime answers.
         UnsupportedError: With check_onnxruntime, a file that onnxruntime
             cannot run or with an input that is not a floating tensor.
+        SpecError: `tensors` that the file does not have.
     """
     onnx_path = Path(onnx_path)
     if not onnx_path.exists():
@@ -571,6 +581,10 @@ def load_onnx(
     onnx_model = onnx.load(str(onnx_path))
     onnx.checker.check_model(onnx_model)
     _refuse_misread_nodes(onnx_model)
+    source = onnx_path
+    if tensors is not None:
+        onnx_model = join_tensors(onnx_model, tensors)
+        source = onnx_model.SerializeToString()          # the steps below change the model
     initializers = {init.name for init in onnx_model.graph.initializer}
     inputs = [value for value in onnx_model.graph.input if value.name not in initializers]
     declared = [tuple(d.dim_value if d.dim_value > 0 else None for d in value.type.tensor_type.shape.dim)
@@ -630,7 +644,7 @@ def load_onnx(
     if check_onnxruntime:
         without = f"load_onnx({str(onnx_path)!r}, check_onnxruntime=False) loads it without the comparison"
         try:
-            difference = compare_with_onnxruntime(onnx_path, pytorch_model)
+            difference = compare_with_onnxruntime(source, pytorch_model)
         except (UnsupportedError, ModelError) as exc:
             raise type(exc)(f"{exc}. {without}") from exc
         if not difference <= _ONNXRUNTIME_TOLERANCE:
