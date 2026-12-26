@@ -407,7 +407,7 @@ def test_a_network_with_branches(network, half):
     report = n2v.check_support(model, set_type=ImplicitStar)
     assert report.supported
     words = {layer[1] for layer in report.layers}
-    assert {"Conv2d", "BatchNorm", "ReLU", "MaxPool2d", "Upsample", "Concat"} <= words
+    assert {"Conv2d", "BatchNorm", "SiLU", "ReLU", "MaxPool2d", "Upsample", "Concat"} <= words
     low, high = n2v.reach(model, ImplicitStar.from_box(center - half, center + half), "approx").bounds()
     y = run(center + half * np.random.default_rng(1).choice([-1.0, -0.5, 0.5, 1.0], (2000, 32)))
     assert np.all(low <= y.min(0) + 1e-13) and np.all(y.max(0) <= high + 1e-13)
