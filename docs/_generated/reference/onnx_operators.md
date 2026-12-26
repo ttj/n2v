@@ -34,6 +34,7 @@
 | `Neg` | Neg |
 | `Add` | Add |
 | `Sub` | Sub |
+| `Expand` | Mul |
 | `Mul` | Mul |
 | `Div` | Div |
 | `MatMul` | MatMul |
