@@ -125,10 +125,16 @@ check_support names the rule of a layer type. Some rules refuse a layer of their
 
 ## Pow by its exponent
 
-A Pow layer with a constant exponent, from runs on an input set within [1, 2]:
+A Pow layer with a constant exponent, and with a constant base, from runs on an input set within [1, 2]:
 
 ```{include} ../_generated/reference/pow_exponents.md
 ```
+
+A constant base must be one positive number of a floating type. The rule keeps the range of each entry and drops its ties to the input.
+
+## The sum of a Softmax
+
+The entries of a softmax add up to 1. The star rule states this with two constraints per group of entries, so a property such as "the first two scores add up to at most 1.01" can be proved. Zonotopes and boxes hold the range of each entry only.
 
 ## Operations of two computed operands
 

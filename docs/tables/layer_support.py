@@ -255,10 +255,12 @@ POW_SET_TYPES = (n2v.Star, n2v.Zono, n2v.Box)
 
 
 def pow_probes(folder):
-    """(exponent, network) for a Pow layer with a constant exponent."""
-    return [(exponent, onnx_probe(folder, f"Pow {exponent}", [node("Pow", ["X", "K"], ["Y"])], [1, 4], [1, 4],
-                                  [floats("K", exponent)]))
-            for exponent in POW_EXPONENTS]
+    """(operation, network) for a Pow layer with a constant exponent, and with a constant base."""
+    probes = [(f"x ** {exponent:g}", onnx_probe(folder, f"Pow {exponent}", [node("Pow", ["X", "K"], ["Y"])],
+                                                [1, 4], [1, 4], [floats("K", exponent)]))
+              for exponent in POW_EXPONENTS]
+    return probes + [("2 ** x", onnx_probe(folder, "Pow base 2", [node("Pow", ["K", "X"], ["Y"])], [1, 4], [1, 4],
+                                           [floats("K", 2.0)]))]
 
 
 # The calls in a forward that the table of calls shows: each answered by a run.
@@ -521,9 +523,9 @@ def write_two_operands(out, probes, refused):
 
 
 def write_pow(out, probes, refused):
-    rows = [[f"{exponent:g}"] + run_cells(f"Pow, exponent {exponent:g}", net, POW_SET_TYPES, 0, refused)
-            for exponent, net in probes]
-    write(out, "pow_exponents.md", table(["Exponent"] + [HEADERS[s] for s in POW_SET_TYPES], rows))
+    rows = [[operation] + run_cells(f"Pow, {operation}", net, POW_SET_TYPES, 0, refused)
+            for operation, net in probes]
+    write(out, "pow_exponents.md", table(["Operation"] + [HEADERS[s] for s in POW_SET_TYPES], rows))
 
 
 def write(out, name, text):
