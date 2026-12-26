@@ -12,6 +12,7 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 import n2v
+from n2v.errors import UnsupportedError
 from n2v.sets import ImageStar, Star
 from n2v.utils.model_loader import load_onnx
 from n2v.utils.onnx_rewrites import spell_out
