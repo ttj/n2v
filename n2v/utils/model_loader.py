@@ -481,17 +481,38 @@ def compare_with_onnxruntime(onnx_path: Union[str, Path], model: nn.Module,
     return worst
 
 
+# The operators with optional outputs whose converters return the first
+# output alone, whatever the node names.
+_FIRST_OUTPUT_ONLY = frozenset({'Dropout', 'LayerNormalization', 'MaxPool'})
+
+
 def _convert(onnx_model) -> nn.Module:
     """The model as a torch module.
 
-    onnx2torch returns the whole tuple of a node with several outputs (Split)
-    where one of them is a graph output. Unless the graph outputs are these
-    outputs, all of them and in their order, each one goes through an
-    Identity node first, which has one output. The Identity nodes and the
-    new names of the graph outputs are added to the model given.
+    Two forms of a node with several outputs are changed first, in the model
+    given. The function of the graph stays the same.
+
+    - Optional outputs that nobody reads (the mask of a Dropout) are dropped.
+      The converter's module returns the first output alone, and the graph
+      around it would take the first entry of the batch for it.
+    - onnx2torch returns the whole tuple of a node (Split) where one of its
+      outputs is a graph output. Unless the graph outputs are these outputs,
+      all of them and in their order, each one goes through an Identity node,
+      which has one output, and gets a new name.
+
+    Raises:
+        UnsupportedError: An optional output that is read.
     """
     graph = onnx_model.graph
     outputs = [value.name for value in graph.output]
+    read = {name for node in graph.node for name in node.input if name}.union(outputs)
+    for node in graph.node:
+        if node.op_type in _FIRST_OUTPUT_ONLY and len(node.output) > 1:
+            if read.intersection(node.output[1:]):
+                raise UnsupportedError(
+                    f"ONNX node {node.name or node.output[0]!r} ({node.op_type}): the graph reads an "
+                    f"output besides the first, and the converter returns the first one only")
+            del node.output[1:]
     pieces = {name for node in graph.node for name in node.output
               if len(node.output) > 1 and list(node.output) != outputs}
     used = {name for node in graph.node for name in (*node.input, *node.output)}
