@@ -572,22 +572,22 @@ _SUPPORT = {
     "Sin":             "A  A  A  A  E  -  -  -  -",
     "Cos":             "A  A  A  A  E  -  -  -  -",
     "Softmax":         "A  -  A  -  A  -  -  -  A",
-    "Conv2d":          "-  E  -  E  -  -  -  -  -",
-    "Conv1d":          "E  -  E  -  A  -  -  -  -",
-    "ConvTranspose2d": "-  E  -  E  -  -  -  -  -",
-    "MaxPool2d":       "-  EA -  A  -  -  -  -  -",
-    "AvgPool2d":       "-  E  -  E  -  -  -  -  -",
-    "GlobalAvgPool":   "-  E  -  E  -  -  -  -  -",
+    "Conv2d":          "-  E  -  E  -  -  -  -  E",
+    "Conv1d":          "E  -  E  -  A  -  -  -  E",
+    "ConvTranspose2d": "-  E  -  E  -  -  -  -  E",
+    "MaxPool2d":       "-  EA -  A  -  -  -  -  A",
+    "AvgPool2d":       "-  E  -  E  -  -  -  -  E",
+    "GlobalAvgPool":   "-  E  -  E  -  -  -  -  E",
     "Flatten":         "E  E  E  E  E  E  E  -  E",
-    "BatchNorm":       "E  E  E  E  E  E  E  -  -",
-    "Pad":             "-  E  -  E  -  -  -  -  -",
+    "BatchNorm":       "E  E  E  E  E  E  E  -  E",
+    "Pad":             "-  E  -  E  -  -  -  -  E",
     "ReduceSum":       "E  E  E  E  E  -  -  -  E",
     "ReduceMean":      "E  E  E  E  E  -  -  -  E",
     "ReduceMax":       "E  E  E  E  E  -  -  -  -",
     "ReduceMin":       "E  E  E  E  E  -  -  -  -",
     "ReduceProd":      "E  E  E  E  E  -  -  -  -",
     "ReduceLogSumExp": "E  E  E  E  E  -  -  -  -",
-    "Upsample":        "-  E  -  E  -  -  -  -  -",
+    "Upsample":        "-  E  -  E  -  -  -  -  E",
     "Neg":             "E  E  E  E  E  E  E  -  E",
     "Round":           "A  A  A  A  A  -  -  -  -",
     "Floor":           "A  A  A  A  A  -  -  -  -",
@@ -745,6 +745,10 @@ def _table_layer(word, set_class):
         "Identity": nn.Identity,
         "Dropout": nn.Dropout,
     }
+    if set_class is ImplicitStar:       # flat, and its rules read the shape of the image from the node
+        images = ("Conv2d", "ConvTranspose2d", "MaxPool2d", "AvgPool2d", "GlobalAvgPool", "Pad", "Upsample")
+        shape = (1, _TC, _TH, _TW) if word in images else (1, _TC, _TH * _TW) if word == "Conv1d" else shape
+        return layers[word]().eval(), NodeInputs(shapes=(shape,))
     return layers[word]().eval(), None
 
 

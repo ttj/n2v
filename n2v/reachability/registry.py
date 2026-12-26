@@ -124,6 +124,17 @@ from n2v.reachability.layers._implicit import (
     relu_implicit_approx,
     softmax_implicit_approx,
 )
+from n2v.reachability.layers._implicit_image import (
+    avgpool2d_implicit_exact,
+    batchnorm_implicit_exact,
+    conv1d_implicit_exact,
+    conv2d_implicit_exact,
+    conv_transpose2d_implicit_exact,
+    global_avgpool_implicit_exact,
+    maxpool2d_implicit_approx,
+    pad_implicit_exact,
+    upsample_implicit_exact,
+)
 from n2v.reachability.layers.add import (
     add_box_approx,
     add_box_exact,
@@ -776,6 +787,15 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
     ('Neg', ImplicitStar, 'exact'): neg_implicit_exact,
     ('ReduceSum', ImplicitStar, 'exact'): reduce_sum_implicit_exact,
     ('ReduceMean', ImplicitStar, 'exact'): reduce_mean_implicit_exact,
+    ('Conv2d', ImplicitStar, 'exact'): conv2d_implicit_exact,
+    ('Conv1d', ImplicitStar, 'exact'): conv1d_implicit_exact,
+    ('ConvTranspose2d', ImplicitStar, 'exact'): conv_transpose2d_implicit_exact,
+    ('MaxPool2d', ImplicitStar, 'approx'): maxpool2d_implicit_approx,
+    ('AvgPool2d', ImplicitStar, 'exact'): avgpool2d_implicit_exact,
+    ('GlobalAvgPool', ImplicitStar, 'exact'): global_avgpool_implicit_exact,
+    ('BatchNorm', ImplicitStar, 'exact'): batchnorm_implicit_exact,
+    ('Pad', ImplicitStar, 'exact'): pad_implicit_exact,
+    ('Upsample', ImplicitStar, 'exact'): upsample_implicit_exact,
 }
 
 # These rules of a Star select, scale and add entries or call the functions of

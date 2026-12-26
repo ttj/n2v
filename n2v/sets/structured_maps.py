@@ -4,11 +4,12 @@ Linear maps of a layer, stored by their structure instead of as a matrix.
 A linear map y = W x of a layer has far fewer numbers than the matrix W of all
 its entries: a function of each entry has one slope per entry, a reshaping
 copies entries, and a layer that acts on the last axis of a tensor repeats one
-small matrix. The three classes here store just that:
+small matrix. The classes here store just that:
 
     DiagonalMap     y_i = d_i x_i
     SelectMap       y[at_i] = x[rows_i], the other entries of y are 0
     GroupedMap      y[rows_bs] = M_b x[columns_bs], for groups b, s
+    ConvMap         a convolution of images, or its transpose
 
 Each gives the matrix itself (dense), which a Star multiplies its generators
 with, and what a pass from the outputs of a network to its inputs needs: the
@@ -23,9 +24,12 @@ forward_terms (n2v.utils.ns_certificate, section "Rounding"). A map whose
 back_terms is 0 only copies numbers and changes signs, which is exact.
 """
 
+import copy
 from typing import Optional, Tuple
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 
 
 def _is_natural(index: np.ndarray, size: int) -> bool:
@@ -164,6 +168,84 @@ class GroupedMap:
         out = np.zeros(self.shape[0])
         out[self.rows] = np.matmul(v[self.columns], np.abs(self.M).swapaxes(-1, -2))
         return out
+
+
+class ConvMap:
+    """The convolution of `images` images of the shape (C, H, W) with zeros
+    around them, without a bias. Entries are in the order image, channel, row,
+    column.
+
+    The transpose of a convolution is the transposed convolution with the same
+    weight, so one pass back costs about as much as one through the layer. Both
+    run in float64, where torch multiplies matrices and adds up: every entry is
+    a sum of products of a weight and an entry, as the rounding of this module needs.
+
+    Args:
+        weight: (channels out, C / groups, kernel height, kernel width).
+        image: (C, H, W).
+        stride, padding, dilation: Pairs (height, width).
+        windows: The numbers of rows and columns of windows, from the first
+            one, where they are not all that fit. The output padding of a
+            transposed convolution can leave room for more.
+    """
+
+    def __init__(self, weight: np.ndarray, image: Tuple[int, int, int], stride: Tuple[int, int],
+                 padding: Tuple[int, int], dilation: Tuple[int, int], groups: int = 1, images: int = 1,
+                 windows: Optional[Tuple[int, int]] = None):
+        weight = np.array(weight, dtype=np.float64)
+        out, per_group, *kernel = weight.shape
+        self.image = tuple(int(n) for n in image)
+        if per_group * groups != self.image[0] or out % groups:
+            raise ValueError(f"a weight of the shape {weight.shape} in {groups} groups on {self.image[0]} channels")
+        room = [n + 2 * p - d * (k - 1) - 1
+                for n, p, d, k in zip(self.image[1:], padding, dilation, kernel, strict=True)]
+        if min(room) < 0:
+            raise ValueError(f"a kernel of the size {tuple(kernel)} does not fit an image of the shape {self.image}")
+        fit = [r // s + 1 for r, s in zip(room, stride, strict=True)]
+        windows = fit if windows is None else [int(n) for n in windows]
+        if any(not 1 <= n <= most for n, most in zip(windows, fit, strict=True)):
+            raise ValueError(f"{tuple(windows)} windows on an image that has room for {tuple(fit)}")
+        self.made = (out, *windows)
+        self.images = images
+        self.shape = (images * int(np.prod(self.made)), images * int(np.prod(self.image)))
+        self._weight = torch.from_numpy(weight)
+        self._how = dict(stride=tuple(stride), padding=tuple(padding), dilation=tuple(dilation), groups=groups)
+        # The rows and columns after the last window.
+        self._unread = tuple(r - s * (n - 1) for r, s, n in zip(room, stride, windows, strict=True))
+        area = int(np.prod(kernel))
+        # One rounding more for a weight that is itself the float64 number
+        # nearest to the exact one, such as 1 / n of a mean.
+        self.back_terms, self.forward_terms = out // groups * area + 1, per_group * area + 1
+        self._turned = False
+
+    def transposed(self) -> 'ConvMap':
+        """The transpose: a transposed convolution, from images of the shape `made` to those of the shape `image`."""
+        other = copy.copy(self)
+        other.shape = self.shape[::-1]
+        other.back_terms, other.forward_terms = self.forward_terms, self.back_terms
+        other._turned = not self._turned
+        return other
+
+    def _through(self, X: np.ndarray, weight: torch.Tensor) -> np.ndarray:
+        """The convolution of every row of X."""
+        x = torch.from_numpy(np.ascontiguousarray(X)).reshape(-1, *self.image)
+        made = F.conv2d(x, weight, **self._how)[:, :, :self.made[1], :self.made[2]]
+        return made.numpy().reshape(X.shape[0], -1)
+
+    def _from(self, G: np.ndarray, weight: torch.Tensor) -> np.ndarray:
+        """The transposed convolution of every row of G."""
+        g = torch.from_numpy(np.ascontiguousarray(G)).reshape(-1, *self.made)
+        return F.conv_transpose2d(g, weight, output_padding=self._unread, **self._how).numpy().reshape(G.shape[0], -1)
+
+    def dense(self) -> np.ndarray:
+        unit = np.eye(self.shape[1])
+        return (self._from if self._turned else self._through)(unit, self._weight).T
+
+    def back(self, G: np.ndarray) -> np.ndarray:
+        return (self._through if self._turned else self._from)(G, self._weight)
+
+    def absolute(self, v: np.ndarray) -> np.ndarray:
+        return (self._from if self._turned else self._through)(v[None], self._weight.abs())[0]
 
 
 def identity(n: int) -> DiagonalMap:

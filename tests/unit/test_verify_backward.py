@@ -101,7 +101,7 @@ def test_a_property_over_another_number_of_outputs_is_refused():
 
 
 def test_a_network_without_rules_for_backward_goes_to_the_next_method():
-    net = nn.Sequential(nn.Conv2d(1, 1, 1, bias=False), nn.Flatten(), nn.Linear(4, 1, bias=False)).double()
+    net = nn.Sequential(nn.Conv2d(1, 1, 1, bias=False), nn.Flatten(), nn.Linear(4, 1, bias=False), nn.LeakyReLU()).double()
     with torch.no_grad():
         net[0].weight.fill_(1.0)
         net[2].weight.fill_(1.0)

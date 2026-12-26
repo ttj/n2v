@@ -527,7 +527,7 @@ def test_the_public_functions_take_it():
         assert low.shape == high.shape == (2,)
         assert np.all(low <= y.min(0)) and np.all(y.max(0) <= high) and np.all(high - low < 2 * np.ptp(y, axis=0))
     assert n2v.check_support(net, set_type=ImplicitStar).supported
-    assert not n2v.check_support(nn.Sequential(nn.Conv2d(1, 1, 3)), set_type=ImplicitStar).supported
+    assert not n2v.check_support(nn.Sequential(nn.LeakyReLU()), set_type=ImplicitStar).supported
 
 
 def test_a_layer_without_a_rule_and_ranges_by_lp_are_refused():

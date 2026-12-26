@@ -112,7 +112,7 @@ low, high = output.bounds()
 low, high = output.function_bounds(C)     # bounds of C y, one per row of C
 ```
 
-An implicit star has no constraints. So there is no linear program, and a ReLU returns two parallel lines in place of the triangle. [`n2v.verify`](#n2v.verify) uses it for the method `'backward'`, which bounds each linear function of the property by such a pass. It has rules for the layers of a transformer, not for convolution or pooling. `n2v.check_support` with `set_type=ImplicitStar` tells whether a network can be run.
+An implicit star has no constraints. So there is no linear program, and a ReLU returns two parallel lines in place of the triangle. [`n2v.verify`](#n2v.verify) uses it for the method `'backward'`, which bounds each linear function of the property by such a pass. It has rules for the layers of a transformer and for those of a convolutional network: convolution, pooling, batch normalization, padding and nearest upsampling. `n2v.check_support` with `set_type=ImplicitStar` tells whether a network can be run.
 
 ## ReLU on the other set types
 
