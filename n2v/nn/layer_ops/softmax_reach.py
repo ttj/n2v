@@ -257,6 +257,8 @@ def _adds_up_to_one(star: Star, shape: Optional[Tuple[int, ...]], axis: int) -> 
     where sum(r a) = 1 - sum(c). The coefficients are the stored widths, and
     the right-hand side is the correctly rounded sum (math.fsum) moved up by
     one number, in each of the two directions. No softmax value is cut off.
+    Each side gets 2**-52 per entry more, so that softmax values rounded to
+    float64, which do not add up to exactly 1, lie in the set as well.
     """
     shape = (1, star.dim) if shape is None else tuple(shape)
     axis = _resolve_axis(axis, len(shape))
@@ -268,8 +270,9 @@ def _adds_up_to_one(star: Star, shape: Optional[Tuple[int, ...]], axis: int) -> 
         if not np.any(row):
             continue
         rest = math.fsum([1.0, *(-star.V[members, 0])])
+        room = len(members) * 2.0 ** -52
         rows += [row, -row]
-        ends += [np.nextafter(rest, np.inf), np.nextafter(-rest, np.inf)]
+        ends += [np.nextafter(rest, np.inf) + room, np.nextafter(-rest, np.inf) + room]
     if not rows:
         return star
     return Star(star.V, np.vstack([star.C, *rows]), np.vstack([star.d, np.reshape(ends, (-1, 1))]),

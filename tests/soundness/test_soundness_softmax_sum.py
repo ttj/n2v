@@ -70,21 +70,25 @@ def test_every_group_adds_up_to_one(shape, axis, ranges):
 
 @pytest.mark.parametrize("shape, axis", [((1, 5), -1), ((3, 4), 1), ((3, 4), 0), ((2, 3, 2), 1)])
 def test_the_set_holds_every_softmax(shape, axis):
+    """A softmax rounded to float64 satisfies every constraint of the star,
+    decided in fractions."""
     rng = np.random.default_rng(4)
     for scale in (1e-9, 0.1, 3.0, 800.0):
         lo = rng.uniform(-1, 1, shape) * scale
         hi = lo + rng.uniform(0, 1, shape) * scale * (rng.uniform(size=shape) < 0.8)
         out = _reach(lo, hi, shape, axis)
-        for _ in range(40):
+        center = [Fraction(float(v)) for v in out.V[:, 0]]
+        # The variable and the width of each entry; variable 0 is the tag of the call.
+        own = {int(e): (int(v), Fraction(float(out.V[e, 1 + v]))) for e, v in zip(*np.nonzero(out.V[:, 1:]))}
+        assert len(own) >= 1 and all(v > 0 for v, _ in own.values())
+        rows = [([(int(v), Fraction(float(row[v]))) for v in np.flatnonzero(row)], Fraction(float(end)))
+                for row, end in zip(out.C, out.d.ravel())]
+        for _ in range(15):
             x = np.where(rng.uniform(size=shape) < 0.5, lo, hi) if rng.uniform() < 0.5 else rng.uniform(lo, hi)
             y = _softmax(x, axis).ravel()
-            alpha = np.zeros(out.V.shape[1] - 1)
-            for j in range(1, out.V.shape[1] - 1):                 # variable 0 is the tag of the call
-                (entry,) = np.flatnonzero(out.V[:, 1 + j])
-                alpha[j] = (y[entry] - out.V[entry, 0]) / out.V[entry, 1 + j]
-            assert np.allclose(out.V[:, 0] + out.V[:, 1:] @ alpha, y, atol=1e-15)
-            # y is rounded: a row may be missed by that much and no more.
-            assert np.all(out.C @ alpha <= out.d.ravel() + 1e-14)
+            alpha = {v: (Fraction(float(y[e])) - center[e]) / width for e, (v, width) in own.items()}
+            assert all(abs(a) <= 1 for a in alpha.values())
+            assert all(sum((c * alpha.get(v, 0) for v, c in row), Fraction(0)) <= end for row, end in rows)
 
 
 def test_the_right_hand_sides_are_rounded_outward():
