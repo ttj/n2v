@@ -38,6 +38,13 @@
 | `Div` | Div |
 | `MatMul` | MatMul |
 | `Pow` | Pow |
+| `Cast to bool` | Compare |
+| `Equal` | Compare |
+| `Greater` | Compare |
+| `GreaterOrEqual` | Compare |
+| `Less` | Compare |
+| `LessOrEqual` | Compare |
+| `Where` | Where |
 | `ReduceSum` | ReduceSum |
 | `ReduceMean` | ReduceMean |
 | `ReduceMax` | ReduceMax |

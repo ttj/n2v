@@ -53,6 +53,7 @@ GROUPS = (
     ("shape_and_selection", ("Flatten", "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Slice", "Gather",
                              "Split", "Concat", "Identity", "Dropout", "Cast")),
     ("arithmetic", ("Neg", "Add", "Sub", "Mul", "Div", "MatMul", "Pow")),
+    ("comparison", ("Compare", "Where")),
     ("reductions", ("ReduceSum", "ReduceMean", "ReduceMax", "ReduceMin", "ReduceProd", "ReduceLogSumExp")),
     ("rounding", ("Round", "Floor", "Ceil")),
 )
@@ -188,11 +189,18 @@ def onnx_operators(folder):
         flat("Div", [node("Div", ["X", "K"], ["Y"])], (1, 4), [floats("K", [1, 2, 3, 4])]),
         flat("MatMul", [node("MatMul", ["X", "W"], ["Y"])], (1, 3), [floats("W", rng.normal(size=(4, 3)))]),
         flat("Pow", [node("Pow", ["X", "K"], ["Y"])], (1, 4), [floats("K", 2.0)]),
+        flat("Cast to bool", [node("Cast", ["X"], ["B"], to=TensorProto.BOOL),
+                              node("Cast", ["B"], ["Y"], to=TensorProto.FLOAT)], (1, 4)),
+        flat("Where", [node("Where", ["M", "X", "K"], ["Y"])], (1, 4),
+             [numpy_helper.from_array(np.array([[True, False, True, False]]), "M"), floats("K", [1, 2, 3, 4])]),
         flat("ReduceSum", [node("ReduceSum", ["X", "A"], ["Y"], keepdims=1)], (1, 1), [ints("A", [1])]),
         flat("ReduceMean", [node("ReduceMean", ["X"], ["Y"], axes=[1], keepdims=1)], (1, 1)),
     ]
     for op in ("ReduceMax", "ReduceMin", "ReduceProd", "ReduceLogSumExp"):
         probes.append(flat(op, [node(op, ["X"], ["Y"], axes=[1], keepdims=1)], (1, 1, 4), in_shape=(1, 1, 4)))
+    for op in ("Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual"):
+        probes.append(flat(op, [node(op, ["X", "K"], ["B"]), node("Cast", ["B"], ["Y"], to=TensorProto.FLOAT)],
+                           (1, 4), [floats("K", [1, 2, 3, 4])]))
     probes += [flat(op, [unary_node], (1, 4)) for op, unary_node in unary]
     return probes
 

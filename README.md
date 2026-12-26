@@ -119,6 +119,7 @@ The documentation is a Sphinx site built from [docs/](docs/) (`pip install -r do
 - **Piecewise-linear layers** (exact and approximate rules on a star): ReLU, LeakyReLU, Sign, and MaxPool2d on an image star
 - **Smooth and rounding layers** (approximate rules on a star): Sigmoid, Tanh, Sin, Cos, Softmax, Round, Floor, Ceil
 - **Operations of two operands in ONNX graphs**: Add, Sub, Mul, Div, MatMul, Pow, Concat
+- **Comparison and choice in ONNX graphs** (approximate rules on a flat star, zonotope or box): Equal, Less, LessOrEqual, Greater, GreaterOrEqual, Where, and Cast to bool
 - **Graph layers** (through `GraphNeuralNetwork`): GCNConv, SAGEConv and sum and mean pooling over the nodes with exact rules, and GINEConv with an approximate rule. `GraphNeuralNetwork.from_pyg` reads a PyTorch Geometric model. See the extended tutorial in [docs/getting-started/extended-tutorials/](docs/getting-started/extended-tutorials/graph-neural-network.md) and [examples/GNN](examples/GNN/)
 
 [docs/reference/layer-support.md](docs/reference/layer-support.md) has the full table of layer types against set types and methods, generated from `n2v.check_support`.

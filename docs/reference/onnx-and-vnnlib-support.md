@@ -31,7 +31,7 @@ A reach run needs a network of one input and one output, and a graph of two inpu
 | Split (before opset 18) | No split sizes, and an axis that cannot be divided into equal outputs. |
 | Pad (before opset 11) | A constant value other than 0. |
 | Gemm | `alpha` or `beta` other than 1 whose product with the stored weight or bias is not a float32 number. |
-| Graph outputs | An output that is a graph input or a constant. Outputs of a node of several outputs in another order than the node's. |
+| Graph outputs | An output that is a graph input or a constant. |
 
 ## Operators with a rule
 

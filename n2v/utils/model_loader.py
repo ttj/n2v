@@ -400,10 +400,6 @@ def _refuse_misread_nodes(onnx_model) -> None:
             raise UnsupportedError(
                 f"ONNX graph output {name!r} is a graph input or an initializer, which the "
                 f"converter cannot return")
-        if len(node.output) > 1 and outputs != list(node.output):
-            refuse(node, f"the graph outputs {outputs} are not this node's outputs "
-                         f"{list(node.output)} in its order, and the converter returns the "
-                         f"node's whole tuple")
 
 
 # The floating input types an ONNX model can declare, as numpy types.
@@ -485,6 +481,31 @@ def compare_with_onnxruntime(onnx_path: Union[str, Path], model: nn.Module,
     return worst
 
 
+def _convert(onnx_model) -> nn.Module:
+    """The model as a torch module.
+
+    onnx2torch returns the whole tuple of a node with several outputs (Split)
+    where one of them is a graph output. Unless the graph outputs are these
+    outputs, all of them and in their order, each one goes through an
+    Identity node first, which has one output. The Identity nodes and the
+    new names of the graph outputs are added to the model given.
+    """
+    graph = onnx_model.graph
+    outputs = [value.name for value in graph.output]
+    pieces = {name for node in graph.node for name in node.output
+              if len(node.output) > 1 and list(node.output) != outputs}
+    used = {name for node in graph.node for name in (*node.input, *node.output)}
+    for value in graph.output:
+        if value.name in pieces:
+            piece, name = value.name, f"{value.name}_alone"
+            while name in used:
+                name += "_"
+            used.add(name)
+            graph.node.append(helper.make_node("Identity", [piece], [name], name=name))
+            value.name = name
+    return convert(onnx_model)
+
+
 def load_onnx(
     onnx_path: Union[str, Path],
     check_onnxruntime: bool = True,
@@ -554,7 +575,7 @@ def load_onnx(
     # no converter either. Upgrade such models to a supported opset and
     # retry — an n2v-side compatibility shim, not a change to the converter.
     try:
-        pytorch_model = convert(onnx_model)
+        pytorch_model = _convert(onnx_model)
     except (NotImplementedError, RuntimeError) as exc:
         if not _is_upgradeable_conversion_error(exc):
             raise
@@ -571,7 +592,7 @@ def load_onnx(
         # RuntimeError ("Got unexpected input value type (ValueType.UNKNOWN)").
         # Constant-fold the upgraded graph first to remove those bare
         # Constants, then retry the conversion.
-        pytorch_model = convert(_simplify(upgraded))
+        pytorch_model = _convert(_simplify(upgraded))
     pytorch_model.eval()
     # The input shape the file declares, None for an open axis. The reach
     # reads it for the tensor an input set stands for.

@@ -85,6 +85,13 @@ The method `'exact'` for a whole run takes a Star or an ImageStar. With a Zono, 
 ```{include} ../_generated/reference/layer_support_arithmetic.md
 ```
 
+### Comparison and choice
+
+Compare is the layer type of Equal, Less, LessOrEqual, Greater, GreaterOrEqual and of a Cast to bool, which is `x != 0`. An entry that the bounds of the operands decide is 0 or 1, and any other entry is a number in [0, 1]. Where takes the chosen branch in an entry whose condition is decided, and the interval hull of both branches in any other entry. Both take operands that are computed or constant. An image set has no rule.
+
+```{include} ../_generated/reference/layer_support_comparison.md
+```
+
 ### Reductions
 
 ```{include} ../_generated/reference/layer_support_reductions.md
