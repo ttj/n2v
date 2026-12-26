@@ -29,6 +29,7 @@ class _Graph:
 
     def __init__(self, model):
         self.graph = model.graph
+        self.opset = max((o.version for o in model.opset_import if o.domain in ('', 'ai.onnx')), default=0)
         try:
             inferred = shape_inference.infer_shapes(model).graph
         except Exception:  # noqa: BLE001 - no shapes; the steps that need one leave the node
@@ -111,7 +112,8 @@ def _spell_out_padding(node, graph) -> None:
 
 
 def _spell_out_axes(node, graph) -> None:
-    """The axes of a ReduceSum that names none."""
+    """The axes of a ReduceSum that names none: an input since opset 13, an
+    attribute before."""
     read = {a.name: helper.get_attribute_value(a) for a in node.attribute}
     axes = node.input[1] if len(node.input) > 1 else ''
     if 'axes' in read or (axes and graph.shape(axes) != (0,) and not (
@@ -122,6 +124,9 @@ def _spell_out_axes(node, graph) -> None:
         return
     shape = graph.shape(node.input[0])
     if shape is None:
+        return
+    if graph.opset < 13:
+        node.attribute.append(helper.make_attribute('axes', list(range(len(shape)))))
         return
     every = graph.store('every_axis', np.arange(len(shape), dtype=np.int64))
     del node.input[1:]

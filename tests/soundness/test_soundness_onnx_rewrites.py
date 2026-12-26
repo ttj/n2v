@@ -133,6 +133,23 @@ def test_a_shape_is_a_constant_output(tmp_path, in_shape, attributes, value):
     assert [np.asarray(end).ravel().tolist() for end in out.estimate_bounds()] == [value, value]
 
 
+@pytest.mark.parametrize("opset", [9, 11, 12, 13, 18])
+@pytest.mark.parametrize("keepdims", [0, 1])
+def test_a_sum_over_every_axis_in_each_opset(tmp_path, opset, keepdims):
+    """The axes are an attribute before opset 13 and an input since: the
+    network loads, and its set is the range of the sum. The converter has no
+    rule for a sum to a scalar since opset 13."""
+    path = save_onnx(tmp_path, [_node("ReduceSum", "X", keepdims=keepdims)], (1, 2, 3),
+                     (1, 1, 1) if keepdims else (), opset=opset)
+    if opset >= 13 and not keepdims:
+        with pytest.raises(UnsupportedError, match="keepdims=0"):
+            load_onnx(path)
+        return
+    lo, hi = np.arange(6.0) - 3, np.arange(6.0)
+    (out,) = n2v.reach(load_onnx(path), Star.from_bounds(lo, hi), "exact")
+    assert np.allclose(np.ravel(out.estimate_bounds()), [lo.sum(), hi.sum()], atol=1e-9)
+
+
 def test_a_constant_that_the_input_type_cannot_hold_is_refused():
     graph = helper.make_graph(
         [], "g", [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 2])],
