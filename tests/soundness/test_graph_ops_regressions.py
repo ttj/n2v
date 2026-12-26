@@ -520,7 +520,9 @@ def _gate_model(tmp_path, tail):
     last = 'Y' if tail == 'g' else 'g'
     nodes.append(helper.make_node('Add', ['t2', 'b1'], [last]))
     if tail == 'mul_sigmoid':
-        nodes += [helper.make_node('Sigmoid', ['g'], ['s']),
+        # The sigmoid of -g: load_onnx reads g * sigmoid(g) as one SiLU layer.
+        nodes += [helper.make_node('Neg', ['g'], ['n']),
+                  helper.make_node('Sigmoid', ['n'], ['s']),
                   helper.make_node('Mul', ['g', 's'], ['Y'])]
     elif tail == 'add_relu':
         nodes += [helper.make_node('Relu', ['g'], ['r']),
@@ -535,7 +537,7 @@ def _gate_truth(x, inits, tail):
     h = np.maximum(x @ inits['W0'].astype(float) + inits['b0'], 0)
     g = h @ inits['W1'].astype(float) + inits['b1']
     if tail == 'mul_sigmoid':
-        return g / (1.0 + np.exp(-g))
+        return g / (1.0 + np.exp(g))
     return g + np.maximum(g, 0)
 
 
@@ -543,7 +545,7 @@ def _gate_truth(x, inits, tail):
                                             ('add_relu', 'relu')])
 def test_descendant_pieces_are_paired_with_their_ancestor(tmp_path, tail,
                                                           pieces_of):
-    # g * sigmoid(g): the sigmoid relaxation appends predicate variables to
+    # g * sigmoid(-g): the sigmoid relaxation appends predicate variables to
     # each piece of g. g + relu(g): each piece of relu(g) is a split child of
     # a piece of g. Either way every piece meets only its own ancestor; the
     # cartesian product formed N^2 (or N*M) looser sets.

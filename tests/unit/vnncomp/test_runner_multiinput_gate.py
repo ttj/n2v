@@ -18,6 +18,9 @@ from onnx import TensorProto, helper, numpy_helper
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..', 'vnncomp'))
 import vnncomp_runner as R  # noqa: E402
+from n2v.reachability.registry import RULES  # noqa: E402
+from n2v.sets import Star  # noqa: E402
+from n2v.sets.image_star import ImageStar  # noqa: E402
 from tests._oracles.membership import LP_TOL, hwc, uncovered  # noqa: E402
 from tests.cell_support import assert_covered, replay_onnx  # noqa: E402
 
@@ -618,6 +621,16 @@ def test_the_reach_gets_each_methods_options_the_shape_and_the_prepass(
                     "input_shape": (2,), "bounds_prepass": "interval"}),
         ("exact", {"input_shape": (2,), "bounds_prepass": "interval",
                    "layer_methods": dict.fromkeys(R._APPROX_ONLY_LAYERS, "approx")})]
+
+
+@pytest.mark.parametrize("set_type", [Star, ImageStar])
+def test_an_exact_attempt_accepts_every_layer_that_has_only_a_relaxation(set_type):
+    """Reach refuses such a layer under exact until its type is named, so a
+    type that the runner does not name loses every exact attempt on a network
+    that holds one."""
+    words = {method: {word for word, sets, name in RULES if sets is set_type and name == method}
+             for method in ("approx", "exact")}
+    assert words["approx"] - words["exact"] <= set(R._APPROX_ONLY_LAYERS)
 
 
 def test_an_input_set_too_large_for_the_host_proves_nothing(

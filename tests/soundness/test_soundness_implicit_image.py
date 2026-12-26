@@ -224,7 +224,8 @@ def test_a_linear_layer_is_exact(name, half):
     assert np.all(low <= values + slack) and np.all(values <= high + slack)
     joint = C[:, :center.size] + C[:, center.size:] @ M
     middle, reach = joint @ center + C[:, center.size:] @ zero, half * np.abs(joint).sum(1)
-    assert np.allclose(low, middle - reach, rtol=0, atol=1e-11) and np.allclose(high, middle + reach, rtol=0, atol=1e-11)
+    assert np.allclose(low, middle - reach, rtol=0, atol=1e-11)
+    assert np.allclose(high, middle + reach, rtol=0, atol=1e-11)
 
 
 @pytest.mark.parametrize("name", ["conv", "conv, stride", "conv, reflect", "transposed", "average, padding",

@@ -73,6 +73,7 @@ MOVES = {
     "n2v.utils.onnx_resize": "models",
     "n2v.utils.rms_norm": "models",
     "n2v.utils.erf_gelu": "models",
+    "n2v.utils.silu": "models",
     "n2v.utils.quant_converters": "models",
     "n2v.utils.gnn_loader": "models",
     "n2v.utils.gnn_pyg": "models",
