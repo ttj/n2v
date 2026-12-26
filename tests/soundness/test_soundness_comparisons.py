@@ -13,6 +13,8 @@ from onnx import TensorProto, helper
 
 import n2v
 from n2v.errors import UnsupportedError
+from n2v.reachability.registry import RULES
+from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.utils.model_loader import load_onnx
 from tests.cell_support import assert_covered, flat_set, reach_model, replay_onnx, save_onnx
 
@@ -182,6 +184,33 @@ def test_the_pieces_of_an_exact_split_stay_paired(tmp_path):
                        layer_methods={"Compare": "approx", "Where": "approx"})
     assert len(sets) > 1
     assert_covered(sets, replay_onnx(path, _points(lo, hi), [1, 2]), "pieces")
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_every_piece_uses_its_own_operands(tmp_path, kind):
+    """The rules on two pieces that have nothing in common, as an exact layer
+    in front can give them. The first entry of each condition is decided, the
+    other way in the other piece, and the second one is open."""
+    def pieces(*boxes):
+        return [flat_set(kind, np.float64(lo), np.float64(hi)) for lo, hi in boxes]
+
+    def bounds(word, layer, first, *others):
+        node = NodeInputs(operands=others, shapes=((1, 2),) * (1 + len(others)))
+        out = RULES[(word, type(first[0]), "approx")](layer, first, node, RuleOptions())
+        return [np.round(np.reshape(end, -1), 5).tolist() for piece in out for end in piece.bounds()]
+
+    condition = pieces(([1, 0], [1, 1]), ([0, 0], [0, 1]))
+    x = pieces(([0, 0], [1, 1]), ([2, 2], [3, 3]))
+    y = pieces(([10, 10], [11, 11]), ([12, 12], [13, 13]))
+    assert bounds("Where", None, condition, x, y) == [[0, 0], [1, 11], [12, 2], [13, 13]]
+
+    path = save_onnx(tmp_path, [_node("Neg", "X", out="N"), _node("Greater", "X", "N", out="B"),
+                                _node("Cast", "B", to=TensorProto.FLOAT)], [1, 2], [1, 2])
+    greater, = [m for m in load_onnx(path).modules() if type(m).__name__ == "OnnxCompare"]
+    a = pieces(([4, 0], [5, 2]), ([0, 0], [1, 2]))
+    b = pieces(([2, 1], [3, 3]), ([2, 1], [3, 3]))
+    assert bounds("Compare", greater, a, b) == [[1, 0], [1, 1], [0, 0], [0, 1]]
+    assert bounds("Compare", greater, b, a) == [[0, 0], [0, 1], [1, 0], [1, 1]]
 
 
 def test_verify_decides_both_ways(tmp_path):
