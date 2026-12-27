@@ -16,8 +16,9 @@ For `sat` the counterexample follows on the next lines. With
 result, the stage that decided it and one row per stage that ran. The runner
 self-enforces ``TIMEOUT`` (the harness applies its own hard kill at
 TIMEOUT+60). The strategy: falsification first, then splits of the input box
-for a chain of Linear and ReLU layers, then the per-benchmark reachability
-methods, short-circuiting on the first definitive result.
+and of ReLU phases for a chain of Linear and ReLU layers, then the
+per-benchmark reachability methods, short-circuiting on the first definitive
+result.
 
 The ONNX argument is normally a single path. For the two-network
 relational benchmarks (monotonic_acasxu, isomorphic_acasxu) the harness
@@ -69,7 +70,7 @@ from n2v.utils.falsify import FalsifyConfig  # noqa: E402
 from n2v.utils.verify_specification import verify_specification  # noqa: E402
 from n2v.utils.model_loader import load_onnx  # noqa: E402
 from n2v.utils.onnx_validate import check_witness, make_onnx_forward  # noqa: E402
-from n2v.refine import LinearSpec, Status, verify_refine_input_crown  # noqa: E402
+from n2v.refine import LinearSpec, Status, verify_refine_input_crown, verify_refine_phases  # noqa: E402
 from n2v.refine.chain import linear_relu_chain  # noqa: E402
 from n2v.specs import in_unsafe_region, unsafe_groups  # noqa: E402
 from n2v.sets import Star  # noqa: E402
@@ -459,13 +460,25 @@ _SPLIT_WAVE = 1024
 _SPLIT_WAVE_BYTES = 2**29
 # The conditions on the output that share one tree of parts.
 _SPLIT_CHOICES = 256
+# The share of the time left for the splits of ReLU phases. With one hidden
+# layer they describe the network exactly and run first.
+_PHASE_SHARE_SHALLOW, _PHASE_SHARE_DEEP = 0.5, 0.25
 
 
-def _split_seconds(n_inputs):
-    """The seconds for the input splits of one instance."""
+def _share_of_time(share):
+    """The seconds for a stage that gets this share of the time left."""
     left = signal.getitimer(signal.ITIMER_REAL)[0] if hasattr(signal, "getitimer") else 0.0
-    share = next(share for most, share in _SPLIT_SHARE if n_inputs <= most)
     return share * left if left > 0.0 else _SPLIT_SECONDS_WITHOUT_ALARM
+
+
+def _split_stages(chain):
+    """The searches for a chain, in their order: (name, function, share of
+    the time left)."""
+    inputs = ("input splits", _split_inputs,
+              next(share for most, share in _SPLIT_SHARE if chain[0].in_features <= most))
+    if sum(isinstance(layer, torch.nn.ReLU) for layer in chain) == 1:
+        return [("phase splits", _split_phases, _PHASE_SHARE_SHALLOW), inputs]
+    return [inputs, ("phase splits", _split_phases, _PHASE_SHARE_DEEP)]
 
 
 def _split_wave(chain, conditions=0):
@@ -506,6 +519,20 @@ def _split_inputs(chain, lb, ub, groups, seconds):
         if not proved and time.monotonic() > end:
             break
     return ("UNSAT" if proved else "UNKNOWN"), None
+
+
+def _split_phases(chain, lb, ub, groups, seconds):
+    """As `_split_inputs`, by splits of the ReLU phases with one linear
+    program per node (`verify_refine_phases`). Every choice of one HalfSpace
+    per group has its own tree, so many choices are left to the others."""
+    if math.prod(len(group) for group in groups) > _SPLIT_CHOICES:
+        return "UNKNOWN", None
+    specs = [LinearSpec(np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen]))
+             for chosen in itertools.product(*groups)]
+    result = verify_refine_phases(create_input_set(lb, ub, (np.size(lb),)), chain, specs, time_budget=seconds)
+    if result.status is Status.SAT:
+        return "SAT", np.asarray(result.counterexample_x, dtype=np.float64).reshape(-1)
+    return ("UNSAT" if result.status is Status.UNSAT else "UNKNOWN"), None
 
 
 @_restores_global_config
@@ -634,20 +661,21 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         + (f", {rejected} rejected by the replay" if rejected else "")
         + (f", the search raised in {failed}" if failed else "")))
 
-    # Stage 2: splits of the input box, for a chain of Linear and ReLU layers.
-    # Linear bounds of thousands of parts cost less than the LPs of one star,
-    # so this runs before the reach methods.
+    # Stage 2: splits of the input box and of ReLU phases, for a chain of
+    # Linear and ReLU layers. Bounds of thousands of parts cost less than the
+    # LPs of one star, so this runs before the reach methods.
     chain = linear_relu_chain(model, [max(d, 1) for d in raw_dims]) if pairs else None
-    if chain is not None:
-        began, open_regions = time.time(), 0
-        end = time.monotonic() + _split_seconds(chain[0].in_features)
-        for index, pair in enumerate(pairs):
-            # Each region gets an equal share of the time that is left, and an
-            # undecided one does not end the loop: a later one can hold the
-            # counterexample.
-            seconds = (end - time.monotonic()) / (len(pairs) - index)
+    open_pairs = dict(enumerate(pairs))
+    for name, search, share in _split_stages(chain) if chain is not None else ():
+        began, end = time.time(), time.monotonic() + _share_of_time(share)
+        waiting = len(open_pairs)
+        for turn, (index, pair) in enumerate(list(open_pairs.items())):
+            # Each open region gets an equal share of the time that is left,
+            # and an undecided one does not end the loop: a later one can hold
+            # the counterexample.
+            seconds = (end - time.monotonic()) / (waiting - turn)
             try:
-                outcome, x = _split_inputs(
+                outcome, x = search(
                     chain, *_proof_box(pair["lb"], pair["ub"], input_type),
                     unsafe_groups(pair["prop"]), seconds)
                 if outcome == "SAT":
@@ -655,19 +683,17 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
                         make_onnx_forward(onnx_path), prop,
                         unsafe_groups(pair["prop"]), x, pair["lb"], pair["ub"])
                     if checked is not None:
-                        stages.append(_stage("input splits", "SAT", began,
-                                             f"a counterexample in region {index}"))
+                        stages.append(_stage(name, "SAT", began, f"a counterexample in region {index}"))
                         return _answer(RESULT_SAT, t0, stages, format_counterexample(
                             checked[0], checked[1], vnnlib_path))
+                elif outcome == "UNSAT":
+                    del open_pairs[index]
             except Exception as e:  # noqa: BLE001
-                logger.warning("error in the input splits: %s", e)
-                outcome = "error"
-            open_regions += outcome != "UNSAT"
-        if not open_regions:
-            stages.append(_stage("input splits", "UNSAT", began, f"every region proved ({len(pairs)})"))
+                logger.warning("error in the %s: %s", name, e)
+        if not open_pairs:
+            stages.append(_stage(name, "UNSAT", began, f"every region proved ({len(pairs)})"))
             return _answer(RESULT_UNSAT, t0, stages)
-        stages.append(_stage("input splits", "UNKNOWN", began,
-                             f"{open_regions} of {len(pairs)} regions not proved"))
+        stages.append(_stage(name, "UNKNOWN", began, f"{len(open_pairs)} of {len(pairs)} regions not proved"))
 
     # Stage 3: reachability methods, in configured order; each pair is
     # verified against its own prop, UNSAT only if every pair is disjoint.

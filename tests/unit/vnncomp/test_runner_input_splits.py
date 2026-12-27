@@ -51,13 +51,23 @@ def splits_only(monkeypatch):
     monkeypatch.setattr(R, "falsify", lambda *a, **k: (2, None))
 
 
-def test_unsat_is_proved_by_splits(tmp_path, splits_only):
+def _only(monkeypatch, name):
+    """Only this one of the searches by splits."""
+    stages = R._split_stages
+    monkeypatch.setattr(R, "_split_stages", lambda chain: [s for s in stages(chain) if s[0] == name])
+
+
+@pytest.mark.parametrize("name", ["input splits", "phase splits"])
+def test_unsat_is_proved_by_splits(tmp_path, splits_only, monkeypatch, name):
+    _only(monkeypatch, name)
     out = R.verify_instance(_abs_net(tmp_path), _spec(tmp_path, "(assert (>= Y_0 1.01))"), "any")
     assert out["result"] == R.RESULT_UNSAT
-    assert out["stages"][-1]["method"] == "input splits" and out["stages"][-1]["outcome"] == "UNSAT"
+    assert [(s["method"], s["outcome"]) for s in out["stages"]][1:] == [(name, "UNSAT")]
 
 
-def test_a_counterexample_is_replayed_and_written(tmp_path, splits_only):
+@pytest.mark.parametrize("name", ["input splits", "phase splits"])
+def test_a_counterexample_is_replayed_and_written(tmp_path, splits_only, monkeypatch, name):
+    _only(monkeypatch, name)
     net = _abs_net(tmp_path)
     out = R.verify_instance(net, _spec(tmp_path, "(assert (>= Y_0 0.75))"), "any")
     assert out["result"] == R.RESULT_SAT and "X_0" in out["counterexample"]
@@ -80,9 +90,30 @@ def test_another_network_goes_on_to_the_reach_methods(tmp_path, splits_only):
 def test_an_error_in_the_splits_is_no_verdict(tmp_path, splits_only, monkeypatch):
     def broken(*args, **kwargs):
         raise RuntimeError("planted")
+    net, spec = _abs_net(tmp_path), _spec(tmp_path, "(assert (>= Y_0 1.01))")
+    monkeypatch.setattr(R, "verify_refine_phases", broken)
+    out = R.verify_instance(net, spec, "any")                                    # the other search still runs
+    assert out["result"] == R.RESULT_UNSAT and out["stages"][-1]["method"] == "input splits"
     monkeypatch.setattr(R, "verify_refine_input_crown", broken)
-    out = R.verify_instance(_abs_net(tmp_path), _spec(tmp_path, "(assert (>= Y_0 1.01))"), "any")
-    assert out["result"] == R.RESULT_UNKNOWN
+    assert R.verify_instance(net, spec, "any")["result"] == R.RESULT_UNKNOWN
+
+
+def test_a_later_search_gets_only_the_open_regions(tmp_path, splits_only, monkeypatch):
+    """One search proves the first region, the other one the second."""
+    seen = []
+
+    def search(proves):
+        def run(chain, lb, ub, groups, seconds):
+            seen.append((proves, float(lb[0]), seconds))
+            return ("UNSAT" if lb[0] == proves else "UNKNOWN"), None
+        return run
+    monkeypatch.setattr(R, "_split_stages", lambda chain: [("a", search(-1.0), 0.5), ("b", search(0.0), 0.5)])
+    monkeypatch.setattr(R, "_share_of_time", lambda share: 40.0)
+    spec = _spec(tmp_path, "(assert (or (and (>= X_0 -1.0) (<= X_0 0.0) (>= Y_0 1.01)) "
+                           "(and (>= X_0 0.0) (<= X_0 1.0) (>= Y_0 1.01))))")
+    out = R.verify_instance(_abs_net(tmp_path), spec, "any")
+    assert out["result"] == R.RESULT_UNSAT
+    assert [s[:2] for s in seen] == [(-1.0, -1.0), (-1.0, 0.0), (0.0, 0.0)] and seen[-1][2] > 39.0
 
 
 @pytest.mark.parametrize("groups, expected", [
@@ -165,8 +196,8 @@ def test_a_region_that_takes_its_time_leaves_some_for_the_next(tmp_path, splits_
     def splits(chain, lb, ub, groups, seconds):
         given.append(seconds)
         return ("UNKNOWN", None) if len(given) == 1 else ("SAT", np.array([0.75]))
-    monkeypatch.setattr(R, "_split_inputs", splits)
-    monkeypatch.setattr(R, "_split_seconds", lambda n: 40.0)
+    monkeypatch.setattr(R, "_split_stages", lambda chain: [("input splits", splits, 0.5)])
+    monkeypatch.setattr(R, "_share_of_time", lambda share: 40.0)
     spec = _spec(tmp_path, "(assert (or (and (>= X_0 -1.0) (<= X_0 0.0) (>= Y_0 1.01)) "
                            "(and (>= X_0 0.0) (<= X_0 1.0) (>= Y_0 0.5))))")
     assert R.verify_instance(_abs_net(tmp_path), spec, "any")["result"] == R.RESULT_SAT
@@ -204,12 +235,31 @@ def test_the_splits_take_a_share_of_the_time_left():
     saved = signal.signal(signal.SIGALRM, lambda *a: None)
     try:
         signal.setitimer(signal.ITIMER_REAL, 100.0)
-        assert 45.0 < R._split_seconds(5) <= 50.0 and 9.0 < R._split_seconds(784) <= 10.0
+        assert 45.0 < R._share_of_time(0.5) <= 50.0 and 9.0 < R._share_of_time(0.1) <= 10.0
         signal.setitimer(signal.ITIMER_REAL, 0)
-        assert R._split_seconds(5) == R._SPLIT_SECONDS_WITHOUT_ALARM
+        assert R._share_of_time(0.5) == R._SPLIT_SECONDS_WITHOUT_ALARM
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, saved)
+
+
+def test_one_hidden_layer_splits_phases_first():
+    def stages(*sizes):
+        layers = []
+        for n, m in zip(sizes[:-1], sizes[1:]):
+            layers += [torch.nn.Linear(n, m, device="meta"), torch.nn.ReLU()]
+        return [(name, share) for name, _, share in R._split_stages(torch.nn.Sequential(*layers[:-1]))]
+    assert stages(30, 128, 2) == [("phase splits", 0.5), ("input splits", 0.5)]
+    assert stages(5, 50, 50, 5) == [("input splits", 0.5), ("phase splits", 0.25)]
+    assert stages(784, 256, 256, 10) == [("input splits", 0.1), ("phase splits", 0.25)]
+
+
+def test_phase_splits_leave_many_choices_to_others(tmp_path, monkeypatch):
+    chain = linear_relu_chain(load_onnx(_abs_net(tmp_path)), (1, 1))
+    groups = [[_at_least(1.1), _at_least(1.2)], [_at_least(1.3), _at_least(1.4)]]
+    assert R._split_phases(chain, [-1.0], [1.0], groups, 20.0) == ("UNSAT", None)
+    monkeypatch.setattr(R, "_SPLIT_CHOICES", 3)
+    assert R._split_phases(chain, [-1.0], [1.0], groups, 20.0) == ("UNKNOWN", None)
 
 
 def test_the_time_given_is_kept(tmp_path):
