@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -39,21 +39,78 @@ from n2v.refine.witness import clip_to_raw_box
 logger = logging.getLogger(__name__)
 
 
-def _split_dimension(smear, width, eligible):
-    """The input to halve in every box: the one with the largest effect on
-    the bound, |coefficient| times width, among the eligible ones.
+def _largest_effect(smear, width, eligible):
+    """The input to halve in every box: the eligible one with the largest
+    effect on the bound, |coefficient| times width."""
+    return np.where(eligible, smear, -np.inf).argmax(axis=1)
 
-    No coefficient counts as less than 1 % of the largest one. Without this
-    floor (alpha-beta-CROWN has an absolute one) the search can halve thin
-    inputs without end, while a wide input with a small coefficient keeps the
-    ReLUs undecided. Without any usable coefficient the widest input is halved.
-    The choice decides how fast the search is, never whether it is sound.
+
+def _split_dimension(smear, width, eligible):
+    """As ``_largest_effect``, but no coefficient counts as less than 1 % of
+    the largest one.
+
+    Without this floor (alpha-beta-CROWN has an absolute one) the search can
+    halve thin inputs without end, while a wide input with a small coefficient
+    keeps the ReLUs undecided. Without any usable coefficient the widest input
+    is halved.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
         slope = smear / width
     slope = np.where(np.isfinite(slope), slope, 0.0)
     floor = np.maximum(0.01 * slope.max(axis=1, keepdims=True), 1e-300)
     return np.where(eligible, np.maximum(slope, floor) * width, -np.inf).argmax(axis=1)
+
+
+# The boxes of the first tree before the second one starts. Most problems are
+# decided earlier, with one tree.
+_ONE_TREE = 8192
+
+
+class _Tree:
+    """The open boxes of one search. The rule for the input to halve decides
+    how large the tree gets, never whether an answer is right."""
+
+    def __init__(self, rule: Callable, lb: np.ndarray, ub: np.ndarray, regions: int):
+        self.rule, self.pending = rule, 1
+        self.slivers = False                # a box was too thin to halve
+        # One chunk per wave avoids a tuple object per box at a million boxes:
+        # LB (K, n), UB (K, n), depth (K,) and the regions that are still
+        # open on the box (K, regions).
+        self._chunks = [(lb[None, :], ub[None, :], np.zeros(1, dtype=np.int64), np.ones((1, regions), dtype=bool))]
+
+    def take(self, count: int) -> Tuple[np.ndarray, ...]:
+        """The ``count`` newest open boxes: (LB, UB, depth, open regions)."""
+        got, parts = 0, []
+        while got < count:
+            chunk = self._chunks.pop()
+            extra = chunk[0].shape[0] - (count - got)
+            if extra > 0:
+                self._chunks.append(tuple(part[:extra] for part in chunk))
+                chunk = tuple(part[extra:] for part in chunk)
+            parts.append(chunk)
+            got += chunk[0].shape[0]
+        self.pending -= count
+        return tuple(np.concatenate(part) for part in zip(*parts))
+
+    def halve(self, lb: np.ndarray, ub: np.ndarray, depth: np.ndarray, regions: np.ndarray, smear: np.ndarray,
+              min_width: float) -> None:
+        """Halve every given box along the input that the rule picks."""
+        width = ub - lb
+        eligible = width > min_width
+        splittable = eligible.any(axis=1)
+        if not splittable.all():
+            self.slivers = True             # stay sound: no proof from this tree
+        if not splittable.any():
+            return
+        lb, ub, depth, regions = lb[splittable], ub[splittable], depth[splittable] + 1, regions[splittable]
+        d = self.rule(smear[splittable], width[splittable], eligible[splittable])
+        rows = np.arange(d.size)
+        mid = 0.5 * (lb[rows, d] + ub[rows, d])
+        left, right = ub.copy(), lb.copy()
+        left[rows, d] = right[rows, d] = mid
+        self._chunks.append((np.concatenate([lb, right]), np.concatenate([left, ub]),
+                             np.concatenate([depth, depth]), np.concatenate([regions, regions])))
+        self.pending += 2 * d.size
 
 
 def verify_refine_input_crown(
@@ -190,36 +247,29 @@ def verify_refine_input_crown(
                              axis=1)
         return c_in + A * diag, member
 
-    # chunked frontier: [(LB (K, n), UB (K, n), depth (K,), open (K, S))], with
-    # open[k, s] False where region s is refuted on a box that holds box k. One
-    # chunk per producing wave; avoids per-node tuple objects at ~10^6-node scale
-    chunks: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
-        (lb0[None, :], ub0[None, :], np.zeros(1, dtype=np.int64), np.ones((1, len(specs)), dtype=bool))]
-    n_pending = 1
-    nodes = 0
-    max_depth = 0
-    inconclusive = False
+    # No rule for the input to halve is best everywhere: on some problems one
+    # of the two needs more than ten times the boxes of the other. After
+    # _ONE_TREE boxes a second tree starts, and the two take turns. Each tree
+    # covers the whole input box, so the first one without open boxes decides.
+    trees = [_Tree(_split_dimension, lb0, ub0, len(specs))]
+    nodes = max_depth = turn = 0
     start = time.perf_counter()
 
-    while n_pending:
-        if nodes >= node_budget or (
-                time_budget is not None
-                and time.perf_counter() - start > time_budget):
+    while True:
+        if any(not tree.pending and not tree.slivers for tree in trees):
+            return RefineResult(Status.UNSAT, nodes, max_depth)
+        trees = [tree for tree in trees if tree.pending]
+        if (not trees or nodes >= node_budget
+                or (time_budget is not None and time.perf_counter() - start > time_budget)):
             return RefineResult(Status.UNKNOWN, nodes, max_depth)
-        take = min(wave, n_pending, node_budget - nodes)
-        got, parts = 0, []
-        while got < take:
-            chunk = chunks.pop()
-            size = chunk[0].shape[0]
-            if size > take - got:
-                keep = size - (take - got)
-                chunks.append(tuple(part[:keep] for part in chunk))
-                chunk = tuple(part[keep:] for part in chunk)
-            parts.append(chunk)
-            got += chunk[0].shape[0]
-        LB, UB, DEPTH, OPEN = (np.concatenate(part) for part in zip(*parts))
-        n_pending -= got
-        nodes += got
+        if turn == 0 and len(trees) == 1 and nodes >= _ONE_TREE:
+            trees.append(_Tree(_largest_effect, lb0, ub0, len(specs)))
+            turn = 1
+        elif turn:
+            turn += 1
+        tree = trees[turn % len(trees)]
+        LB, UB, DEPTH, OPEN = tree.take(min(wave, tree.pending, node_budget - nodes))
+        nodes += DEPTH.size
         max_depth = max(max_depth, int(DEPTH.max()))
 
         cb = CrownBatch(prepared, LB, UB, device=device)
@@ -251,27 +301,4 @@ def verify_refine_input_crown(
                     return RefineResult(Status.SAT, nodes, max_depth,
                                         counterexample_x=x)
 
-            # vectorized bisection of every undecided box along one input
-            lb_u, ub_u = LB[undecided], UB[undecided]
-            width = ub_u - lb_u
-            eligible = width > min_width
-            splittable = eligible.any(axis=1)
-            if not splittable.all():
-                inconclusive = True          # sliver boxes: stay sound
-            if splittable.any():
-                lb_s, ub_s = lb_u[splittable], ub_u[splittable]
-                d = _split_dimension(smear[undecided][splittable], width[splittable], eligible[splittable])
-                rows = np.arange(d.size)
-                mid = 0.5 * (lb_s[rows, d] + ub_s[rows, d])
-                ub_a = ub_s.copy(); ub_a[rows, d] = mid
-                lb_b = lb_s.copy(); lb_b[rows, d] = mid
-                child_depth = DEPTH[undecided][splittable] + 1
-                still_open = OPEN[undecided][splittable]
-                chunks.append((np.concatenate([lb_s, lb_b]),
-                               np.concatenate([ub_a, ub_s]),
-                               np.concatenate([child_depth, child_depth]),
-                               np.concatenate([still_open, still_open])))
-                n_pending += 2 * d.size
-
-    final = Status.UNKNOWN if inconclusive else Status.UNSAT
-    return RefineResult(final, nodes, max_depth)
+            tree.halve(LB[undecided], UB[undecided], DEPTH[undecided], OPEN[undecided], smear[undecided], min_width)
