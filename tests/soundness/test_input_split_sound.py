@@ -43,6 +43,7 @@ import torch.nn as nn
 from n2v.nn.reach import reach_pytorch_model
 from n2v.sets.star import Star
 from n2v.utils.lpsolver import check_feasibility
+from n2v.refine.input_split import _split_dimension
 from n2v.refine import verify_refine_input_crown
 from n2v.refine.crown_bounds import (CrownBatch, _backward, _relu_relax,
                                      prepare_layers)
@@ -750,6 +751,19 @@ class _WaveClock:
 
 class TestInputSplitEngine:
     """``verify_refine_input_crown`` against exact references."""
+
+    @pytest.mark.parametrize("smear,width,eligible,want", [
+        ([4.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1, 1, 1], 0),       # largest effect
+        ([4.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0, 1, 1], 1),       # may not be split
+        ([1e-3, 0.0, 0.0], [1e-3, 1.0, 0.5], [1, 1, 1], 1),     # thin against wide
+        ([0.0, 0.0, 0.0], [1.0, 3.0, 2.0], [1, 1, 1], 1),       # no effect at all
+        ([np.nan, np.inf, 1.0], [1.0, 1.0, 5.0], [1, 1, 1], 2),  # overflow
+        ([np.nan, 1.0, 0.0], [1.0, 0.0, 0.0], [1, 0, 0], 0),    # points stay whole
+    ])
+    def test_split_dimension(self, smear, width, eligible, want):
+        got = _split_dimension(np.array([smear]), np.array([width]),
+                               np.array([eligible], dtype=bool))
+        assert got.tolist() == [want]
 
     @pytest.mark.parametrize("seed", [3, 9])
     def test_the_search_does_not_stall_in_a_corner(self, seed):
