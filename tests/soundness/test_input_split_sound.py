@@ -751,6 +751,32 @@ class _WaveClock:
 class TestInputSplitEngine:
     """``verify_refine_input_crown`` against exact references."""
 
+    @pytest.mark.parametrize("seed", [3, 9])
+    def test_the_search_does_not_stall_in_a_corner(self, seed):
+        """Inputs of very different influence, and a margin of 10 % of the
+        output range. Splitting only by the effect on the bound halves the
+        same inputs again and again, although others are the reason that the
+        bound is loose: more than 60,000 boxes, and no end."""
+        rng = np.random.default_rng(seed)
+        net = nn.Sequential(nn.Linear(5, 12), nn.ReLU(), nn.Linear(12, 12),
+                            nn.ReLU(), nn.Linear(12, 1)).double()
+        with torch.no_grad():
+            for k, (rows, cols) in ((0, (12, 5)), (2, (12, 12)), (4, (1, 12))):
+                weight = rng.normal(size=(rows, cols))
+                if k == 0:
+                    weight = weight * np.array([8.0, 4.0, 1.0, 0.5, 0.25])
+                net[k].weight.copy_(torch.as_tensor(weight))
+                bias = rng.normal(size=rows) if k < 4 else np.zeros(rows)
+                net[k].bias.copy_(torch.as_tensor(bias))
+            points = np.random.default_rng(seed).uniform(-1, 1, (20_000, 5))
+            out = net(torch.as_tensor(points)).numpy()
+        limit = out.min() - 0.1 * (out.max() - out.min())
+        res = verify_refine_input_crown(
+            Star.from_bounds(-np.ones(5), np.ones(5)), net,
+            LinearSpec(G=np.array([[1.0]]), g=np.array([limit])),
+            node_budget=2000)
+        assert res.status == Status.UNSAT
+
     def test_unsat_is_backed_by_proved_boxes_that_tile_the_input_box(
             self, monkeypatch):
         """Safe by a small margin: the exact minimum of y0 + 1.5 y1 over the

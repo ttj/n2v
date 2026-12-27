@@ -126,6 +126,7 @@ def verify_refine_input_crown(
     G = np.asarray(spec.G, dtype=np.float64)
     g = np.asarray(spec.g, dtype=np.float64).flatten()
     lb0, ub0 = input_star._stored_estimate()
+    full = np.where(ub0 > lb0, ub0 - lb0, 1.0)   # widths of the input set
 
     # SAT candidates. The search box is the input star's OUTWARD interval (a
     # sound cover for pruning), so its vertices can sit a few ulps outside
@@ -217,7 +218,12 @@ def verify_refine_input_crown(
                     return RefineResult(Status.SAT, nodes, max_depth,
                                         counterexample_x=x)
 
-            # vectorized bisection of every undecided box on its smear dim
+            # Bisect every undecided box along one input. The effect of an input
+            # on the bound (its smear) alone is a poor guide: the bound can
+            # depend most on an input that is already thin while a wide one
+            # keeps the ReLUs undecided, and the search then halves the thin
+            # ones without end. The width left, relative to the input set,
+            # lets an input that was split often step back.
             lb_u, ub_u = LB[undecided], UB[undecided]
             width = ub_u - lb_u
             eligible = width > min_width
@@ -226,8 +232,8 @@ def verify_refine_input_crown(
                 inconclusive = True          # sliver boxes: stay sound
             if splittable.any():
                 lb_s, ub_s = lb_u[splittable], ub_u[splittable]
-                d = np.where(eligible[splittable], smear[undecided][splittable],
-                             -np.inf).argmax(axis=1)
+                score = smear[undecided][splittable] * (width[splittable] / full)
+                d = np.where(eligible[splittable], score, -np.inf).argmax(axis=1)
                 rows = np.arange(d.size)
                 mid = 0.5 * (lb_s[rows, d] + ub_s[rows, d])
                 ub_a = ub_s.copy(); ub_a[rows, d] = mid
