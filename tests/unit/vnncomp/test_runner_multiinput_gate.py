@@ -154,9 +154,13 @@ def _spec_v2(path, in_dims, out_dims, asserts):
 
 def _config(monkeypatch, reach=(("approx", {}),), n_rand=100,
             method="random"):
+    """The settings of a run. The input splits, which would decide these small
+    networks before a reach method runs, are off
+    (test_runner_input_splits.py has their tests)."""
     monkeypatch.setattr(R, "get_config", lambda *a, **k: {
         "reach_methods": list(reach), "n_rand": n_rand,
         "falsify_method": method, "falsify_kwargs": {}})
+    monkeypatch.setattr(R, "linear_relu_chain", lambda *a: None)
 
 
 @pytest.fixture

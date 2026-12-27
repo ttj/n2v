@@ -15,9 +15,9 @@ For `sat` the counterexample follows on the next lines. With
 `--log FILE` the record of the run is written to `FILE` as JSON: the
 result, the stage that decided it and one row per stage that ran. The runner
 self-enforces ``TIMEOUT`` (the harness applies its own hard kill at
-TIMEOUT+60). The strategy mirrors the 2025 runner: falsification first,
-then the per-benchmark reachability methods, short-circuiting on the
-first definitive result.
+TIMEOUT+60). The strategy: falsification first, then splits of the input box
+for a chain of Linear and ReLU layers, then the per-benchmark reachability
+methods, short-circuiting on the first definitive result.
 
 The ONNX argument is normally a single path. For the two-network
 relational benchmarks (monotonic_acasxu, isomorphic_acasxu) the harness
@@ -38,8 +38,10 @@ import ast
 import functools
 import glob
 import gzip
+import itertools
 import json
 import logging
+import math
 import multiprocessing
 import os
 import re
@@ -67,6 +69,8 @@ from n2v.utils.falsify import FalsifyConfig  # noqa: E402
 from n2v.utils.verify_specification import verify_specification  # noqa: E402
 from n2v.utils.model_loader import load_onnx  # noqa: E402
 from n2v.utils.onnx_validate import check_witness, make_onnx_forward  # noqa: E402
+from n2v.refine import LinearSpec, Status, verify_refine_input_crown  # noqa: E402
+from n2v.refine.chain import linear_relu_chain  # noqa: E402
 from n2v.specs import in_unsafe_region, unsafe_groups  # noqa: E402
 from n2v.sets import Star  # noqa: E402
 from n2v.sets.image_star import ImageStar  # noqa: E402
@@ -106,10 +110,14 @@ def _on_alarm(signum, frame):
 def _arm_timeout(timeout):
     """Self-enforce TIMEOUT via SIGALRM where available (POSIX competition host).
     On platforms without setitimer/SIGALRM (e.g. Windows, for local testing) this
-    is a no-op and we rely on the harness's hard kill at TIMEOUT+60."""
+    is a no-op and we rely on the harness's hard kill at TIMEOUT+60.
+
+    The alarm repeats every second until it is disarmed. One alarm can be
+    lost: Python drops an exception that is raised in a hook of a fork, and
+    the exact reach forks its workers all the time."""
     if hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"):
         signal.signal(signal.SIGALRM, _on_alarm)
-        signal.setitimer(signal.ITIMER_REAL, max(1.0, timeout))
+        signal.setitimer(signal.ITIMER_REAL, max(1.0, timeout), 1.0)
 
 
 def _disarm_timeout():
@@ -440,6 +448,66 @@ def _reach_options(method, kwargs):
     return options
 
 
+# The share of the time left that the input splits may use, up to the given
+# number of inputs. With many inputs a split of one of them changes little, and
+# the first bounds decide or nothing does.
+_SPLIT_SHARE = ((50, 0.5), (float("inf"), 0.1))
+_SPLIT_SECONDS_WITHOUT_ALARM = 60.0
+# The parts of the box that are bounded at once, and the memory their largest
+# coefficient array may take.
+_SPLIT_WAVE = 1024
+_SPLIT_WAVE_BYTES = 2**29
+# The conditions on the output that share one tree of parts.
+_SPLIT_CHOICES = 256
+
+
+def _split_seconds(n_inputs):
+    """The seconds for the input splits of one instance."""
+    left = signal.getitimer(signal.ITIMER_REAL)[0] if hasattr(signal, "getitimer") else 0.0
+    share = next(share for most, share in _SPLIT_SHARE if n_inputs <= most)
+    return share * left if left > 0.0 else _SPLIT_SECONDS_WITHOUT_ALARM
+
+
+def _split_wave(chain, conditions=0):
+    """The number of parts of the box to bound at once. The bounds of one
+    part hold a matrix from the widest layer, or from the conditions on the
+    output, to the widest layer or the input."""
+    widths = [layer.weight.shape for layer in chain if isinstance(layer, torch.nn.Linear)]
+    widest = max(rows for rows, _ in widths)
+    entries = max(widest, conditions) * max(widest, widths[0][1])
+    return max(1, min(_SPLIT_WAVE, _SPLIT_WAVE_BYTES // (8 * entries)))
+
+
+def _split_inputs(chain, lb, ub, groups, seconds):
+    """Decide one region by splits of its box, with linear bounds of the
+    network on each part (`verify_refine_input_crown`).
+
+    An unsafe output lies in one HalfSpace of every group. So the region is
+    safe when no choice of one HalfSpace per group has an output in all of
+    them. Up to _SPLIT_CHOICES choices share one tree of parts, and each
+    such batch gets an equal share of the time that is left. Returns
+    ('UNSAT', None), ('SAT', x) with a candidate that is still to be
+    replayed, or ('UNKNOWN', None).
+    """
+    end = time.monotonic() + seconds
+    box, proved = create_input_set(lb, ub, (np.size(lb),)), True
+    choices = itertools.product(*groups)
+    left = math.ceil(math.prod(len(group) for group in groups) / _SPLIT_CHOICES)
+    while batch := list(itertools.islice(choices, _SPLIT_CHOICES)):
+        specs = [LinearSpec(np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen]))
+                 for chosen in batch]
+        result = verify_refine_input_crown(
+            box, chain, specs, time_budget=max(0.0, end - time.monotonic()) / left,
+            wave=_split_wave(chain, sum(spec.g.size for spec in specs)))
+        if result.status is Status.SAT:
+            return "SAT", np.asarray(result.counterexample_x, dtype=np.float64).reshape(-1)
+        proved &= result.status is Status.UNSAT
+        left -= 1
+        if not proved and time.monotonic() > end:
+            break
+    return ("UNSAT" if proved else "UNKNOWN"), None
+
+
 @_restores_global_config
 def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     t0 = time.time()
@@ -566,7 +634,42 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         + (f", {rejected} rejected by the replay" if rejected else "")
         + (f", the search raised in {failed}" if failed else "")))
 
-    # Stage 2: reachability methods, in configured order; each pair is
+    # Stage 2: splits of the input box, for a chain of Linear and ReLU layers.
+    # Linear bounds of thousands of parts cost less than the LPs of one star,
+    # so this runs before the reach methods.
+    chain = linear_relu_chain(model, [max(d, 1) for d in raw_dims]) if pairs else None
+    if chain is not None:
+        began, open_regions = time.time(), 0
+        end = time.monotonic() + _split_seconds(chain[0].in_features)
+        for index, pair in enumerate(pairs):
+            # Each region gets an equal share of the time that is left, and an
+            # undecided one does not end the loop: a later one can hold the
+            # counterexample.
+            seconds = (end - time.monotonic()) / (len(pairs) - index)
+            try:
+                outcome, x = _split_inputs(
+                    chain, *_proof_box(pair["lb"], pair["ub"], input_type),
+                    unsafe_groups(pair["prop"]), seconds)
+                if outcome == "SAT":
+                    checked = _replayed_witness(
+                        make_onnx_forward(onnx_path), prop,
+                        unsafe_groups(pair["prop"]), x, pair["lb"], pair["ub"])
+                    if checked is not None:
+                        stages.append(_stage("input splits", "SAT", began,
+                                             f"a counterexample in region {index}"))
+                        return _answer(RESULT_SAT, t0, stages, format_counterexample(
+                            checked[0], checked[1], vnnlib_path))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("error in the input splits: %s", e)
+                outcome = "error"
+            open_regions += outcome != "UNSAT"
+        if not open_regions:
+            stages.append(_stage("input splits", "UNSAT", began, f"every region proved ({len(pairs)})"))
+            return _answer(RESULT_UNSAT, t0, stages)
+        stages.append(_stage("input splits", "UNKNOWN", began,
+                             f"{open_regions} of {len(pairs)} regions not proved"))
+
+    # Stage 3: reachability methods, in configured order; each pair is
     # verified against its own prop, UNSAT only if every pair is disjoint.
     # The input set of a pair is its proof box (_proof_box).
     net = NeuralNetwork(model)
@@ -981,6 +1084,9 @@ def _decided_in_time(work, timeout, what):
         finally:
             _disarm_timeout()
     except _Timeout:
+        # An alarm that came during the disarming above left the timer on.
+        # The next one is a second away.
+        _disarm_timeout()
         result = {"result": RESULT_TIMEOUT, "counterexample": None,
                   "reason": "the time limit ended the run"}
     except Exception as e:  # noqa: BLE001
@@ -1062,5 +1168,16 @@ def main():
     return 0
 
 
+def _leave(code):
+    """End the process now, with its workers. A normal exit waits until every
+    LP worker has finished the task it holds, which after a timeout can take
+    longer than the instance had."""
+    for worker in multiprocessing.active_children():
+        worker.kill()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    _leave(main())
