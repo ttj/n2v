@@ -39,6 +39,23 @@ from n2v.refine.witness import clip_to_raw_box
 logger = logging.getLogger(__name__)
 
 
+def _split_dimension(smear, width, eligible):
+    """The input to halve in every box: the one with the largest effect on
+    the bound, |coefficient| times width, among the eligible ones.
+
+    No coefficient counts as less than 1 % of the largest one. Without this
+    floor (alpha-beta-CROWN has an absolute one) the search can halve thin
+    inputs without end, while a wide input with a small coefficient keeps the
+    ReLUs undecided. Without any usable coefficient the widest input is halved.
+    The choice decides how fast the search is, never whether it is sound.
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        slope = smear / width
+    slope = np.where(np.isfinite(slope), slope, 0.0)
+    floor = np.maximum(0.01 * slope.max(axis=1, keepdims=True), 1e-300)
+    return np.where(eligible, np.maximum(slope, floor) * width, -np.inf).argmax(axis=1)
+
+
 def verify_refine_input_crown(
     input_star: Star,
     model,
@@ -234,7 +251,7 @@ def verify_refine_input_crown(
                     return RefineResult(Status.SAT, nodes, max_depth,
                                         counterexample_x=x)
 
-            # vectorized bisection of every undecided box on its smear dim
+            # vectorized bisection of every undecided box along one input
             lb_u, ub_u = LB[undecided], UB[undecided]
             width = ub_u - lb_u
             eligible = width > min_width
@@ -243,8 +260,7 @@ def verify_refine_input_crown(
                 inconclusive = True          # sliver boxes: stay sound
             if splittable.any():
                 lb_s, ub_s = lb_u[splittable], ub_u[splittable]
-                d = np.where(eligible[splittable], smear[undecided][splittable],
-                             -np.inf).argmax(axis=1)
+                d = _split_dimension(smear[undecided][splittable], width[splittable], eligible[splittable])
                 rows = np.arange(d.size)
                 mid = 0.5 * (lb_s[rows, d] + ub_s[rows, d])
                 ub_a = ub_s.copy(); ub_a[rows, d] = mid
