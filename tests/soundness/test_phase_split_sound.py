@@ -133,6 +133,20 @@ def test_an_unreachable_region_is_noticed_by_the_triangles():
     assert phase_split._Program(star, crossing, LinearSpec(spec.G, low - 1.0)).tighten(np.inf)
 
 
+@pytest.mark.parametrize("end, fixed", [(-0.03, [0, 0]), (0.0, None), (0.03, [1, -1])])
+def test_a_phase_is_fixed_only_when_the_region_leaves_one(end, fixed):
+    """The output is x = relu(x) - relu(-x), and x >= end is unsafe."""
+    net = _abs_net()
+    with torch.no_grad():
+        net[2].weight.copy_(torch.tensor([[1.0, -1.0]]))
+    star, crossing = phase_split._relaxed(_box([-1.0], [1.0]), phase_split.extract_layers(net), 10)
+    program = phase_split._Program(star, crossing, LinearSpec(np.array([[-1.0]]), np.array([-end])))
+    for _ in range(60):
+        assert not program.tighten(np.inf)
+    assert program.low[0] <= max(end, 0.0) and program.low[0] > end - 0.01 and program.high[0] >= 1.0
+    assert fixed is None or program.fixed.tolist() == fixed
+
+
 def test_no_time_leaves_the_triangles_as_they_are():
     net, box, spec = _hard()
     program = phase_split._Program(*phase_split._relaxed(box, phase_split.extract_layers(net), 100), spec)
