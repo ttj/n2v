@@ -259,3 +259,20 @@ def test_a_float32_model_is_refused():
     net, box, spec = _hard()
     with pytest.raises(TypeError):
         verify_refine_phases(box, net.float(), spec)
+
+
+def test_an_edge_that_rounding_misses_is_searched_from_the_inside(monkeypatch):
+    """The solver ends on the edge of the region. When its point misses the
+    region by rounding, the point deepest inside decides."""
+    box, spec = _box([-1.0], [1.0]), LinearSpec(np.array([[1.0]]), np.array([0.4]))
+    basic, tried = phase_split.is_true_counterexample, []
+
+    def strict(a, star, model, region):
+        tried.append(float(a[0]))
+        return basic(a, star, model, region) if abs(a[0]) < 0.2 else (False, None, None)
+    monkeypatch.setattr(phase_split, "is_true_counterexample", strict)
+    monkeypatch.setattr(phase_split._Program, "node", lambda self, phases, seconds: (False, np.array([0.4, 0.4, 0.0])))
+    result = verify_refine_phases(box, _abs_net(), spec)
+    assert result.status is Status.SAT and tried[0] == 0.4 and abs(tried[-1]) < 0.2
+    monkeypatch.setattr(phase_split, "is_true_counterexample", lambda *a: (False, None, None))
+    assert verify_refine_phases(box, _abs_net(), spec).status is Status.UNKNOWN

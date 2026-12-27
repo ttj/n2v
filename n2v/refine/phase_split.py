@@ -19,8 +19,8 @@ rounding radius, which is part of the rows of the unsafe region
 for the points of the unsafe region, and only these matter. The solver only
 proposes: a node is closed, and a triangle drawn, by ``ns_bound``, a bound on
 the original arrays that holds for any multipliers and includes its own
-rounding. A counterexample is a point of the
-input set whose output, computed by the model, lies in the region.
+rounding. A counterexample is a point of the input set whose output, computed
+by the model, lies in the region.
 """
 
 from __future__ import annotations
@@ -35,10 +35,10 @@ from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.refine.bab import _eval_mode_model, _finite_input_star, _require_float64_model
 from n2v.refine.reach_relaxed import LinearLayer, ReluLayer, extract_layers
 from n2v.refine.types import LinearSpec, RefineResult, Status
-from n2v.refine.witness import is_true_counterexample
+from n2v.refine.witness import is_true_counterexample, violation_lp
 from n2v.sets.star import Star
 from n2v.utils import lpsolver as lp
-from n2v.utils.lpsolver import _farkas_certified_empty
+from n2v.utils.lpsolver import LPFailure, _farkas_certified_empty
 from n2v.utils.ns_certificate import _add_dir, ns_bound, outward_interval_slack, require_gradual_underflow
 
 _OFF, _ON = -1, 1
@@ -141,8 +141,8 @@ class _Program:
 
     def _load(self) -> None:
         """Write the rows for the present ends of z, and give them to the
-        solver. A neuron has three: 0 <= y - z <= -low, which holds for
-        y = relu(z) and z >= low, and the face y <= a (z - low)."""
+        solver. An open neuron has three: 0 <= y - z <= -low, which holds
+        for y = relu(z) and z >= low, and the face y <= a (z - low)."""
         c, m = self.crossing, self.columns.size
         # The face as in the ReLU rule of a star: the slope is raised over its
         # rounding, and the slack covers the rounding of the row.
@@ -154,7 +154,8 @@ class _Program:
                                                              self.lower, self.upper)
         faces[np.arange(some.size), self.columns[some]] += 1.0
         self.A = np.vstack([self._always[0], faces, self.on, -self.on])
-        self.b = np.concatenate([self._always[1], ends, _add_dir(c.center, -self.low, 1.0), -c.center])
+        self.b = np.concatenate([self._always[1], ends, _add_dir(c.center, -np.minimum(self.low, 0.0), 1.0),
+                                 -c.center])
         self.rows = np.arange(self.b.size - 2 * m, self.b.size - m, dtype=np.int32)
         self.solver = self._solver(self.A, self.b, self.upper, self.cost)
 
@@ -236,7 +237,7 @@ class _Program:
 
 
 def verify_refine_phases(input_star: Star, model, spec: Union[LinearSpec, Sequence[LinearSpec]], *,
-                         time_budget: Optional[float] = None, node_budget: int = 30_000,
+                         time_budget: Optional[float] = None, node_budget: int = 1_000_000,
                          max_crossing: int = 1000) -> RefineResult:
     """Decide a small Linear and ReLU network by splits of its ReLU phases.
 
@@ -248,7 +249,7 @@ def verify_refine_phases(input_star: Star, model, spec: Union[LinearSpec, Sequen
             own tree and an equal share of the time that is left.
         time_budget: Seconds, or None. Checked before every node, and one LP
             stops when the time is up.
-        node_budget: The largest number of LPs.
+        node_budget: The largest number of nodes.
         max_crossing: With more crossing neurons in the first relaxation the
             answer is UNKNOWN, because the program would be too large.
 
@@ -283,6 +284,23 @@ def verify_refine_phases(input_star: Star, model, spec: Union[LinearSpec, Sequen
     return RefineResult(Status.UNSAT if proved else Status.UNKNOWN, nodes, depth)
 
 
+def _deepest(star: Star, program: _Program, phases: np.ndarray, spec: LinearSpec, input_star: Star,
+             model) -> Optional[np.ndarray]:
+    """The point of the node that lies deepest in the region, if it is a
+    counterexample."""
+    upper, b = program.limits(phases)
+    try:
+        found = violation_lp(Star(star.V, program.A, b[:, None], program.lower, upper), spec, include_Cd=True)
+    except LPFailure:
+        return None
+    if found is None:
+        return None
+    k = input_star.num_generators
+    unsafe, point, _ = is_true_counterexample(np.clip(found[0][:k], program.lower[:k], upper[:k]), input_star, model,
+                                              spec)
+    return point if unsafe else None
+
+
 def _search(relaxed: Tuple[Star, _Crossing], input_star: Star, model, spec: LinearSpec, end: float,
             node_budget: int) -> RefineResult:
     """The tree of one region, depth first."""
@@ -314,7 +332,10 @@ def _search(relaxed: Tuple[Star, _Crossing], input_star: Star, model, spec: Line
             return RefineResult(Status.SAT, nodes, depth, counterexample_x=point)
         choice = program.split(phases, x)
         if choice is None:
-            return RefineResult(Status.UNKNOWN, nodes, depth)
+            # The program is exact at x, but x lies on the edge of the region
+            # and misses it by rounding. The point deepest inside may not.
+            point = _deepest(relaxed[0], program, phases, spec, input_star, model)
+            return RefineResult(Status.UNKNOWN if point is None else Status.SAT, nodes, depth, counterexample_x=point)
         neuron, there = choice
         for phase in (-there, there):       # the phase at the point comes first: a counterexample is likely near it
             child = phases.copy()
