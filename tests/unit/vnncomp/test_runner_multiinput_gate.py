@@ -1126,3 +1126,34 @@ def test_a_vit_gradient_search_that_fails_leaves_the_uniform_samples(
     assert np.all(x >= lb) and np.all(x <= ub)
     replay = _replay(onnx_p, x, (1, 3, 32, 32))
     assert y == replay.tolist() and replay[0] >= t
+
+
+def test_a_rebuilt_vit_goes_to_the_engine_with_splits(monkeypatch):
+    """The runner hands a rebuilt ViT to ``n2v.nn.vit_bounds.Search``, with the proof box and all rows of a group, and
+    says unsat only on its proof. A model that the engine does not cover keeps the older bounds."""
+    from n2v.nn import vit_bounds
+    from n2v.nn.vit_crown import load_vit_onnx
+    from n2v.sets import HalfSpace
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    path = os.path.join(root, "benchmarks", "vit_vnncomp2023", "onnx", "pgd_2_3_16.onnx")
+    x = np.random.default_rng(0).standard_normal(3072)
+    y = load_vit_onnx(path)(torch.tensor(x).reshape(1, 3, 32, 32)).detach().numpy().ravel()
+    best, others = int(y.argmax()), [k for k in range(10) if k != int(y.argmax())]
+    G = np.zeros((9, 10))
+    G[:, best] = 1
+    G[range(9), others] = -1
+    calls, prove = [], vit_bounds.Search.prove
+    monkeypatch.setattr(vit_bounds.Search, "prove",
+                        lambda self, *a, **k: calls.append(a) or prove(self, *a, **{**k, "seconds": 0}))
+
+    def answer(shift):
+        prop = [HalfSpace(row[None], np.array([[shift]])) for row in G]
+        pair = {"lb": x - 1e-4, "ub": x + 1e-4, "prop": prop}
+        return R.verify_vit_instance(path, {"pairs": [pair]}, (1, 3, 32, 32), "vit_2023", 0.0)["result"]
+    margin = float((y[best] - y[others]).min())
+    assert answer(0.0) == R.RESULT_UNSAT
+    lb, ub, rows, g = calls[0]
+    assert np.array_equal(lb, (x - 1e-4).astype(np.float32).astype(float)) and np.array_equal(rows, G) and len(g) == 9
+    assert np.array_equal(ub, (x + 1e-4).astype(np.float32).astype(float))
+    assert answer(margin * 0.9999) != R.RESULT_UNSAT
+    assert R._vit_search(object()) is None
