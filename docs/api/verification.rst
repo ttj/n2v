@@ -9,6 +9,11 @@ The verdict on a property: a run of methods in order, the search for a counterex
 
 .. autofunction:: n2v.verify_samples
 
+.. autofunction:: n2v.unsafe_share
+
+.. autoclass:: n2v.UnsafeShare
+   :members:
+
 .. autoclass:: n2v.FalsifyConfig
    :members:
    :no-show-inheritance:

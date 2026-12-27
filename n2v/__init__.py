@@ -18,6 +18,7 @@ from n2v.specs import InputRegion, Spec
 from n2v.utils.falsify import FalsifyConfig
 from n2v.utils.load_vnnlib import load_vnnlib
 from n2v._api.support import check_support
+from n2v._api.unsafe_share import UnsafeShare, unsafe_share
 from n2v._api.verify import falsify, verify
 from n2v._api.verify_samples import verify_samples
 from n2v.probabilistic import (
@@ -52,6 +53,8 @@ __all__ = [
     "verify",
     "falsify",
     "verify_samples",
+    "unsafe_share",
+    "UnsafeShare",
     "check_support",
     "load_vnnlib",
     "Spec",
