@@ -28,7 +28,8 @@ from typing import List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from n2v.nn.layer_ops.relu_reach import _relu_single_star_approx
+from n2v.nn.layer_ops.relu_reach import relu_star_approx
+from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.refine.bab import _eval_mode_model, _finite_input_star, _require_float64_model
 from n2v.refine.reach_relaxed import LinearLayer, ReluLayer, extract_layers
 from n2v.refine.types import LinearSpec, RefineResult, Status
@@ -68,7 +69,7 @@ def _relaxed(input_star: Star, layers, most: int) -> Optional[Tuple[Star, _Cross
         if count > most:
             return None
         center, generators = star.V[cross, 0], star.V[cross, 1:]
-        star = _relu_single_star_approx(star)
+        [star] = relu_star_approx(None, [star], NodeInputs(), RuleOptions())
         # The rows below rely on one new variable per crossing neuron.
         if star.num_generators != k + m or not np.array_equal(star.V[cross, 1:], np.eye(m, k + m, k=k)):
             return None
