@@ -318,9 +318,10 @@ def test_a_softmax_of_two_classes_whose_probability_crosses_one_half(half):
 def test_the_lines_around_the_inverse_root_touch_the_graph():
     """The chord of 1 / sqrt(x) on [l, u] lies above the graph, and the lower
     line has to stay below it at the point where the graph has the slope of
-    the chord, which is no knot of the lines."""
+    the chord, which is no knot of the lines. On the widest ranges the curvature
+    at the two ends of a step differs so much that the wrong end is noticed."""
     l = np.array([1e-6, 0.3, 1.0, 5.0, 1e4])
-    for u in (l * (1 + 2.0 ** -20), 1.5 * l, 100.0 * l):
+    for u in (l * (1 + 2.0 ** -20), 1.5 * l, 100.0 * l, 1e9 * l):
         lines = _INVERSE_ROOT.lines(l, u)
         (slope, below, _), (_, above, _) = lines.lower[0], lines.upper[0]
         for k in range(l.size):
