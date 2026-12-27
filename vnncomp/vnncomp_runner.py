@@ -15,9 +15,12 @@ For `sat` the counterexample follows on the next lines. With
 `--log FILE` the record of the run is written to `FILE` as JSON: the
 result, the stage that decided it and one row per stage that ran. The runner
 self-enforces ``TIMEOUT`` (the harness applies its own hard kill at
-TIMEOUT+60). The strategy: falsification first, then splits of the input box
+TIMEOUT+60). The strategy: falsification first (for a network with signs or
+8-bit rounding by gradients with replaced slopes), then all cases of inputs
+that the network reads only as whole numbers, then splits of the input box
 for a chain of Linear and ReLU layers, then the per-benchmark reachability
-methods, short-circuiting on the first definitive result.
+methods, short-circuiting on the first definitive result. For a network with
+several input tensors there is only the search.
 
 The ONNX argument is normally a single path. For the two-network
 relational benchmarks (monotonic_acasxu, isomorphic_acasxu) the harness
@@ -53,6 +56,7 @@ import tempfile
 import time
 
 import numpy as np
+import onnx
 import torch
 
 logger = logging.getLogger("vnncomp_runner")
@@ -70,9 +74,10 @@ from n2v.utils.falsify import FalsifyConfig  # noqa: E402
 from n2v.utils.verify_specification import verify_specification  # noqa: E402
 from n2v.utils.model_loader import load_onnx  # noqa: E402
 from n2v.utils.onnx_validate import check_witness, make_onnx_forward  # noqa: E402
+from n2v.utils.dequantized import without_rounding  # noqa: E402
 from n2v.utils.whole_inputs import reads_only_whole_part, whole_values  # noqa: E402
 from n2v.refine import LinearSpec, Status, verify_refine_input_crown  # noqa: E402
-from n2v.nn.relational import _coupling_holds  # noqa: E402
+from n2v.nn.relational import coupling_holds  # noqa: E402
 from n2v.refine.chain import linear_relu_chain  # noqa: E402
 from n2v.refine.pair import box_of_equal_inputs, coupled_chain  # noqa: E402
 from n2v.specs import in_unsafe_region, unsafe_groups  # noqa: E402
@@ -523,11 +528,108 @@ def _whole_cases(model, onnx_path, raw_dims, input_type, prop, pairs):
             with torch.no_grad():
                 again = exact(torch.tensor(x).reshape([max(d, 1) for d in raw_dims])).numpy()
             other, _ = _distance_from(groups, again)
-            unclear += not min(distance, other) > _WHOLE_DISTANCE * size
+            finite = np.isfinite(y).all() and np.isfinite(again).all()
+            unclear += not (finite and distance > _WHOLE_DISTANCE * size and other > _WHOLE_DISTANCE * size)
     note = f"{cases} cases of whole-number inputs"
     if unclear:
         return "UNKNOWN", None, f"{unclear} of {note} are not clear"
     return "UNSAT", None, f"all {note} are safe"
+
+
+# The share of the time left for a search with replaced slopes, its steps, and
+# the points it starts from.
+_SLOPE_SHARE, _SLOPE_STEPS, _SLOPE_STARTS = 0.5, 30, 50
+
+
+class _SmoothSign(torch.autograd.Function):
+    """The sign with the slope of a smooth step that is as wide as the numbers
+    of the tensor are large. The sign itself has the slope 0."""
+
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return torch.sign(x)
+
+    @staticmethod
+    def backward(ctx, slope):
+        x, = ctx.saved_tensors
+        width = x.abs().mean() + 1e-9
+        return slope / (1 + (x / width) ** 2) / width
+
+
+class _SignWithSlope(torch.nn.Module):
+    def forward(self, x):
+        return _SmoothSign.apply(x)
+
+
+def _operators(path):
+    return {node.op_type for node in onnx.load(path, load_external_data=False).graph.node}
+
+
+def _gradient_model(path, compares_outputs):
+    """A model of the file with slopes where the file has steps: a quantized
+    network without its rounding (`without_rounding`), and `_SmoothSign` for
+    each Sign. A property that only compares outputs reads the values before a
+    last Softmax, which has nearly no slope for a sure classifier."""
+    if "QuantizeLinear" in _operators(path):
+        with tempfile.TemporaryDirectory() as folder:
+            plain = os.path.join(folder, "network.onnx")
+            onnx.save(without_rounding(path), plain)
+            model = load_onnx(plain, check_onnxruntime=False)
+    else:
+        model = load_onnx(path)
+    modules = list(model.named_modules())
+    for name, module in modules:
+        if getattr(module, "function", None) is torch.sign:
+            model.set_submodule(name, _SignWithSlope())
+    if compares_outputs and isinstance(modules[-1][1], torch.nn.Softmax):
+        model.set_submodule(modules[-1][0], torch.nn.Identity())
+    return model
+
+
+def _search_with_slopes(onnx_path, prop, pairs):
+    """A counterexample (x, y) of a network with several inputs or with steps
+    that have no slope, by gradient steps of `_gradient_model` from the middle
+    and from random points of each region, or None. The file itself decides on
+    each point, in ONNX Runtime. The outputs of a quantized network can depend
+    on the processor (`make_onnx_forward`), so there the point also has to be a
+    counterexample without the optimization of the graph."""
+    left = signal.getitimer(signal.ITIMER_REAL)[0] if hasattr(signal, "getitimer") else 0.0
+    end = time.monotonic() + (_SLOPE_SHARE * left if left > 0.0 else 60.0)
+    forward = make_onnx_forward(onnx_path)
+    shapes = forward.input_shapes
+    plain = make_onnx_forward(onnx_path, optimized=False) if "QuantizeLinear" in _operators(onnx_path) else None
+    ends = np.cumsum([0] + [math.prod(shape) for shape in shapes])
+    declared = prop.get("input_tensors")
+    if len(shapes) > 1 and [tuple(t["shape"]) for t in declared or []] != shapes:
+        return None
+    if any(np.size(pair["lb"]) != ends[-1] for pair in pairs):
+        return None
+    rng, model = np.random.default_rng(0), None
+    regions = [(np.ravel(pair["lb"]), np.ravel(pair["ub"]), unsafe_groups(pair["prop"])) for pair in pairs]
+    compares = all(not np.any(part.g) for _, _, groups in regions for group in groups for part in group)
+    for start, (lb, ub, groups) in itertools.product(range(_SLOPE_STARTS), regions):
+        rows = [[(torch.tensor(part.G), torch.tensor(part.g).reshape(-1)) for part in group] for group in groups]
+        x = (lb + ub) / 2 if start == 0 else lb + (ub - lb) * rng.random(lb.size)
+        for step in range(_SLOPE_STEPS):
+            # A strict comparison needs a point inside, so the check decides also at distance 0.
+            if _distance_from(groups, forward(x.astype(forward.input_type)))[0] <= 0:
+                checked = _replayed_witness(forward, prop, groups, x, lb, ub)
+                if checked is not None and (
+                        plain is None or _replayed_witness(plain, prop, groups, x, lb, ub) is not None):
+                    return checked
+            if time.monotonic() > end:
+                return None
+            model = model or _gradient_model(onnx_path, compares)
+            z = torch.tensor(x, dtype=torch.float32, requires_grad=True)
+            y = model(*(z[a:b].reshape(shape) for shape, a, b in zip(shapes, ends[:-1], ends[1:])))
+            y = torch.cat([part.reshape(-1) for part in (y if isinstance(y, (tuple, list)) else [y])]).double()
+            outside = torch.stack([torch.stack([(G @ y - g).max() for G, g in group]).min() for group in rows]).max()
+            slope, = torch.autograd.grad(outside, z)
+            # The first step from the middle ends in a corner of the box.
+            width = 0.5 if start == step == 0 else 0.4 * 0.9 ** step
+            x = np.clip(x - width * (ub - lb) * np.sign(slope.numpy()), lb, ub)
+    return None
 
 
 def _split_seconds(n_inputs):
@@ -605,9 +707,20 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         logger.info("multi-input/multimodal spec (%d input tensors): sound reach "
                     "over the joint input is intractable; conceding unknown",
                     len(prop["input_tensors"]))
+        began, checked, note = time.time(), None, "no counterexample"
+        if prop.get("pairs"):
+            try:
+                checked = _search_with_slopes(onnx_path, prop, prop["pairs"])
+            except Exception as e:  # noqa: BLE001
+                note = f"{type(e).__name__}: {e}"
+                logger.warning("error in the search over several inputs: %s", e)
+        stages.append(_stage("falsify", "UNKNOWN" if checked is None else "SAT", began,
+                             note if checked is None else "a counterexample"))
+        if checked is not None:
+            return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
         return _answer(RESULT_UNKNOWN, t0, stages,
-                       reason=f"{len(prop['input_tensors'])} input tensors, and an input "
-                              f"set is built over one")
+                       reason=f"{note}, and an input set is built over one tensor, not over "
+                              f"{len(prop['input_tensors'])}")
 
     # ViT (transformer self-attention): onnx2torch cannot ingest the exported
     # graph (Slice v1 + per-token BatchNorm), and a star+LP attention reach does
@@ -645,6 +758,18 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     workers = _resolve_workers(workers)
     n2v.set_parallel(True, n_workers=workers)
     n2v.set_lp_solver("highs")
+
+    # The slopes of a Sign and of a rounding are 0, so the falsifier sees none.
+    # This search also needs less memory, and comes first.
+    if pairs and _operators(onnx_path) & {"Sign", "QuantizeLinear"}:
+        began, checked = time.time(), None
+        try:
+            checked = _search_with_slopes(onnx_path, prop, pairs)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("error in the search with replaced slopes: %s", e)
+        stages.append(_stage("falsify", "UNKNOWN" if checked is None else "SAT", began, "with replaced slopes"))
+        if checked is not None:
+            return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
 
     # Stage 1: falsification (counterexample search) per pair. The sample
     # budget is shared across pairs so many-region specs (e.g. lindex_200
@@ -1132,7 +1257,7 @@ def _relational_witness(paths, spec, x, vnnlib_path):
     box = box_of_equal_inputs(spec["lb"], spec["ub"], spec.get("input_coupling"))
     checked = check_witness(forward, x, *box, unsafe_groups(spec["prop"]),
                             assertions=kept, input_type=input_type, box="input_type")
-    if checked is None or not _coupling_holds(spec.get("input_coupling"), checked[0].astype(input_type)):
+    if checked is None or not coupling_holds(spec.get("input_coupling"), checked[0].astype(input_type)):
         return None
     return format_counterexample(checked[0], checked[1], vnnlib_path)
 

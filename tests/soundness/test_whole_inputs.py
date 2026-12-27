@@ -6,6 +6,7 @@ import sys
 
 import numpy as np
 import pytest
+import torch
 from onnx import TensorProto, helper
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'vnncomp'))
@@ -64,6 +65,11 @@ def test_a_second_reader_of_the_same_input_is_seen(tmp_path):
     assert not reads_only_whole_part(path, np.eye(4, dtype=bool)[2])
 
 
+def test_an_input_that_is_an_output_is_not_whole(tmp_path):
+    path = _network(tmp_path, extra=[helper.make_node("Gather", ["X", "two"], ["Y"], axis=1)])
+    assert not reads_only_whole_part(path, np.eye(4, dtype=bool)[2])
+
+
 def test_a_cast_to_another_type_is_not_whole(tmp_path):
     assert not reads_only_whole_part(_network(tmp_path, cast=TensorProto.DOUBLE), np.eye(4, dtype=bool)[2])
 
@@ -96,6 +102,49 @@ def test_a_case_next_to_the_limit_stays_open(tmp_path, no_search):
     _, out = _decide(tmp_path, "(assert (<= Y_0 0.99999))")
     assert out["result"] == R.RESULT_UNKNOWN
     assert "1 of 21 cases" in out["stages"][-1]["note"]
+
+
+class _WithNaN(torch.nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x):
+        return self.model(x) * (np.nan if int(x.reshape(-1)[2]) == 5 else 1)
+
+
+@pytest.mark.parametrize("which", ["file", "model"])
+def test_a_case_without_a_number_stays_open(tmp_path, no_search, monkeypatch, which):
+    """The output for k = 5 is NaN, in ONNX Runtime or in the loaded model."""
+    if which == "file":
+        original = R.make_onnx_forward
+
+        def make(path):
+            forward = original(path)
+            return lambda x: forward(x) * (np.nan if int(np.ravel(x)[2]) == 5 else 1)
+        monkeypatch.setattr(R, "make_onnx_forward", make)
+    else:
+        load = R.load_onnx
+
+        def loaded(path, **options):
+            return _WithNaN(load(path, **options))
+        monkeypatch.setattr(R, "load_onnx", loaded)
+    _, out = _decide(tmp_path, "(assert (<= Y_0 0.5))")
+    assert out["result"] == R.RESULT_UNKNOWN
+    assert "3 of 21 cases" in out["stages"][-1]["note"]
+
+
+def test_the_file_and_the_model_both_have_to_be_clear(tmp_path, no_search, monkeypatch):
+    """ONNX Runtime gives 0.50001 for k = 5, just outside the unsafe set. The model gives 3."""
+    original = R.make_onnx_forward
+
+    def make(path):
+        forward = original(path)
+        return lambda x: np.full_like(forward(x), 0.50001) if int(np.ravel(x)[2]) == 5 else forward(x)
+    monkeypatch.setattr(R, "make_onnx_forward", make)
+    _, out = _decide(tmp_path, "(assert (<= Y_0 0.5))")
+    assert out["result"] == R.RESULT_UNKNOWN
+    assert "3 of 21 cases" in out["stages"][-1]["note"]
 
 
 def test_an_input_that_is_read_as_it_is_ends_the_stage(tmp_path, no_search):

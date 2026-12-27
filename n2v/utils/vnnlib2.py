@@ -752,6 +752,45 @@ def _has_arithmetic(text: str) -> bool:
     return _has_operator_token(text, "+-*/")
 
 
+# From this number on, asserts of two plain bounds on one input are read together.
+_PLAIN_BOUNDS_FROM = 10000
+_PLAIN_BOUNDS = re.compile(
+    r"\(assert \(and \(>= ([A-Za-z_][A-Za-z0-9_]*)\[([\d,]+)\] ([-+.\deE]+)\) "
+    r"\(<= \1\[\2\] ([-+.\deE]+)\)\)\)")
+
+
+def _take_plain_bounds(text: str):
+    """The text without its asserts `(and (>= X[i] low) (<= X[i] high))`, and
+    these as (names, indices, lows, highs). An input of a million entries has
+    a million of them, and one expression tree for each takes a minute."""
+    found = _PLAIN_BOUNDS.findall(text)
+    if len(found) < _PLAIN_BOUNDS_FROM:
+        return text, None
+    return _PLAIN_BOUNDS.sub("", text), tuple(zip(*found))
+
+
+def _plain_box(plain, names: _Names):
+    """The box that plain bounds state: (lb, ub) over all inputs."""
+    lb, ub = np.full(names.in_size, -np.inf), np.full(names.in_size, np.inf)
+    tensors = {tensor["name"]: (tensor["offset"], tensor["shape"]) for tensor in names.input_tensors}
+    given = np.array(plain[0])
+    for name in np.unique(given):
+        if name not in tensors:
+            raise VNNLibParseError(f"{str(name)!r} is no declared input")
+        first, shape = tensors[name]
+        rows = np.flatnonzero(given == name)
+        indices = [plain[1][row] for row in rows]
+        if any(index.count(",") != len(shape) - 1 for index in indices):
+            raise VNNLibParseError(f"an index of {str(name)!r} does not have {len(shape)} parts")
+        parts = np.fromstring(",".join(indices), dtype=np.int64, sep=",").reshape(len(rows), len(shape))
+        if np.any(parts >= np.array(shape)):
+            raise VNNLibParseError(f"an index of {str(name)!r} is out of its shape {shape}")
+        entries = first + np.ravel_multi_index(tuple(parts.T), shape)
+        for end, texts, tighter in ((lb, plain[2], np.maximum), (ub, plain[3], np.minimum)):
+            tighter.at(end, entries, np.array([_number(texts[row]) + 0.0 for row in rows]))
+    return lb, ub
+
+
 def _keep_assertions_for_sat_checks(result: Dict, text: str, formulas: List,
                                     names: _Names) -> None:
     """Attach `result['assertions']` when the stored rows can accept a point
@@ -765,7 +804,8 @@ def _keep_assertions_for_sat_checks(result: Dict, text: str, formulas: List,
 
     Without either, every comparison is between two names or a name and a
     number. Rounding is monotone, so a point on the stored row also passes
-    the checker's float32 comparison."""
+    the checker's float32 comparison. For the same reason the plain bounds
+    that `_take_plain_bounds` read are not kept."""
     if _has_strict_comparison(text) or _has_arithmetic(text):
         result["assertions"] = [_resolve_ast(f, names) for f in formulas]
 
@@ -774,16 +814,19 @@ def _keep_assertions_for_sat_checks(result: Dict, text: str, formulas: List,
 # A linear property of one network
 # ---------------------------------------------------------------------------
 
-def _lower_linear(text: str, formulas: List, names: _Names) -> Dict:
+def _lower_linear(text: str, formulas: List, names: _Names, box=None) -> Dict:
     """The pairs of a linear property: every input box with its unsafe set.
 
     Each assert is put in disjunctive normal form and classified by the
     names it mentions. Comparisons over one input are bounds of the box,
     comparisons over outputs are rows of the unsafe set. An assert with
     several alternatives over inputs gives one box per alternative, and
-    several such asserts give every combination."""
+    several such asserts give every combination. `box` holds bounds that were
+    read before."""
     base_lb = np.full(names.in_size, -np.inf, dtype=np.float64)
     base_ub = np.full(names.in_size, np.inf, dtype=np.float64)
+    if box is not None:
+        base_lb, base_ub = box
     rows: List[Row] = []            # the asserts over outputs with one alternative
     groups: List[List[HalfSpace]] = []   # an assert over outputs with several
     choices: List[List[Tuple[List[Bound], List[Row]]]] = []
@@ -1029,7 +1072,11 @@ def read_property(text: str) -> Dict:
     statement, comments left out. A statement the version does not have is
     refused."""
     text = _strip_comments(text)
+    whole = text
+    text, plain = _take_plain_bounds(text)
     spans = _statements(text)
+    if plain is not None and sum(head == "declare-network" for head, _, _ in spans) != 1:
+        text, plain, spans = whole, None, _statements(whole)
     if not spans:
         raise VNNLibParseError("the property text is empty")
     heads = {head for head, _, _ in spans}
@@ -1055,13 +1102,17 @@ def read_property(text: str) -> Dict:
         names = _constant_declarations(text, spans)
         formulas = _formulas(text, spans, translate=_V1_WORDS)
     try:
-        return _lower_linear(text, formulas, names)
+        return _lower_linear(text, formulas, names, plain and _plain_box(plain, names))
     except _OutsideLinear:
+        if plain is not None:
+            formulas = _formulas(whole, _statements(whole))
         return _load_nonlinear(formulas, names)
     except VNNLibParseError:
         # The linear form refuses the text. It is refused as a whole only
         # if no other assert puts it outside the linear form.
         if _outside_linear(formulas, names):
+            if plain is not None:
+                formulas = _formulas(whole, _statements(whole))
             return _load_nonlinear(formulas, names)
         raise
 
