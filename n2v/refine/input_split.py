@@ -44,9 +44,9 @@ def _split_dimension(smear, width, eligible):
     the bound, |coefficient| times width, among the eligible ones.
 
     No coefficient counts as less than 1 % of the largest one. Without this
-    floor (alpha-beta-CROWN has one as well) the search can halve thin inputs
-    without end, while a wide input with a small coefficient keeps the ReLUs
-    undecided. Without any usable coefficient the widest input is halved.
+    floor (alpha-beta-CROWN has an absolute one) the search can halve thin
+    inputs without end, while a wide input with a small coefficient keeps the
+    ReLUs undecided. Without any usable coefficient the widest input is halved.
     The choice decides how fast the search is, never whether it is sound.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
