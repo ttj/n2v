@@ -135,6 +135,8 @@ The documentation is a Sphinx site built from [docs/](docs/) (`pip install -r do
 
 `exact` refuses a network with a layer that has no exact rule and names the layer. `ReachConfig(layer_methods={...})` sets the method of single layers, and the result then says that it is an over-approximation. `n2v.check_support(model)` lists the rule of every layer without a run.
 
+`n2v.verify_samples` joins both kinds of guarantee: it runs `verify` on a random sample of inputs and bounds, with a chosen confidence, the share of all inputs that a change within a given set can break.
+
 The three probabilistic methods are also exposed as model-agnostic free functions (`n2v.conformal_reach`, `n2v.clopper_pearson_reach`, `n2v.flow_reach`) for callers with non-PyTorch models (TensorFlow / JAX / ONNX session / any callable).
 
 ### Falsification

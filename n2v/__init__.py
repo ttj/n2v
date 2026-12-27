@@ -19,6 +19,7 @@ from n2v.utils.falsify import FalsifyConfig
 from n2v.utils.load_vnnlib import load_vnnlib
 from n2v._api.support import check_support
 from n2v._api.verify import falsify, verify
+from n2v._api.verify_samples import verify_samples
 from n2v.probabilistic import (
     ClopperPearsonConfig,
     ClopperPearsonReachConfig,
@@ -50,6 +51,7 @@ __all__ = [
     # Properties and verdicts
     "verify",
     "falsify",
+    "verify_samples",
     "check_support",
     "load_vnnlib",
     "Spec",

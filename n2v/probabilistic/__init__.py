@@ -12,6 +12,9 @@ Provides three model-agnostic probabilistic reachability methods:
     (Clopper-Pearson) bound. Returns a :class:`ProbabilisticBox`. Its companion
     ``clopper_pearson_verify`` certifies a specification directly.
 
+``certify_verdicts`` joins proofs and counterexamples on random draws into bounds
+on the share of a population that can be broken. ``n2v.verify_samples`` runs both.
+
 All accept any callable ``y = model(x)`` (PyTorch ``nn.Module``,
 TensorFlow, JAX, ONNX session, ...) and are also dispatched via
 :meth:`NeuralNetwork.reach` (``method='conformal'``,
@@ -46,6 +49,7 @@ from n2v.probabilistic.clopper_pearson import (
     nested_violation_bounds,
     ViolationCertificate,
 )
+from n2v.probabilistic.joined import JoinedCertificate, SampledDraw, certify_verdicts
 from n2v.probabilistic.flow.reach import FlowReachConfig, flow_reach
 from n2v.probabilistic.flow.sets import ProbabilisticSet
 from n2v.sets.probabilistic_box import ProbabilisticBox
@@ -76,6 +80,9 @@ __all__ = [
     'min_samples',
     'nested_violation_bounds',
     'audited_violation_bound',
+    'certify_verdicts',
+    'JoinedCertificate',
+    'SampledDraw',
     'ProbabilisticSet',
     'ProbabilisticBox',
     'ConformalGuarantee',
