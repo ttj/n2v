@@ -462,7 +462,7 @@ _SPLIT_WAVE_BYTES = 2**29
 _SPLIT_CHOICES = 256
 # The share of the time left for the splits of ReLU phases. With one hidden
 # layer they describe the network exactly and run first.
-_PHASE_SHARE_SHALLOW, _PHASE_SHARE_DEEP = 0.5, 0.25
+_PHASE_SHARE_SHALLOW, _PHASE_SHARE_DEEP = 0.8, 0.25
 
 
 def _share_of_time(share):

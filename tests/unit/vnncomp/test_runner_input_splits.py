@@ -249,7 +249,7 @@ def test_one_hidden_layer_splits_phases_first():
         for n, m in zip(sizes[:-1], sizes[1:]):
             layers += [torch.nn.Linear(n, m, device="meta"), torch.nn.ReLU()]
         return [(name, share) for name, _, share in R._split_stages(torch.nn.Sequential(*layers[:-1]))]
-    assert stages(30, 128, 2) == [("phase splits", 0.5), ("input splits", 0.5)]
+    assert stages(30, 128, 2) == [("phase splits", 0.8), ("input splits", 0.5)]
     assert stages(5, 50, 50, 5) == [("input splits", 0.5), ("phase splits", 0.25)]
     assert stages(784, 256, 256, 10) == [("input splits", 0.1), ("phase splits", 0.25)]
 
