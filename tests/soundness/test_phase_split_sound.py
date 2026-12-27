@@ -74,7 +74,10 @@ def _check(net, lb, ub, spec, result):
 
 @pytest.mark.parametrize("sizes", [(2, 6, 1), (3, 7, 2), (2, 4, 4, 2), (3, 3, 3, 3, 1)])
 @pytest.mark.parametrize("seed", range(4))
-def test_decides_as_the_enumeration_of_all_patterns(sizes, seed):
+@pytest.mark.parametrize("small_tree", [0, 3, 10**9])
+def test_decides_as_the_enumeration_of_all_patterns(monkeypatch, sizes, seed, small_tree):
+    """With smaller triangles from the start, after three nodes, and never."""
+    monkeypatch.setattr(phase_split, "_SMALL_TREE", small_tree)
     rng = np.random.default_rng(100 * seed + sum(sizes))
     net, n = _net(rng, sizes), sizes[0]
     lb, ub = -rng.uniform(0.5, 1.5, n), rng.uniform(0.5, 1.5, n)
@@ -93,26 +96,63 @@ def test_decides_as_the_enumeration_of_all_patterns(sizes, seed):
 
 @pytest.mark.parametrize("sizes", [(3, 8, 2), (2, 5, 5, 1)])
 @pytest.mark.parametrize("seed", range(3))
-def test_every_input_lies_in_the_node_of_its_phases(sizes, seed):
-    """Whatever neurons are split: the point of an input satisfies all rows of
-    the node whose phases are those of the input."""
+@pytest.mark.parametrize("rounds", [0, 1, 3])
+def test_every_unsafe_input_lies_in_the_node_of_its_phases(sizes, seed, rounds):
+    """Whatever neurons are split: the point of an unsafe input satisfies all
+    rows of the node whose phases are those of the input."""
     rng = np.random.default_rng(seed)
     net, n = _net(rng, sizes), sizes[0]
     star, crossing = phase_split._relaxed(_box(-np.ones(n), np.ones(n)), phase_split.extract_layers(net), 100)
-    spec = LinearSpec(rng.normal(size=(1, sizes[-1])), np.array([1e6]))         # holds everywhere, so no row cuts
+    inputs, G = rng.uniform(-1, 1, (3000, n)), rng.normal(size=(1, sizes[-1]))
+    values = (_run(net, inputs) @ G.T).ravel()
+    spec = LinearSpec(G, np.quantile(values, [0.1]))
     program = phase_split._Program(star, crossing, spec)
     m = crossing.column.size
     assert m > 3
-    for _ in range(300):
-        x = np.concatenate([rng.uniform(-1, 1, n), np.zeros(m)])
+    wide = (program.high - program.low).sum()
+    for _ in range(rounds):
+        assert not program.tighten(np.inf)
+    assert ((program.high - program.low).sum() < 0.95 * wide) == (rounds > 0)
+    for point in inputs[values <= spec.g[0]]:
+        x = np.concatenate([point, np.zeros(m)])
         for i in range(m):
             x[crossing.column[i]] = max(0.0, crossing.center[i] + crossing.generators[i] @ x)
         z = crossing.center + crossing.generators @ x
+        assert (z >= program.low - 1e-12).all() and (z <= program.high + 1e-12).all()
         phases = np.where(z > 0, 1, -1) * rng.integers(0, 2, m)
         upper, b = program.limits(phases)
         assert (program.A @ x <= b + 1e-12).all() and (x <= upper).all() and (x >= program.lower).all()
         y = _run(net, x[None, :n])[0]
         assert np.allclose(star.V[:, 0] + star.V[:, 1:] @ x, y, atol=1e-10)
+
+
+def test_an_unreachable_region_is_noticed_by_the_triangles():
+    net, box, spec = _hard()
+    star, crossing = phase_split._relaxed(box, phase_split.extract_layers(net), 100)
+    low = star._stored_estimate()[0].ravel()
+    assert phase_split._Program(star, crossing, LinearSpec(spec.G, low - 1.0)).tighten(np.inf)
+
+
+def test_no_time_leaves_the_triangles_as_they_are():
+    net, box, spec = _hard()
+    program = phase_split._Program(*phase_split._relaxed(box, phase_split.extract_layers(net), 100), spec)
+    low, high = program.low.copy(), program.high.copy()
+    assert not program.tighten(0.0)
+    assert (program.low == low).all() and (program.high == high).all() and not program.fixed.any()
+
+
+def test_the_search_goes_where_the_point_is():
+    """The phase at the point of the solver comes first. The other order
+    needs the whole tree of the wrong side before it finds the corner."""
+    found = 0
+    for seed in range(12):
+        rng = np.random.default_rng(seed)
+        net, lb, ub = _net(rng, (6, 40, 1)), -np.ones(6), np.ones(6)
+        low = _run(net, rng.uniform(lb, ub, (200000, 6))).min()
+        result = verify_refine_phases(_box(lb, ub), net, LinearSpec(np.array([[1.0]]), np.array([low])))
+        assert result.status is Status.SAT
+        found += result.nodes <= 30
+    assert found >= 10
 
 
 def _abs_net():
