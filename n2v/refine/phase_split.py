@@ -50,13 +50,16 @@ _SMALL_TREE, _ROUNDS, _TIGHTEN_SHARE = 50, 3, 0.1
 class _Crossing(NamedTuple):
     """The crossing neurons of all layers: neuron i has the variable
     ``column[i]`` and the input ``center[i] + generators[i] @ x``, which lies
-    between ``lower[i]`` and ``upper[i]``."""
+    between ``lower[i]`` and ``upper[i]``. The rows of the input set,
+    ``rows x <= ends``, hold as well."""
 
     column: np.ndarray
     center: np.ndarray
     generators: np.ndarray
     lower: np.ndarray
     upper: np.ndarray
+    rows: np.ndarray
+    ends: np.ndarray
 
 
 def _relaxed(input_star: Star, layers, most: int) -> Optional[Tuple[Star, _Crossing]]:
@@ -86,22 +89,28 @@ def _relaxed(input_star: Star, layers, most: int) -> Optional[Tuple[Star, _Cross
         np.concatenate([p[0] for p in parts] or [np.zeros(0, dtype=int)]),
         np.concatenate([p[1] for p in parts] or [np.zeros(0)]),
         np.vstack([np.pad(p[2], ((0, 0), (0, total - p[2].shape[1]))) for p in parts] or [np.zeros((0, total))]),
-        *(np.concatenate([p[k] for p in parts] or [np.zeros(0)]) for k in (3, 4)))
+        *(np.concatenate([p[k] for p in parts] or [np.zeros(0)]) for k in (3, 4)),
+        np.pad(input_star.C, ((0, 0), (0, total - input_star.num_generators))), np.ravel(input_star.d))
 
 
 def _minimum(solver, cost, A, b, lower, upper) -> Tuple[float, Optional[np.ndarray]]:
     """(bound, x) of the LP that the solver holds: a proven lower bound on
     ``cost x`` under ``A x <= b`` and the box, inf when it is proven empty and
-    -inf when nothing is proven, and the point of the solver, if any."""
+    -inf when nothing is proven, and the point of the solver, if any. The last
+    rows of A are the other sides of the last rows of the solver."""
+    def both_sides(y):
+        sides = b.size - y.size
+        return np.concatenate([y, -y[y.size - sides:]])
     solver.run()
     status = solver.getModelStatus()
     if status == lp.highspy.HighsModelStatus.kInfeasible:
         _, has_ray, ray = solver.getDualRay()
-        return (np.inf if has_ray and _farkas_certified_empty(A, b, lower, upper, ray) else -np.inf), None
+        empty = has_ray and _farkas_certified_empty(A, b, lower, upper, both_sides(np.asarray(ray)))
+        return (np.inf if empty else -np.inf), None
     if status != lp.highspy.HighsModelStatus.kOptimal:
         return -np.inf, None
     solution = solver.getSolution()
-    dual = -np.asarray(solution.row_dual)
+    dual = both_sides(-np.asarray(solution.row_dual))
     use = dual > 0.0                                        # a row left out only weakens the bound
     bound = ns_bound(cost, dual[use], A[use], b[use], lower, upper, minimize=True)
     return (bound if np.isfinite(bound) else -np.inf), np.asarray(solution.col_value)
@@ -120,29 +129,43 @@ class _Program:
         first = int(np.argmax(least))                       # any row is sound; this one is the farthest away
         others = np.arange(p) != first
         self.cost, self.end = rows[first], ends[first]
-        self._always = np.vstack([star.C, rows[others]]), np.concatenate([star.d.ravel(), ends[others]])
+        self._always = np.vstack([crossing.rows, rows[others]]), np.concatenate([crossing.ends, ends[others]])
         self.columns = crossing.column.astype(np.int32)
         self.on = -crossing.generators
         self.on[np.arange(self.columns.size), self.columns] += 1.0      # was 0: z does not depend on its own y
         # The ends of z over the points of the region, and the phases that follow.
         self.low, self.high = crossing.lower.copy(), crossing.upper.copy()
         self.fixed = np.zeros(self.columns.size, dtype=np.int8)
-        self._load(np.zeros((0, self.cost.size)), np.zeros(0))
+        self._load()
         self.usable = all(np.isfinite(v).all() for v in (self.A, self.b, self.cost, self.end, self.lower, self.upper))
 
-    def _load(self, more: np.ndarray, more_ends: np.ndarray) -> None:
-        """Give the program to the solver, with these rows in addition."""
-        # y - z <= -low holds for y = relu(z) and z >= low.
-        loose = _add_dir(self.crossing.center, -self.low, 1.0)
-        self.A = np.vstack([self._always[0], more, self.on])
-        self.b = np.concatenate([self._always[1], more_ends, loose])
-        self.rows = np.arange(self.b.size - self.columns.size, self.b.size, dtype=np.int32)
+    def _load(self) -> None:
+        """Write the rows for the present ends of z, and give them to the
+        solver. A neuron has three: 0 <= y - z <= -low, which holds for
+        y = relu(z) and z >= low, and the face y <= a (z - low)."""
+        c, m = self.crossing, self.columns.size
+        # The face as in the ReLU rule of a star: the slope is raised over its
+        # rounding, and the slack covers the rounding of the row.
+        some = np.flatnonzero(self.fixed == 0)
+        low, high, center = self.low[some], self.high[some], c.center[some]
+        a = high / (high - low) * (1.0 + 2.0 ** -50)
+        faces = -a[:, None] * c.generators[some]
+        ends = a * center - a * low + outward_interval_slack(np.abs(a * center) + np.abs(a * low), faces,
+                                                             self.lower, self.upper)
+        faces[np.arange(some.size), self.columns[some]] += 1.0
+        self.A = np.vstack([self._always[0], faces, self.on, -self.on])
+        self.b = np.concatenate([self._always[1], ends, _add_dir(c.center, -self.low, 1.0), -c.center])
+        self.rows = np.arange(self.b.size - 2 * m, self.b.size - m, dtype=np.int32)
         self.solver = self._solver(self.A, self.b, self.upper, self.cost)
 
     def _solver(self, A, b, upper, cost):
-        solver = lp._new_highs(presolve=False)
+        """A solver with the rows A x <= b, the last ones as other sides."""
+        m = self.columns.size
+        solver, count = lp._new_highs(presolve=False), b.size - m
         solver.addVars(cost.size, self.lower, upper)
-        lp._add_le_rows(solver, A, b)
+        lp._add_le_rows(solver, A[:count], b[:count])
+        if m:
+            solver.changeRowsBounds(m, np.arange(count - m, count, dtype=np.int32), -b[count:], b[count - m:count])
         solver.changeColsCost(cost.size, np.arange(cost.size, dtype=np.int32), cost)
         return solver
 
@@ -162,7 +185,7 @@ class _Program:
         if self.columns.size:
             self.solver.changeColsBounds(self.columns.size, self.columns, self.lower[self.columns],
                                          upper[self.columns])
-            self.solver.changeRowsBounds(self.rows.size, self.rows, np.full(self.rows.size, -np.inf), b[self.rows])
+            self.solver.changeRowsBounds(self.rows.size, self.rows, self.crossing.center, b[self.rows])
         self.solver.setOptionValue("time_limit", self.solver.getRunTime() + max(seconds, 1e-3))
         bound, x = _minimum(self.solver, self.cost, self.A, b, self.lower, upper)
         return bound > self.end, x
@@ -173,7 +196,7 @@ class _Program:
         the row of the objective among the rows. Stops at the time ``until``.
         True when no point of the region is left."""
         upper, b = self.limits(self.fixed)
-        A, b = np.vstack([self.A, self.cost]), np.append(b, self.end)
+        A, b = np.vstack([self.cost, self.A]), np.append(self.end, b)
         solver, every = self._solver(A, b, upper, self.cost), np.arange(self.cost.size, dtype=np.int32)
         c = self.crossing
         for i in np.flatnonzero(self.fixed == 0):
@@ -193,17 +216,7 @@ class _Program:
                     self.high[i] = min(self.high[i], _add_dir(c.center[i], -bound, 1.0))
         self.fixed = np.where(self.high <= 0.0, _OFF, np.where(self.low >= 0.0, _ON, 0)).astype(np.int8)
         self.upper[self.columns] = np.minimum(self.upper[self.columns], np.maximum(self.high, 0.0))
-        # y <= a (z - low), as in the ReLU rule of a star: the slope is raised
-        # over its rounding, and the slack covers the rounding of the row.
-        open_ones = np.flatnonzero(self.fixed == 0)
-        low, high, center = self.low[open_ones], self.high[open_ones], c.center[open_ones]
-        a = high / (high - low) * (1.0 + 2.0 ** -50)
-        slopes = a[:, None] * c.generators[open_ones]
-        ends = a * center - a * low + outward_interval_slack(np.abs(a * center) + np.abs(a * low), slopes,
-                                                             self.lower, self.upper)
-        faces = -slopes
-        faces[np.arange(open_ones.size), self.columns[open_ones]] += 1.0
-        self._load(faces, ends)
+        self._load()
         return False
 
     def split(self, phases: np.ndarray, x: np.ndarray) -> Optional[Tuple[int, int]]:
