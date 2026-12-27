@@ -112,12 +112,18 @@ class _Program:
         lp._add_le_rows(self.solver, self.A, self.b)
         self.solver.changeColsCost(n, np.arange(n, dtype=np.int32), self.cost)
 
-    def node(self, phases: np.ndarray, seconds: float) -> Tuple[bool, Optional[np.ndarray]]:
-        """(closed, point): whether the node holds no point of the region, and
-        otherwise the point the solver proposes, if it has one."""
+    def limits(self, phases: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """(upper, b): the upper ends of the variables and of the rows under
+        the phases."""
         upper, b = self.upper.copy(), self.b.copy()
         upper[self.columns[phases == _OFF]] = 0.0
         b[self.rows[phases == _ON]] = self.crossing.center[phases == _ON]
+        return upper, b
+
+    def node(self, phases: np.ndarray, seconds: float) -> Tuple[bool, Optional[np.ndarray]]:
+        """(closed, point): whether the node holds no point of the region, and
+        otherwise the point the solver proposes, if it has one."""
+        upper, b = self.limits(phases)
         if self.columns.size:
             self.solver.changeColsBounds(self.columns.size, self.columns, self.lower[self.columns],
                                          upper[self.columns])

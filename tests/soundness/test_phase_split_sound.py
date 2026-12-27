@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 from scipy.optimize import linprog
 
-from n2v.refine import LinearSpec, Status, phase_split, verify_refine_phases
+from n2v.refine import LinearSpec, RefineResult, Status, phase_split, verify_refine_phases
 from n2v.sets.star import Star
 
 
@@ -91,6 +91,30 @@ def test_decides_as_the_enumeration_of_all_patterns(sizes, seed):
     assert len(seen) == 2 or G.shape[0] > 1
 
 
+@pytest.mark.parametrize("sizes", [(3, 8, 2), (2, 5, 5, 1)])
+@pytest.mark.parametrize("seed", range(3))
+def test_every_input_lies_in_the_node_of_its_phases(sizes, seed):
+    """Whatever neurons are split: the point of an input satisfies all rows of
+    the node whose phases are those of the input."""
+    rng = np.random.default_rng(seed)
+    net, n = _net(rng, sizes), sizes[0]
+    star, crossing = phase_split._relaxed(_box(-np.ones(n), np.ones(n)), phase_split.extract_layers(net), 100)
+    spec = LinearSpec(rng.normal(size=(1, sizes[-1])), np.array([1e6]))         # holds everywhere, so no row cuts
+    program = phase_split._Program(star, crossing, spec)
+    m = crossing.column.size
+    assert m > 3
+    for _ in range(300):
+        x = np.concatenate([rng.uniform(-1, 1, n), np.zeros(m)])
+        for i in range(m):
+            x[crossing.column[i]] = max(0.0, crossing.center[i] + crossing.generators[i] @ x)
+        z = crossing.center + crossing.generators @ x
+        phases = np.where(z > 0, 1, -1) * rng.integers(0, 2, m)
+        upper, b = program.limits(phases)
+        assert (program.A @ x <= b + 1e-12).all() and (x <= upper).all() and (x >= program.lower).all()
+        y = _run(net, x[None, :n])[0]
+        assert np.allclose(star.V[:, 0] + star.V[:, 1:] @ x, y, atol=1e-10)
+
+
 def _abs_net():
     """x -> |x|, exactly."""
     net = nn.Sequential(nn.Linear(1, 2, dtype=torch.float64), nn.ReLU(), nn.Linear(2, 1, dtype=torch.float64))
@@ -110,13 +134,16 @@ def test_the_unsafe_region_is_closed():
     assert below.status is Status.UNSAT
 
 
-def test_rows_of_one_region_hold_together():
+def test_rows_of_one_region_hold_together(monkeypatch):
     net = nn.Sequential(_abs_net()[0], nn.ReLU(), nn.Linear(2, 2, dtype=torch.float64)).eval()
     with torch.no_grad():
         net[2].weight.copy_(torch.eye(2))                   # (relu(x), relu(-x))
         net[2].bias.zero_()
     box, both = _box([-1.0], [1.0]), -np.eye(2)
     assert verify_refine_phases(box, net, LinearSpec(both, np.array([-0.1, -0.1]))).status is Status.UNSAT
+    with monkeypatch.context() as patch:                    # a node without a point needs a certificate as well
+        patch.setattr(phase_split, "_farkas_certified_empty", lambda *a, **k: False)
+        assert verify_refine_phases(box, net, LinearSpec(both, np.array([-0.1, -0.1]))).status is Status.UNKNOWN
     for row in range(2):
         assert verify_refine_phases(box, net, LinearSpec(both[[row]], np.array([-0.1]))).status is Status.SAT
 
@@ -127,6 +154,15 @@ def test_a_list_is_unsafe_when_one_region_is():
     assert verify_refine_phases(box, _abs_net(), [safe, safe]).status is Status.UNSAT
     result = verify_refine_phases(box, _abs_net(), [safe, unsafe])
     assert result.status is Status.SAT and abs(result.counterexample_x[0]) >= 0.5
+
+
+@pytest.mark.parametrize("open_one", [0, 1, 2])
+def test_one_open_region_is_no_proof(monkeypatch, open_one):
+    answers = [Status.UNKNOWN if k == open_one else Status.UNSAT for k in range(3)]
+    monkeypatch.setattr(phase_split, "_search", lambda *a: RefineResult(answers.pop(0), 1, 0))
+    spec = LinearSpec(np.array([[1.0]]), np.array([-0.5]))
+    result = verify_refine_phases(_box([-1.0], [1.0]), _abs_net(), [spec] * 3)
+    assert result.status is Status.UNKNOWN and result.nodes == 3
 
 
 def test_no_crossing_neuron():
