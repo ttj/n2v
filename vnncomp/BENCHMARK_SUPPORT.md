@@ -75,16 +75,16 @@ indicate per-benchmark tuning, not a hard limitation.
 
 | Benchmark | Verdict path | Note |
 |---|---|---|
-| isomorphic_acasxu_2026 | sound joint reach | UNSAT (instance specs use a contradictory `and` — upstream and/or bug — so the unsafe region is empty) |
+| isomorphic_acasxu_2026 | splits of the shared inputs, with bounds of the difference of the two networks (`n2v/refine/pair.py`) | UNSAT and SAT |
 | monotonic_acasxu_2026 | falsify (SAT) / sound joint reach | SAT with a genuine coupled counterexample |
 
 Relational engine: self-composition over the coupled joint input with a
 prefix-aligned predicate join (`n2v/nn/relational.py`), wired into the
-runner. Sound (joint reach encloses the true `[f(x_f); g(x_g)]`). Note:
-the product relaxation relaxes f and g independently, so it cannot prove
-properties that need a *tight* cross-network difference (e.g. exact
-equivalence) — those stay UNKNOWN unless falsified. A precision limit,
-not a soundness one.
+runner. Sound (joint reach encloses the true `[f(x_f); g(x_g)]`). The joint reach
+relaxes f and g independently. For two chains of Linear and ReLU layers of
+the same widths, the splits bound the difference g - f as a variable of its
+own, so they also prove that two networks are close. A counterexample is
+written with the tensors of both networks and replayed in both files.
 
 ## Tier 2 — partial: first instance works, some models do not — 2
 

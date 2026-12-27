@@ -461,7 +461,7 @@ def test_compressed_arguments_are_read_and_their_copies_removed(
 # The relational instance: networks f and g of one input each, coupled inputs
 # X_g = X_f in [0, 1], unsafe Y_g - Y_f >= 0.5. With g = f - 1 the difference
 # is -1 everywhere (safe); with g = f + 1 it is 1 everywhere (every input is a
-# counterexample, which the runner concedes to unknown).
+# counterexample).
 _REL_SPEC = """(vnnlib-version <2.0>)
 (declare-network f
     (declare-input X_f float32 [1, 1])
@@ -535,16 +535,14 @@ def test_a_relational_instance_proved_safe_is_written_unsat(
 def test_a_relational_instance_with_a_counterexample_is_not_written_unsat(
         monkeypatch, tmp_path, capsys, alarm_restored, real_runs):
     """g = f + 1, so Y_g - Y_f = 1 >= 0.5 at every input: a counterexample
-    everywhere. The runner concedes a relational counterexample (its witness
-    format is unconfirmed), so the file says ``unknown``: never ``unsat``,
-    and no ``sat`` without a checked witness. Catches f and g swapped
-    against the spec's declaration order (the swapped composition is safe
-    and is written ``unsat``)."""
+    everywhere, never ``unsat``. Catches f and g swapped against the spec's
+    declaration order (the swapped composition is safe and is written
+    ``unsat``)."""
     onnx_arg, spec = _relational(tmp_path, g_bias=1.0)
-    assert _main(monkeypatch, tmp_path, onnx_arg, spec) == R.RESULT_UNKNOWN
+    assert _main(monkeypatch, tmp_path, onnx_arg, spec) == R.RESULT_SAT
 
 
-@pytest.mark.parametrize("g_bias,expected", [(1.0, R.RESULT_UNKNOWN), (-1.0, R.RESULT_UNSAT)],
+@pytest.mark.parametrize("g_bias,expected", [(1.0, R.RESULT_SAT), (-1.0, R.RESULT_UNSAT)],
                          ids=["counterexample", "safe"])
 def test_relational_networks_are_bound_by_their_names_not_their_order(
         monkeypatch, tmp_path, capsys, alarm_restored, real_runs, g_bias, expected):

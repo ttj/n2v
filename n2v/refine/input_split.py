@@ -51,6 +51,7 @@ def verify_refine_input_crown(
     wave: int = 1024,
     device: str = "cpu",
     row_rule: str = "argmax",
+    bounds=None,
 ) -> RefineResult:
     """Input-space BaB with batched-CROWN bounds — the cheap-bounds-in-bulk
     recipe the low-input-dimension regime rewards (what alpha-beta-CROWN runs
@@ -104,6 +105,13 @@ def verify_refine_input_crown(
     box, so a counterexample that exists only at a corner jointly minimizing
     several spec rows (e.g. ``G = -I`` with the unsafe region at one corner)
     can stay UNKNOWN.
+
+    ``bounds`` makes the bounds of a wave: called with the lower and the upper
+    ends ``(B, n)`` of the boxes and with a state, it returns an object with
+    the ``margin_report`` of ``CrownBatch``, which it replaces, and with its
+    own ``state``, an array with one row per box. The parts of a box get the
+    row of their box, and the first box None. Its bounds must hold for
+    ``model``, rounding included; every prune rests on them.
 
     ``time_budget`` is checked per wave: wall clock can overshoot by at most
     one wave's processing (~fraction of a second at default sizes);
@@ -175,7 +183,8 @@ def verify_refine_input_crown(
 
     # chunked frontier: [(LB (K, n), UB (K, n), depth (K,), open (K, S))], with
     # open[k, s] False where region s is refuted on a box that holds box k. One
-    # chunk per producing wave; avoids per-node tuple objects at ~10^6-node scale
+    # chunk per producing wave; avoids per-node tuple objects at ~10^6-node scale.
+    # With `bounds`, the state of the box that was split comes last.
     chunks: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
         (lb0[None, :], ub0[None, :], np.zeros(1, dtype=np.int64), np.ones((1, len(specs)), dtype=bool))]
     n_pending = 1
@@ -200,12 +209,12 @@ def verify_refine_input_crown(
                 chunk = tuple(part[keep:] for part in chunk)
             parts.append(chunk)
             got += chunk[0].shape[0]
-        LB, UB, DEPTH, OPEN = (np.concatenate(part) for part in zip(*parts))
+        LB, UB, DEPTH, OPEN, *STATE = (np.concatenate(part) for part in zip(*parts))
         n_pending -= got
         nodes += got
         max_depth = max(max_depth, int(DEPTH.max()))
 
-        cb = CrownBatch(prepared, LB, UB, device=device)
+        cb = CrownBatch(prepared, LB, UB, device=device) if bounds is None else bounds(LB, UB, *(STATE or [None]))
         kw = dict(spec_of_row=of_row, open_specs=OPEN) if several else {}
         margin_lo, vertices, smear = cb.margin_report(G, g, row_rule=row_rule, **kw)
         # a region is refuted where one of its rows is violated everywhere
@@ -251,10 +260,11 @@ def verify_refine_input_crown(
                 lb_b = lb_s.copy(); lb_b[rows, d] = mid
                 child_depth = DEPTH[undecided][splittable] + 1
                 still_open = OPEN[undecided][splittable]
+                state = [] if bounds is None else [np.tile(cb.state[undecided][splittable], (2, 1))]
                 chunks.append((np.concatenate([lb_s, lb_b]),
                                np.concatenate([ub_a, ub_s]),
                                np.concatenate([child_depth, child_depth]),
-                               np.concatenate([still_open, still_open])))
+                               np.concatenate([still_open, still_open]), *state))
                 n_pending += 2 * d.size
 
     final = Status.UNKNOWN if inconclusive else Status.UNSAT

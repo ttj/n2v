@@ -23,18 +23,19 @@ The ONNX argument is normally a single path. For the two-network
 relational benchmarks (monotonic_acasxu, isomorphic_acasxu) the harness
 passes a python list literal `[('f', path), ('g', path)]`; each file is
 bound to the network that the property declares under that name, and the
-instance is verified via self-composition (sound joint reach -> UNSAT;
-falsification -> SAT). The relational SAT *witness* is currently conceded to `unknown`
-because the 2026 relational witness format (per-network ``X_f[i]``/``X_g[i]``
-variables) is unconfirmed -- see ``verify_relational_instance``.
+instance is verified over the joint input: random search, splits of the shared
+input box, then a joint reach set. A counterexample is written with the tensors
+of every network under their declared names (``X_f``, ``Y_f``, ``X_g``, ``Y_g``),
+the form that the checker of VNN-COMP 2026 accepts.
 
-Every single-network ``sat`` witness is re-validated on the RAW ONNX via
+Every ``sat`` witness is re-validated on the RAW ONNX via
 onnxruntime before it is emitted (``n2v.utils.onnx_validate``), so an
 onnx2torch conversion divergence downgrades to ``unknown`` instead of
 producing a witness the official checker would reject.
 """
 
 import ast
+import copy
 import functools
 import glob
 import gzip
@@ -69,8 +70,11 @@ from n2v.utils.falsify import FalsifyConfig  # noqa: E402
 from n2v.utils.verify_specification import verify_specification  # noqa: E402
 from n2v.utils.model_loader import load_onnx  # noqa: E402
 from n2v.utils.onnx_validate import check_witness, make_onnx_forward  # noqa: E402
+from n2v.utils.whole_inputs import reads_only_whole_part, whole_values  # noqa: E402
 from n2v.refine import LinearSpec, Status, verify_refine_input_crown  # noqa: E402
+from n2v.nn.relational import _coupling_holds  # noqa: E402
 from n2v.refine.chain import linear_relu_chain  # noqa: E402
+from n2v.refine.pair import box_of_equal_inputs, coupled_chain  # noqa: E402
 from n2v.specs import in_unsafe_region, unsafe_groups  # noqa: E402
 from n2v.sets import Star  # noqa: E402
 from n2v.sets.image_star import ImageStar  # noqa: E402
@@ -459,6 +463,71 @@ _SPLIT_WAVE = 1024
 _SPLIT_WAVE_BYTES = 2**29
 # The conditions on the output that share one tree of parts.
 _SPLIT_CHOICES = 256
+# The parts of a box of two networks that are bounded at once.
+_PAIR_WAVE = 256
+
+
+# The most cases of whole-number inputs that are calculated one by one, and the
+# distance of an output from the unsafe set that counts as safe, against the
+# size of the numbers in the comparison.
+_WHOLE_CASES = 2**14
+_WHOLE_DISTANCE = 1e-4
+
+
+def _distance_from(groups, y):
+    """How far an output is outside an unsafe region: above 0 outside, and
+    the size of the numbers that were compared."""
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    size = max([1.0, np.abs(y).max()] + [np.abs(part.g).max() for group in groups for part in group])
+    return max(min(float((np.asarray(part.G) @ y - np.ravel(part.g)).max()) for part in group)
+               for group in groups), size
+
+
+def _whole_cases(model, onnx_path, raw_dims, input_type, prop, pairs):
+    """Decide a property by calculating every case, when the network reads
+    each input that can change only as a whole number.
+
+    Returns (outcome, checked counterexample or None, note), or None when the
+    network or the property is of another kind. A case counts as safe when
+    ONNX Runtime and the loaded model in float64 both put its output clearly
+    outside the unsafe set. One case that is not clear leaves the property
+    open.
+    """
+    if input_type is not np.float32 or not pairs:
+        return None
+    boxes = [_proof_box(pair["lb"], pair["ub"], input_type) for pair in pairs]
+    boxes = [(np.ravel(low), np.ravel(high)) for low, high in boxes]
+    free = [np.flatnonzero(low < high) for low, high in boxes]
+    if not all(np.isfinite(end).all() for box in boxes for end in box) or sum(
+            math.prod(math.trunc(high[i]) - math.trunc(low[i]) + 1 for i in changing)
+            for (low, high), changing in zip(boxes, free)) > _WHOLE_CASES:
+        return None
+    marked = np.zeros(boxes[0][0].size, dtype=bool)
+    marked[np.concatenate(free)] = True
+    if not marked.any() or not reads_only_whole_part(onnx_path, marked):
+        return None
+    forward, exact = make_onnx_forward(onnx_path), copy.deepcopy(model).double().eval()
+    cases = unclear = 0
+    for pair, (low, high), changing in zip(pairs, boxes, free):
+        groups = unsafe_groups(pair["prop"])
+        x = low.copy()
+        for values in itertools.product(*(whole_values(low[i], high[i]) for i in changing)):
+            x[changing] = values
+            y = np.ravel(forward(x.astype(np.float32).reshape(1, -1))[0])
+            distance, size = _distance_from(groups, y)
+            cases += 1
+            if distance <= 0:
+                checked = _replayed_witness(forward, prop, groups, x, pair["lb"], pair["ub"])
+                if checked is not None:
+                    return "SAT", checked, f"a counterexample in case {cases} of whole-number inputs"
+            with torch.no_grad():
+                again = exact(torch.tensor(x).reshape([max(d, 1) for d in raw_dims])).numpy()
+            other, _ = _distance_from(groups, again)
+            unclear += not min(distance, other) > _WHOLE_DISTANCE * size
+    note = f"{cases} cases of whole-number inputs"
+    if unclear:
+        return "UNKNOWN", None, f"{unclear} of {note} are not clear"
+    return "UNSAT", None, f"all {note} are safe"
 
 
 def _split_seconds(n_inputs):
@@ -478,9 +547,12 @@ def _split_wave(chain, conditions=0):
     return max(1, min(_SPLIT_WAVE, _SPLIT_WAVE_BYTES // (8 * entries)))
 
 
-def _split_inputs(chain, lb, ub, groups, seconds):
+def _split_inputs(chain, lb, ub, groups, seconds, rows=None, bounds=None):
     """Decide one region by splits of its box, with linear bounds of the
-    network on each part (`verify_refine_input_crown`).
+    network on each part (`verify_refine_input_crown`). `rows` are linear
+    constraints (C, d) on the input, C x <= d. A candidate satisfies them,
+    and a proof holds for the whole box. `bounds` replaces the bounds of the
+    parts, see there.
 
     An unsafe output lies in one HalfSpace of every group. So the region is
     safe when no choice of one HalfSpace per group has an output in all of
@@ -490,7 +562,13 @@ def _split_inputs(chain, lb, ub, groups, seconds):
     replayed, or ('UNKNOWN', None).
     """
     end = time.monotonic() + seconds
-    box, proved = create_input_set(lb, ub, (np.size(lb),)), True
+    if rows is not None and len(rows[0]):
+        n = np.size(lb)
+        box = Star(np.eye(n, n + 1, 1), rows[0], np.reshape(rows[1], (-1, 1)),
+                   np.reshape(lb, (-1, 1)), np.reshape(ub, (-1, 1)))
+    else:
+        box = create_input_set(lb, ub, (np.size(lb),))
+    proved = True
     choices = itertools.product(*groups)
     left = math.ceil(math.prod(len(group) for group in groups) / _SPLIT_CHOICES)
     while batch := list(itertools.islice(choices, _SPLIT_CHOICES)):
@@ -498,7 +576,8 @@ def _split_inputs(chain, lb, ub, groups, seconds):
                  for chosen in batch]
         result = verify_refine_input_crown(
             box, chain, specs, time_budget=max(0.0, end - time.monotonic()) / left,
-            wave=_split_wave(chain, sum(spec.g.size for spec in specs)))
+            wave=_split_wave(chain, sum(spec.g.size for spec in specs)) if bounds is None else _PAIR_WAVE,
+            bounds=bounds)
         if result.status is Status.SAT:
             return "SAT", np.asarray(result.counterexample_x, dtype=np.float64).reshape(-1)
         proved &= result.status is Status.UNSAT
@@ -633,6 +712,22 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         f"no counterexample in {len(pairs)} regions"
         + (f", {rejected} rejected by the replay" if rejected else "")
         + (f", the search raised in {failed}" if failed else "")))
+
+    # A network that reads its changing inputs as whole numbers has finitely
+    # many cases, and all of them are calculated.
+    began = time.time()
+    try:
+        whole = _whole_cases(model, onnx_path, raw_dims, input_type, prop, pairs)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("error in the whole-number cases: %s", e)
+        whole = None
+    if whole is not None:
+        outcome, checked, note = whole
+        stages.append(_stage("whole-number inputs", outcome, began, note))
+        if outcome == "SAT":
+            return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
+        if outcome == "UNSAT":
+            return _answer(RESULT_UNSAT, t0, stages)
 
     # Stage 2: splits of the input box, for a chain of Linear and ReLU layers.
     # Linear bounds of thousands of parts cost less than the LPs of one star,
@@ -1005,10 +1100,94 @@ def _resolve_relational_onnx(base, rel):
     raise FileNotFoundError(f"relational ONNX not found: {rel}")
 
 
+def _input_type_of(paths):
+    """The numpy type of the inputs of several networks, None when they differ."""
+    types = {_onnx_input(path)[1] for path in paths}
+    return types.pop() if len(types) == 1 else None
+
+
+def _relational_witness(paths, spec, x, vnnlib_path):
+    """The text of a counterexample over several networks, or None when the
+    replay on the raw ONNX files does not accept it.
+
+    Each network gets its part of the joint input in the type of the files.
+    The outputs must lie in the unsafe set at zero tolerance, and the inputs
+    must satisfy every coupling after the rounding to that type. The checker
+    of VNN-COMP 2026 reads the tensors by the names that the property
+    declares (`_format_ce_v2`).
+    """
+    input_type = _input_type_of(paths)
+    if input_type is None or _v2_ce_meta(vnnlib_path) is None:
+        return None
+    forwards = [make_onnx_forward(path) for path in paths]
+    sizes = [network["input_size"] for network in spec["networks"]]
+    ends = np.cumsum([0, *sizes])
+
+    def forward(fed):
+        return np.concatenate([np.ravel(run(fed[a:b].reshape(1, -1))[0])
+                               for run, a, b in zip(forwards, ends[:-1], ends[1:])])
+
+    kept = spec if spec.get("assertions") is not None else None
+    # The check moves an input to the end of its box, so equal inputs need equal ends.
+    box = box_of_equal_inputs(spec["lb"], spec["ub"], spec.get("input_coupling"))
+    checked = check_witness(forward, x, *box, unsafe_groups(spec["prop"]),
+                            assertions=kept, input_type=input_type, box="input_type")
+    if checked is None or not _coupling_holds(spec.get("input_coupling"), checked[0].astype(input_type)):
+        return None
+    return format_counterexample(checked[0], checked[1], vnnlib_path)
+
+
+def _split_pair(networks, paths, spec):
+    """Splits of the shared input box of two networks (`coupled_chain`):
+    ('UNSAT', None), ('SAT', the joint input of a candidate) or
+    ('UNKNOWN', None). (None, None) when the networks or their coupling have
+    another form."""
+    input_type = _input_type_of(paths)
+    if input_type is None:
+        return None, None
+    chains = [linear_relu_chain(networks[network["name"]], [max(d, 1) for d in _onnx_input_dims(path)])
+              for network, path in zip(spec["networks"], paths)]
+    pair = coupled_chain(chains, *_proof_box(spec["lb"], spec["ub"], input_type), spec.get("input_coupling"))
+    if pair is None:
+        return None, None
+    groups = unsafe_groups(spec["prop"])
+    outcome, z = _split_inputs(pair.chain, pair.lb, pair.ub, groups, _split_seconds(pair.lb.size),
+                               (pair.C, pair.d), pair.bounds())
+    return outcome, None if z is None else pair.joint(_further_inside(pair, z, groups))
+
+
+def _further_inside(pair, z, groups, steps=100):
+    """A point near the counterexample z of a pair whose outputs lie deeper
+    in the unsafe set, by gradient steps. The splits can end at its border,
+    where the rounding of the replay decides. Returns z when none is found."""
+    low, high = torch.tensor(pair.lb), torch.tensor(pair.ub)
+    rows = [[(torch.tensor(part.G), torch.tensor(part.g).reshape(-1)) for part in group] for group in groups]
+    start = torch.tensor(z).reshape(1, -1)
+    spread = torch.linspace(-1, 1, 32, dtype=torch.float64)[:, None] * torch.cos(torch.arange(
+        32 * low.numel(), dtype=torch.float64)).reshape(32, -1)
+    x = torch.cat([start, start + 0.01 * (high - low) * spread]).clamp(low, high)
+    best, depth = start[0], np.inf
+    for step in range(steps):
+        x.requires_grad_(True)
+        y = pair.chain(x)
+        # Below 0 inside: every group has a part with all of its rows held.
+        outside = torch.stack([torch.stack([(y @ G.T - g).amax(1) for G, g in group]).amin(0)
+                               for group in rows]).amax(0)
+        slope, = torch.autograd.grad(outside.sum(), x)
+        x = x.detach()
+        allowed = torch.as_tensor(np.all(x.numpy() @ pair.C.T <= pair.d, axis=1))
+        value, index = torch.where(allowed, outside.detach(), torch.inf).min(0)
+        if value < depth:
+            best, depth = x[index], float(value)
+        x = (x - 0.02 * 0.95 ** step * (high - low) * slope.sign()).clamp(low, high)
+    return best.numpy()
+
+
 @_restores_global_config
 def verify_relational_instance(onnx_arg, vnnlib_arg, category):
     """Verify an instance of two networks: the search of a counterexample,
-    then a joint reach over the coupled inputs.
+    splits of the shared input box, then a joint reach over the coupled
+    inputs.
 
     `onnx_arg` is the list `[(name, path), ...]`. Each file is the network
     that the property declares under that name. A list whose names are not
@@ -1036,28 +1215,49 @@ def verify_relational_instance(onnx_arg, vnnlib_arg, category):
         n2v.set_parallel(False)
         n2v.set_lp_solver("highs")
         cfg = get_config(category, str(named), vnnlib_arg)
-        decided = n2v.verify(
-            models, spec, methods=(FalsifyConfig(n_samples=cfg.get("n_rand", 200)), "approx"),
-            counterexample_box="input_type", seed=42)
-        stages = [{"method": stage.method, "outcome": stage.outcome,
-                   "seconds": round(stage.seconds, 3), "note": stage.note}
-                  for stage in decided.stages]
-        if decided.verdict == "SAT":
-            # The 2026 relational vnnlib declares PER-NETWORK variables
-            # (X_f[i]/X_g[i], Y_f[i]/Y_g[i]); our flat (X_i, Y_i) witness format
-            # does NOT match, and the relational witness syntax is unspecified in
-            # the rules, so an emitted relational `sat` risks being scored
-            # incorrect (−150). Until the format is confirmed with the organizers
-            # (then re-validate on the raw ONNX like verify_instance), CONCEDE
-            # relational SAT to `unknown` (0, sound) rather than emit a
-            # likely-rejected witness. The sound UNSAT path below is unaffected.
-            logger.warning("relational counterexample found but conceded to "
-                           "unknown (2026 relational witness format unconfirmed)")
-            return _answer(RESULT_UNKNOWN, t0, stages,
-                           reason="a counterexample of two networks is not written")
-        if decided.verdict == "UNSAT":
+        networks = {name: load_onnx(path) for name, path in models.items()}
+        stages = []
+
+        def decide(method):
+            """The outcome of one method of n2v.verify and the inputs of a
+            counterexample, recorded as a stage."""
+            decided = n2v.verify(networks, spec, methods=(method,), counterexample_box="input_type", seed=42)
+            stages.extend({"method": stage.method, "outcome": stage.outcome,
+                           "seconds": round(stage.seconds, 3), "note": stage.note}
+                          for stage in decided.stages)
+            return decided.verdict, None if decided.counterexample is None else decided.counterexample.x
+
+        # Stage 1: random joint inputs that satisfy the coupling.
+        verdict, x = decide(FalsifyConfig(n_samples=cfg.get("n_rand", 200)))
+        order = [models[network["name"]] for network in spec["networks"]]
+        if verdict == "SAT":
+            witness = _relational_witness(order, spec, x, vnnlib_path)
+            if witness is not None:
+                return _answer(RESULT_SAT, t0, stages, witness)
+            stages[-1].update(outcome="UNKNOWN", note="a counterexample that the replay did not accept")
+
+        # Stage 2: both networks as one chain of Linear and ReLU layers over
+        # their shared inputs, decided by splits of these.
+        began, note = time.time(), "the shared input box is not proved"
+        try:
+            outcome, x = _split_pair(networks, order, spec)
+            if outcome == "SAT":
+                witness = _relational_witness(order, spec, x, vnnlib_path)
+                outcome = "SAT" if witness is not None else "UNKNOWN"
+        except Exception as e:  # noqa: BLE001
+            logger.warning("error in the input splits: %s", e)
+            outcome, note = "UNKNOWN", f"{type(e).__name__}: {e}"
+        if outcome is not None:
+            stages.append(_stage("input splits", outcome, began, {
+                "SAT": "a counterexample", "UNSAT": "the shared input box is proved"}.get(outcome, note)))
+        if outcome == "SAT":
+            return _answer(RESULT_SAT, t0, stages, witness)
+        if outcome == "UNSAT":
             return _answer(RESULT_UNSAT, t0, stages)
-        return _answer(RESULT_UNKNOWN, t0, stages)
+
+        # Stage 3: a joint reach set.
+        verdict, _ = decide("approx")
+        return _answer(RESULT_UNSAT if verdict == "UNSAT" else RESULT_UNKNOWN, t0, stages)
     finally:
         if vnnlib_tmp and os.path.exists(vnnlib_path):
             os.remove(vnnlib_path)
