@@ -103,9 +103,11 @@ def test_every_unsafe_input_lies_in_the_node_of_its_phases(sizes, seed, rounds):
     rng = np.random.default_rng(seed)
     net, n = _net(rng, sizes), sizes[0]
     star, crossing = phase_split._relaxed(_box(-np.ones(n), np.ones(n)), phase_split.extract_layers(net), 100)
-    inputs, G = rng.uniform(-1, 1, (3000, n)), rng.normal(size=(1, sizes[-1]))
-    values = (_run(net, inputs) @ G.T).ravel()
-    spec = LinearSpec(G, np.quantile(values, [0.1]))
+    inputs, G = rng.uniform(-1, 1, (3000, n)), rng.normal(size=(2, sizes[-1]))
+    values = _run(net, inputs) @ G.T
+    spec = LinearSpec(G, np.array([np.quantile(values[:, 0], 0.1), np.quantile(values[:, 1], 0.95)]))
+    unsafe = inputs[(values <= spec.g).all(axis=1)]
+    assert len(unsafe) > 20
     program = phase_split._Program(star, crossing, spec)
     m = crossing.column.size
     assert m > 3
@@ -113,7 +115,7 @@ def test_every_unsafe_input_lies_in_the_node_of_its_phases(sizes, seed, rounds):
     for _ in range(rounds):
         assert not program.tighten(np.inf)
     assert ((program.high - program.low).sum() < 0.95 * wide) == (rounds > 0)
-    for point in inputs[values <= spec.g[0]]:
+    for point in unsafe:
         x = np.concatenate([point, np.zeros(m)])
         for i in range(m):
             x[crossing.column[i]] = max(0.0, crossing.center[i] + crossing.generators[i] @ x)
