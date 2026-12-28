@@ -236,6 +236,7 @@ class Op:
     b: Optional[torch.Tensor] = None
     b_size: Optional[torch.Tensor] = None
     k: int = 0                      # the count of roundings behind the entries of the maps and of b
+    run: float = 0.0                # the error of this operation in a run of the network, as a share of its cost
     table: Optional[Table] = None
 
 
@@ -720,13 +721,15 @@ class _Reader:
             self.of[node] = None
 
 
-def lower_graph(model: nn.Module, input_shape, reasons: Optional[list] = None) -> Optional[GraphNet]:
+def lower_graph(model: nn.Module, input_shape, reasons: Optional[list] = None, outputs=None) -> Optional[GraphNet]:
     """The network as a `GraphNet`, or None when it has a part that is not
     known here. `reasons` receives the first such part.
 
     Args:
         model: The module load_onnx returns, in eval mode. Not changed.
         input_shape: The shape of the input tensor, with its batch axis.
+        outputs: What the `GraphNet` gives instead of the outputs: a function
+            of the reader and of its values of the input and the output.
     """
     def refuse(reason):
         if reasons is not None:
@@ -744,13 +747,13 @@ def lower_graph(model: nn.Module, input_shape, reasons: Optional[list] = None) -
     try:
         with torch.no_grad():
             run.run(torch.zeros(tuple(input_shape), dtype=dtype))
-        ops = _operations(model, run.of, inputs[0], nodes)
+        ops = _operations(model, run.of, inputs[0], nodes, outputs)
     except _Unsupported as reason:
         return refuse(reason)
     except (RuntimeError, TypeError, ValueError, IndexError, NotImplementedError) as error:
         return refuse(f"{type(error).__name__}: {error}")
     net = GraphNet(ops).eval()
-    if _has_curves(ops):
+    if outputs is None and _has_curves(ops):
         try:
             merged = _operations(model, run.of, inputs[0], nodes, curves=True)
         except (_Unsupported, RuntimeError, TypeError, ValueError, IndexError, NotImplementedError):
@@ -762,13 +765,15 @@ def lower_graph(model: nn.Module, input_shape, reasons: Optional[list] = None) -
 
 
 def _operations(model: fx.GraphModule, value: Dict[fx.Node, Any], x: fx.Node, nodes: List[fx.Node],
-                curves: bool = False) -> List[Op]:
+                outputs=None, curves: bool = False) -> List[Op]:
     reader = _Reader(model, value, x, curves)
     for n in nodes:
         if n.op == "output":
             if not isinstance(n.args[0], fx.Node):
                 raise _Unsupported("several outputs")
             end = reader.get(n.args[0])
+            if outputs is not None:
+                end = outputs(reader, reader.get(x), end)
             if not end.parts:
                 raise _Unsupported("the output is constant")
             reader.add(Op("affine", end.b.size, tuple(sorted(end.parts)),

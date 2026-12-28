@@ -29,6 +29,11 @@ coefficients it has computed as given, so an error in them counts once, times
 the size of the value they stand for. The lines of an operation are moved
 outward by more than their own rounding. Sigmoid, tanh, sine and cosine are
 taken to be right to 2^-45.
+
+An affine operation with `Op.run` also has an error of its own: its value is
+W x + b + e with |e| at most `run` times the sum of the magnitudes. The bounds
+hold for all such e, so for the exact network and for a run of it with fewer
+bits.
 """
 
 import math
@@ -44,6 +49,7 @@ from n2v.utils.ns_certificate import _SAFETY, _gamma
 _U = 2.0 ** -53
 _ELEMENTARY = 2.0 ** -44            # the error of sigmoid, tanh, sine and cosine, with a reserve
 _WAVE = 6.0, 1e5                    # sines on wider intervals, or further out, are only known to be in [-1, 1]
+_TINY = 1e-30                       # more than 32-bit products lose together when they underflow
 _ROWS = 64                          # backward passes for one operation on one box
 _JOINT = 12                         # changing inputs up to which the products are bounded jointly
 
@@ -218,6 +224,7 @@ class GraphBatch:
         self.half: List[torch.Tensor] = []          # at least |v - c|
         self.size: List[torch.Tensor] = []          # at least |v|, and at least the sum of the parts of the form
         self.cost: Dict[int, torch.Tensor] = {}     # for affine operations: M |x| + |b|
+        self.run: Dict[int, torch.Tensor] = {}      # for those with an error of their own: at least that error
         self.lines: Dict[int, tuple] = {}           # for the others: what the backward pass needs
         self.joint: Dict[int, tuple] = {}           # for products: which are bounded jointly, and what that leaves
         centre, self.radius = _middle(lb, ub)
@@ -262,8 +269,11 @@ class GraphBatch:
         self.cost[j] = (size + op.b_size) * (1 + self.K)
         # The middle and the radius are at most twice the size.
         middle, radius = both[:, 1] + op.b, radius + 4 * self.K * self.cost[j]
-        self._store(both[:, 0] + op.b, both[:, 2:].contiguous(), r * (1 + self.K) + self.K * self.cost[j],
-                    middle - radius, middle + radius)
+        r = r * (1 + self.K) + self.K * self.cost[j]
+        if op.run:
+            self.run[j] = op.run * self.cost[j] + _TINY
+            radius, r = (radius + self.run[j]) * (1 + 4 * _U), (r + self.run[j]) * (1 + 4 * _U)
+        self._store(both[:, 0] + op.b, both[:, 2:].contiguous(), r, middle - radius, middle + radius)
 
     def _unary(self, j, op) -> None:
         s, = op.of
@@ -364,6 +374,8 @@ class GraphBatch:
             if op.kind == "affine":
                 total = total + C @ op.b
                 cost = cost + (size * of(self.cost[j])).sum(-1)
+                if j in self.run:
+                    total = total - (size * of(self.run[j])).sum(-1)
                 for linear, s in zip(op.maps, op.of):
                     add(s, linear.adjoint(C.reshape(-1, op.width)).reshape(*shape, -1))
                 continue

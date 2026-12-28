@@ -82,6 +82,7 @@ from n2v.utils.whole_inputs import reads_only_whole_part, whole_values  # noqa: 
 from n2v.refine import LinearSpec, Status, verify_refine_input_crown, verify_refine_phases  # noqa: E402
 from n2v.nn.relational import coupling_holds  # noqa: E402
 from n2v.refine.chain import linear_relu_chain  # noqa: E402
+from n2v.refine.formula import TooManySets, lower_rows, unsafe_sets  # noqa: E402
 from n2v.refine.graph import agrees, lower_graph  # noqa: E402
 from n2v.refine.graph_split import Region, verify_regions  # noqa: E402
 from n2v.refine.pair import box_of_equal_inputs, coupled_chain  # noqa: E402
@@ -503,6 +504,8 @@ _GRAPH_EASY = 2.0
 _GRAPH_SPARSER = 4
 # The most entries in the maps of a graph. More of them are too slow to split.
 _GRAPH_ENTRIES = 2**27
+# Seconds for the splits of a property with products. The proofs that are known take less than one.
+_FORMULA_SECONDS = 10.0
 # From this number of regions on, the splits come before the search, and the
 # search in all regions that are left gets a share of the time.
 _MANY_REGIONS, _MANY_SHARE = 10, 0.3
@@ -1236,6 +1239,43 @@ _NONLINEAR_FALSIFY_SAMPLES = 2000
 
 
 @_restores_global_config
+def _split_formula(model, forward, prop, raw_dims, input_type, seconds):
+    """Decide a property with products by splits of the box over the graph of
+    operations, with the sides of its comparisons as outputs. Returns the
+    outcome, a checked witness (x, y) for SAT, and one line on the outcome.
+
+    A proof also covers a run of the network in 32 bits
+    (`n2v.refine.formula`), because the witnesses are judged by one."""
+    low, high = _proof_box(prop["lb"], prop["ub"], input_type)
+    try:
+        rows, sets = unsafe_sets(prop["assertions"], low, high, _GRAPH_CHOICES)
+    except TooManySets as reason:
+        return "unsupported", None, str(reason)
+    if not sets:
+        return "UNSAT", None, "the comparisons of the property contradict each other"
+    if not all(sets):
+        return "UNKNOWN", None, "a part of the property has no comparison that could be refuted"
+    dims, reasons = [max(d, 1) for d in raw_dims], []
+    lowered = lower_rows(model, dims, rows, reasons)
+    if lowered is None:
+        return "unsupported", None, "; ".join(reasons)
+    net, both = lowered
+    if not agrees(net, both, dims, low, high):
+        return "UNKNOWN", None, "the values of the graph differ from those of the network"
+    choose = np.eye(len(rows))
+    found = verify_regions(net, [Region(low, high, [
+        LinearSpec(choose[list(chosen)], np.zeros(len(chosen))) for chosen in sets])], seconds)
+    parts = f"{found.boxes} parts of the input box"
+    if found.status[0] is Status.UNSAT:
+        return "UNSAT", None, f"{parts} are free of unsafe points"
+    if found.points[0] is not None:
+        witness = _replayed_witness(forward, prop, None, found.points[0], prop["lb"], prop["ub"])
+        if witness is not None:
+            return "SAT", witness, f"a counterexample after {parts}"
+        return "UNKNOWN", None, "a counterexample that the replay did not accept"
+    return "UNKNOWN", None, parts
+
+
 def verify_nonlinear_instance(model, onnx_path, prop, input_shape, input_type,
                               category, vnnlib_path, t0, workers=None):
     """Verify a ``format='nonlinear'`` single-network instance.
@@ -1249,7 +1289,8 @@ def verify_nonlinear_instance(model, onnx_path, prop, input_shape, input_type,
     constraints on the witness and the output constraints on the replayed
     output exactly, in float64 and in the checker's float32). The replayed
     output is finite-checked first so a NaN/Inf forward can never satisfy a
-    `!=` conjunct and emit a spurious `sat`. Stage 2 (sound reach): propagate the proof box
+    `!=` conjunct and emit a spurious `sat`. Stage 2 (:func:`_split_formula`):
+    splits of the box. Stage 3 (sound reach): propagate the proof box
     (:func:`_proof_box`) through the network and
     evaluate the assertion conjunction over the reach set with three-valued
     affine/interval arithmetic -> ``unsat`` when provably violation-free,
@@ -1316,7 +1357,21 @@ def verify_nonlinear_instance(model, onnx_path, prop, input_shape, input_type,
         logger.warning("nonlinear falsification failed: %s", e)
     stages.append(_stage("falsify", "UNKNOWN", began, note))
 
-    # Stage 2: sound reachability. Each configured sound method is tried in
+    # Stage 2: splits of the input box, with the property as part of the network.
+    began, checked = time.time(), None
+    try:
+        outcome, checked, note = _split_formula(
+            model, make_onnx_forward(onnx_path), prop, input_shape, input_type, _FORMULA_SECONDS)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("error in the splits: %s", e)
+        outcome, note = "error", f"{type(e).__name__}: {e}"
+    stages.append(_stage("formula splits", outcome, began, note))
+    if outcome == "SAT":
+        return _answer(RESULT_SAT, t0, stages, format_counterexample(checked[0], checked[1], vnnlib_path))
+    if outcome == "UNSAT":
+        return _answer(RESULT_UNSAT, t0, stages)
+
+    # Stage 3: sound reachability. Each configured sound method is tried in
     # turn; an op unsupported in one method (NotImplementedError) skips to the
     # next rather than abandoning the rest (a later method may still prove it).
     net = NeuralNetwork(model)
