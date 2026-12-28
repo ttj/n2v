@@ -15,7 +15,7 @@ import torch
 from onnx import TensorProto, helper, numpy_helper
 
 from n2v.refine.graph import Convolution, GraphNet, LastAxis, Matrix, Op, agrees, lower_graph
-from n2v.refine.graph_bounds import GraphBatch, _least_quadratic, _lines, _range
+from n2v.refine.graph_bounds import _LOST, GraphBatch, _least_quadratic, _lines, _range
 from n2v.refine.graph_split import Region, _cut, _sums, verify_regions
 from n2v.refine.types import LinearSpec, Status
 from n2v.utils.model_loader import load_onnx
@@ -418,7 +418,8 @@ def test_error_of_every_step_is_counted():
     x = rng.normal(size=(1, 3))
     batch = GraphBatch(net, x, x, vary=np.arange(3)[None])
     for j in range(1, len(net.ops)):
-        assert (batch.hi[j] - batch.lo[j] >= 2.0 ** -52 * batch.size[j]).all(), net.ops[j].kind
+        # A ReLU of a negative number is 0 without an error. Its size has only the reserve for tiny products.
+        assert (batch.hi[j] - batch.lo[j] >= 2.0 ** -52 * (batch.size[j] - 2 * _LOST)).all(), net.ops[j].kind
     low, _ = batch.outputs(torch.eye(3, dtype=torch.float64)[None], torch.zeros((1, 3), dtype=torch.float64))
     assert (net(torch.as_tensor(x)) - low >= 2.0 ** -50 * batch.size[-1]).all()
 

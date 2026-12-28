@@ -55,6 +55,7 @@ _MOVES = _SAME_ENTRIES + (OnnxSlice, ConverterSlice, OnnxSliceV9, OnnxGather, On
 
 # A matrix with more nonzero entries than this is not multiplied out.
 _MAX_ENTRIES = 3_000_000
+_LEAST = 1e-250             # products of constants below this are refused
 # A matrix is kept dense from this share of nonzero entries on.
 _DENSE = 0.15
 
@@ -337,6 +338,19 @@ def evaluate(op: Op, x: List[torch.Tensor], batch: int) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
+def _least(x) -> float:
+    """The least magnitude that is not 0."""
+    x = np.abs(x)
+    return float(np.min(x, where=x > 0, initial=np.inf))
+
+
+def _no_underflow(first, *others) -> None:
+    """Refuse products that float64 cannot hold. The error of a number is counted as a share of its magnitude, and a
+    product that becomes 0 has none."""
+    if _least(first) * min(map(_least, others), default=np.inf) < _LEAST:
+        raise _Unsupported("numbers whose product is too small for float64")
+
+
 @dataclass
 class _Linear:
     """A value of the graph: the sum of matrices times values of operations,
@@ -361,12 +375,14 @@ class _Linear:
 
     def times(self, T: sp.csr_matrix, size: sp.csr_matrix, shape, k: int) -> "_Linear":
         """T times this value. `size` and k are the magnitudes and the count of T."""
+        _no_underflow(size.data, self.b_size, *(M.data for _, M in self.parts.values()))
         terms = _most(T.tocsr())
         return _Linear(tuple(shape), {j: ((T @ W).tocsr(), (size @ M).tocsr()) for j, (W, M) in self.parts.items()},
                        T @ self.b, size @ self.b_size, self.k + k + terms + 1)
 
     def scaled(self, factor: np.ndarray, size: np.ndarray, k: int) -> "_Linear":
         """The entries times factors."""
+        _no_underflow(size, self.b_size, *(M.data for _, M in self.parts.values()))
         D, E = sp.diags(factor).tocsr(), sp.diags(size).tocsr()
         return _Linear(self.shape, {j: ((D @ W).tocsr(), (E @ M).tocsr()) for j, (W, M) in self.parts.items()},
                        factor * self.b, size * self.b_size, self.k + k + 1)
@@ -506,8 +522,9 @@ class _Reader:
             if W.shape[0] == W.shape[1] and W.nnz == W.shape[0] and (W != sp.identity(W.shape[0], format="csr")).nnz == 0:
                 return j
         order = sorted(v.parts)
-        key = ("affine", v.k, v.b.tobytes(), *(part for j in order for W, M in [v.parts[j]] for part in (
-            j, W.indptr.tobytes(), W.indices.tobytes(), W.data.tobytes(), M.data.tobytes()))) if v.b.size <= 4096 else None
+        # The magnitudes belong to the key: numbers that are equal in float64 can stand for different real values.
+        key = ("affine", v.k, v.b.tobytes(), v.b_size.tobytes(), *(part for j in order for X in v.parts[j] for part in (
+            j, X.indptr.tobytes(), X.indices.tobytes(), X.data.tobytes()))) if v.b.size <= 4096 else None
         if key is not None and key in self.known:
             return self.known[key]
         self.add(Op("affine", v.b.size, tuple(order), tuple(Matrix(*v.parts[j]) for j in order),
@@ -629,7 +646,9 @@ class _Reader:
         mean, var, weight, bias = (other if p is None else p.detach().double().numpy() for p, other in (
             (module.running_mean, None), (module.running_var, None), (module.weight, np.ones(module.num_features)),
             (module.bias, np.zeros(module.num_features))))
+        _no_underflow(weight, 1 / np.sqrt(var + module.eps))
         scale = weight / np.sqrt(var + module.eps)              # three roundings, counted twice
+        _no_underflow(mean, scale)
         shape = (1, mean.size, *[1] * (len(x.shape) - 2))
         factor = _Linear(shape, {}, scale, np.abs(scale), 6)
         shift = _Linear(shape, {}, bias - mean * scale, np.abs(bias) + np.abs(mean * scale), 9)

@@ -28,7 +28,9 @@ a safety factor. The forms put this error into r. The backward pass takes the
 coefficients it has computed as given, so an error in them counts once, times
 the size of the value they stand for. The lines of an operation are moved
 outward by more than their own rounding. Sigmoid, tanh, sine and cosine are
-taken to be right to 2^-45.
+taken to be right to 2^-45. A product that is too small for float64 becomes 0,
+and so does its magnitude. So each value and each coefficient has an error of
+_LOST besides.
 
 An operation with `Op.run` also has an error of its own. Its value is f(x) + e
 with |e| at most `run` times its size: the sum of the magnitudes for an affine
@@ -50,6 +52,7 @@ _U = 2.0 ** -53
 _ELEMENTARY = 2.0 ** -44            # the error of sigmoid, tanh, sine and cosine, with a reserve
 _WAVE = 6.0, 1e5                    # sines on wider intervals, or further out, are only known to be in [-1, 1]
 _TINY = 1e-30                       # more than 32-bit products lose together when they underflow
+_LOST = 1e-290                      # more than all products of a pass lose that are too small for float64
 _ROWS = 64                          # backward passes for one operation on one box
 _JOINT = 12                         # changing inputs up to which the products are bounded jointly
 
@@ -249,6 +252,11 @@ class GraphBatch:
             self.run[j] = error = self.net.ops[j].run * cost + _TINY
             r = (r + error) * (1 + 4 * _U)
             lo, hi = (lo - error) - 4 * _U * (lo.abs() + error), (hi + error) + 4 * _U * (hi.abs() + error)
+        if self.net.ops[j].kind not in ("input", "relu", "floor"):
+            r = r + _LOST
+            lo, hi = lo - _LOST, hi + _LOST
+        elif j:
+            r = r + _LOST
         reach = A.abs().sum(1)
         size = (c.abs() + reach + r) * (1 + self.K)
         half = reach + r + self.K * size
@@ -272,7 +280,7 @@ class GraphBatch:
             sizes = sizes + linear.size(torch.cat([self.r[s], self.size[s], radius]))
         both = both.reshape(B, k + 2, op.width)
         r, size, radius = sizes.reshape(3, B, op.width)
-        self.cost[j] = (size + op.b_size) * (1 + self.K)
+        self.cost[j] = (size + op.b_size) * (1 + self.K) + _LOST
         # The middle and the radius are at most twice the size.
         middle, radius = both[:, 1] + op.b, radius + 4 * self.K * self.cost[j]
         r = r * (1 + self.K) + self.K * self.cost[j]
@@ -291,7 +299,7 @@ class GraphBatch:
             l, u = torch.where(outside, 0.0, l), torch.where(outside, 0.0, u)
         slope, low, high = op.table.lines(l, u) if op.kind == "piecewise" else _lines(op.kind, l, u)
         first = _relu_relax(l, u)[0] if op.kind == "relu" else slope
-        size = torch.maximum(first.abs(), slope.abs()) * self.size[s] + low.abs() + high.abs()
+        size = torch.maximum(first.abs(), slope.abs()) * self.size[s] + low.abs() + high.abs() + _LOST
         self.lines[j] = first, slope, low, high, size
         self._store(slope * self.c[s] + (low + high) / 2, slope[:, None] * self.A[s],
                     slope.abs() * self.r[s] + (high - low) / 2 + self.K * size,
@@ -304,7 +312,7 @@ class GraphBatch:
         joint = self.half[a] * self.half[b] <= 1.5 * s * t
         p, s = torch.where(joint, self.c[a], p), torch.where(joint, self.half[a], s)
         q, t = torch.where(joint, self.c[b], q), torch.where(joint, self.half[b], t)
-        size = q.abs() * self.size[a] + p.abs() * self.size[b] + (p * q).abs() + s * t
+        size = q.abs() * self.size[a] + p.abs() * self.size[b] + (p * q).abs() + s * t + _LOST
         self.lines[j] = q, p, -p * q, s * t, size
         # What is left of s t without the product of the linear parts, where that one is bounded jointly.
         rest = s * t - self.A[a].abs().sum(1) * self.A[b].abs().sum(1)
@@ -377,7 +385,7 @@ class GraphBatch:
             if j not in L:
                 continue
             op, C = self.net.ops[j], L.pop(j)
-            size = C.abs()
+            size = C.abs() + _LOST
             if j in self.run:
                 total = total - (size * of(self.run[j])).sum(-1)
             if op.kind == "affine":
@@ -422,9 +430,9 @@ class GraphBatch:
         C = L.pop(0, None)
         if C is None:
             C = rows.new_zeros((*shape, self.net.inputs))
-        cost = cost + (C.abs() * of(self.size[0])).sum(-1)
+        cost = cost + ((C.abs() + _LOST) * of(self.size[0])).sum(-1)
         total = total + (C * of(self.c[0]) - C.abs() * of(self.radius)).sum(-1)
-        return total - 1.01 * self.K * cost - 1e-290, C
+        return total - 1.01 * self.K * cost - _LOST, C
 
     def outputs(self, rows: torch.Tensor, g: torch.Tensor, losses: Optional[dict] = None, above: Optional[dict] = None):
         """Lower bounds of rows y - g over each box, for rows (B, R, m) and g
@@ -435,7 +443,7 @@ class GraphBatch:
         # linear function belongs to the margin: here it is the constant one.
         lo, hi = self.lo[-1][:, None], self.hi[-1][:, None]
         ends = torch.where(rows > 0, rows * lo, rows * hi)
-        alone = ends.sum(-1) - g - self.K * (ends.abs().sum(-1) + g.abs())
+        alone = ends.sum(-1) - g - self.K * (ends.abs().sum(-1) + g.abs()) - _LOST
         better = (alone > 0) & ~(margin > 0)
         margin, C = torch.where(better, alone, margin), torch.where(better[..., None], 0.0, C)
         return torch.where(self.valid[:, None], margin, -np.inf), C

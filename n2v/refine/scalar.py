@@ -32,6 +32,7 @@ _AT_ONCE = 2 ** 23                  # numbers in one step of a table
 
 Polynomial = Tuple[Fraction, Fraction, Fraction]
 _ZERO = (Fraction(0),) * 3
+_LEAST = 1e-250                     # sizes below this are not used, so none becomes 0
 
 
 class Piecewise:
@@ -59,8 +60,10 @@ class Piecewise:
         return c0 + x * (c1 + x * c2)
 
     @staticmethod
-    def combine(terms: Iterable[Tuple["Piecewise", float, float]], b: float, b_size: float, count: int = 0) -> "Piecewise":
-        """The sum of functions times weights, plus b. A term has its weight and the size of it."""
+    def combine(terms: Iterable[Tuple["Piecewise", float, float]], b: float, b_size: float, count: int = 0
+                ) -> Optional["Piecewise"]:
+        """The sum of functions times weights, plus b. A term has its weight and the size of it. None if a size is too
+        small for float64."""
         terms = list(terms)
         total, steps = [Fraction(b), Fraction(0), Fraction(0)], {}
         size, start, end = [b_size, 0.0, 0.0], None, None
@@ -69,6 +72,8 @@ class Piecewise:
             for i in range(3):
                 total[i] += w * f.pieces[0][i]
                 size[i] += weight_size * f.size[i]
+                if weight_size and f.size[i] and weight_size * f.size[i] < _LEAST:
+                    return None
             for at, before, after in zip(f.breaks, f.pieces, f.pieces[1:]):
                 step = steps.setdefault(at, [Fraction(0)] * 3)
                 for i in range(3):
@@ -138,7 +143,7 @@ class Piecewise:
                 return None
             pieces.append((p[0] * q[0], p[0] * q[1] + p[1] * q[0], p[0] * q[2] + p[1] * q[1] + p[2] * q[0]))
         s, t = self.size, other.size
-        if s[1] * t[2] or s[2] * t[1] or s[2] * t[2]:
+        if any(s[i] and t[j] and (i + j > 2 or s[i] * t[j] < _LEAST) for i in range(3) for j in range(3)):
             return None
         size = (s[0] * t[0], s[0] * t[1] + s[1] * t[0], s[0] * t[2] + s[1] * t[1] + s[2] * t[0])
         limits = [[v for v in pair if v is not None] for pair in ((self.start, other.start), (self.end, other.end))]
