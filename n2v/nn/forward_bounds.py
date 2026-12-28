@@ -74,7 +74,8 @@ class ForwardSearch:
     """Proofs for the outputs y of a network over a box. ``net`` comes from ``load_conv_onnx``.
 
     ``memory`` limits the bytes of all symbols of one value. ReLUs and maxima beyond it go into r, the largest ones
-    last. A box in which more than ``most`` inputs change is left alone. After ``prove``, ``parts`` is the number of boxes and ``witness`` an input that seems to be a counterexample.
+    last. A box in which more than ``most`` inputs change is left alone. After ``prove``, ``parts`` is the number of
+    boxes and ``witness`` an input that seems to be a counterexample.
     """
 
     def __init__(self, net: ConvNet, device="cpu", log=None, memory=None, most=2000):
@@ -247,7 +248,7 @@ class ForwardSearch:
             raise _TimeUp
 
     def bound(self, lb, ub, G, g):
-        """Lower bounds of G y - g over the box, [S], and how much each input that changes adds to them, [free, S]."""
+        """Lower bounds of G y - g over the box, [S], and the parts of the inputs that change in them, [free, S]."""
         net, last = self.net, len(self.net.shapes) - 1
         real = dict(dtype=torch.float64, device=net.device)
         lb, ub = (torch.as_tensor(np.asarray(z, dtype=np.float64), **real).flatten() for z in (lb, ub))
@@ -278,11 +279,11 @@ class ForwardSearch:
             y = self._affine(rows, value[last])
         finally:
             net.shapes.pop()
-        effect = torch.zeros((len(self.free), len(g)), **real)
+        line = torch.zeros((len(self.free), len(g)), **real)
         for start, x in y.G:
-            part = effect[start:start + len(x)]
-            part += x[:len(part)].abs()
-        return (y.h - y.reach())[0], effect
+            part = line[start:start + len(x)]
+            part += x[:len(part)]
+        return (y.h - y.reach())[0], line
 
     # ---- the search ----
 
@@ -315,7 +316,7 @@ class ForwardSearch:
                     return False
                 self.parts += 1
                 try:
-                    low, effect = self.bound(lb, ub, G, g)
+                    low, line = self.bound(lb, ub, G, g)
                 except (_TimeUp, torch.cuda.OutOfMemoryError) as e:
                     self.log("stopped", type(e).__name__)
                     return False
@@ -325,19 +326,21 @@ class ForwardSearch:
                 if not still:
                     continue
                 left, best = [left[i] for i in still], [best[i] for i in still]
-                x = lb + (ub - lb) / 2
-                y = net.forward(torch.as_tensor(x, **real).reshape(1, *net.shapes[0]))[last][0]
-                if any(bool((G[members[k]] @ y <= g[members[k]]).all()) for k in left):
-                    self.witness = x
-                    return False
                 k = min(range(len(left)), key=lambda i: float(best[i].values))
-                row = members[left[k]][best[k].indices]
-                if not len(effect):
+                line = line[:, members[left[k]][best[k].indices]]   # of the row that is closest to a proof
+                middle, corner, free = lb + (ub - lb) / 2, lb.copy(), self.free.cpu().numpy()
+                corner[free] = np.where(line.cpu().numpy() > 0, lb[free], ub[free])
+                for x in (middle, corner):                          # where that row is least on its line
+                    y = net.forward(torch.as_tensor(x, **real).reshape(1, *net.shapes[0]))[last][0]
+                    if any(bool((G[members[k]] @ y <= g[members[k]]).all()) for k in left):
+                        self.witness = x
+                        return False
+                if not len(line):
                     return False
-                i = int(self.free[int(effect[:, row].argmax())])
-                if not lb[i] < x[i] < ub[i]:
+                i = int(free[int(line.abs().argmax())])
+                if not lb[i] < middle[i] < ub[i]:
                     return False
                 high, low_half = lb.copy(), ub.copy()
-                high[i], low_half[i] = x[i], x[i]
+                high[i], low_half[i] = middle[i], middle[i]
                 todo += [(high, ub, left), (lb, low_half, left)]
         return True
