@@ -20,6 +20,7 @@ as in `n2v.refine.chain`. A cast to another floating type changes nothing.
 
 import copy
 import operator
+import functools
 import warnings
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
@@ -126,6 +127,33 @@ def _csr(W) -> torch.Tensor:
                                        size=W.shape, check_invariants=True)
 
 
+# From this number of products on, rows that repeat are multiplied once.
+_REPEATS = 2**26
+_AT_ONCE = 2**14                # rows that are compared at once
+
+
+@functools.lru_cache(maxsize=32)
+def _weights(count: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    return torch.rand(count, generator=torch.Generator().manual_seed(0), dtype=dtype).to(device)
+
+
+def _times(rows: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
+    """rows @ matrix. A network that works on tokens meets the same row many times: zeros where a token does not
+    change, and the tokens that parts or regions share."""
+    if len(rows) * matrix.numel() < _REPEATS:
+        return rows @ matrix
+    key = rows @ _weights(rows.shape[1], rows.dtype, rows.device)
+    values, group = torch.unique(key, return_inverse=True)
+    if 2 * len(values) > len(rows):
+        return rows @ matrix
+    number = torch.arange(len(rows), device=rows.device)
+    first = torch.full((len(values),), len(rows), device=rows.device).scatter_reduce_(0, group, number, "amin")
+    # Equal keys only suggest equal rows. NaN is not equal to itself and ends here too.
+    if not all((part == rows[first[at]]).all() for part, at in zip(rows.split(_AT_ONCE), group.split(_AT_ONCE))):
+        return rows @ matrix
+    return (rows[first] @ matrix)[group]
+
+
 class LastAxis(_Movable):
     """x -> x C on the last axis of a tensor (..., q), for an exact (q, r) matrix C of the file."""
 
@@ -136,7 +164,7 @@ class LastAxis(_Movable):
         self.terms, self.entries = max(C.shape), blocks * C.size
 
     def _on_blocks(self, x, matrix):
-        return (x.reshape(-1, matrix.shape[0]) @ matrix).reshape(len(x), -1)
+        return _times(x.reshape(-1, matrix.shape[0]), matrix).reshape(len(x), -1)
 
     def forward(self, x):
         return self._on_blocks(x, self.C)
