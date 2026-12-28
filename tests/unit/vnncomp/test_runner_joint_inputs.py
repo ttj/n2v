@@ -2,6 +2,7 @@
 by gradients, also through the 8-bit rounding of a quantized network, and
 the original file decides. It never answers unsat."""
 
+import math
 import os
 import sys
 
@@ -193,6 +194,41 @@ def test_a_counterexample_behind_signs_is_found(tmp_path, monkeypatch, radius, e
         assert len(x) == SIZE and np.abs(x).max() <= np.float32(radius) and y[0] <= y[1]
 
 
+def _far_and_near_signs(tmp_path):
+    """Class 1 wins when the inputs follow a fixed direction and flip 8 signs that are close to 0. 32 signs with
+    large arguments never flip, and their weights point the other way."""
+    first = _weights()[0]
+    near, far = np.tile(first[:, None], (1, 8)), np.tile(-20 * first[:, None], (1, 32))
+    inits = {"W": np.hstack([near, far]).astype(np.float32),
+             "b": np.repeat(np.float32([-0.8 * SIZE, 1000 * SIZE]), [8, 32]),
+             "V": np.array([[-1, 1]] * 40, np.float32), "c": np.array([32, -32], np.float32)}
+    nodes = [helper.make_node("MatMul", ["X", "W"], ["a"]), helper.make_node("Add", ["a", "b"], ["s"]),
+             helper.make_node("Sign", ["s"], ["d"]), helper.make_node("MatMul", ["d", "V"], ["e"]),
+             helper.make_node("Add", ["e", "c"], ["Y"])]
+    graph = helper.make_graph(
+        nodes, "g", [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, SIZE])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 2])],
+        [numpy_helper.from_array(value, name) for name, value in inits.items()])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    path = str(tmp_path / "far.onnx")
+    onnx.save(model, path)
+    return path
+
+
+@pytest.mark.parametrize("batches", [True, False])
+def test_signs_that_cannot_flip_do_not_lead_the_search(tmp_path, monkeypatch, batches):
+    monkeypatch.setattr(R, "_card_for_the_search", lambda: "cpu" if batches else None)
+    monkeypatch.setattr(R, "_SLOPE_STARTS", 0 if batches else 8)
+    path = _far_and_near_signs(tmp_path)
+    box = {"lb": -np.ones(SIZE), "ub": np.ones(SIZE),
+           "prop": [{"Hg": HalfSpace(np.array([[1.0, -1.0]]), np.zeros((1, 1)))}]}
+    x, y = R._search_with_slopes(path, {"pairs": [box]}, [box])
+    run = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    y = run.run(None, {"X": np.float32(x).reshape(1, -1)})[0][0]
+    assert np.abs(x).max() <= 1 and y[0] <= y[1]
+
+
 @pytest.mark.parametrize("batches", [True, False])
 def test_the_search_behind_signs_runs_in_batches(tmp_path, monkeypatch, batches):
     """With a graphics card many points move at once. When the network does not run on a batch, single points do."""
@@ -218,3 +254,11 @@ def test_the_search_behind_signs_runs_in_batches(tmp_path, monkeypatch, batches)
     run = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     y = run.run(None, {"X": np.float32(x).reshape(1, -1)})[0][0]
     assert y[0] <= y[1]
+
+
+def test_the_slope_of_a_sign_keeps_the_shape_of_its_numbers():
+    for shape in [(), (3,), (5, 2), (2, 3, 4, 4)]:
+        x = torch.linspace(-1, 2, math.prod(shape)).reshape(shape).requires_grad_(True)
+        y = R._SignWithSlope()(x)
+        slope, = torch.autograd.grad(y.sum(), x)
+        assert torch.equal(y, torch.sign(x)) and slope.shape == x.shape and (slope > 0).all()

@@ -589,6 +589,10 @@ def _whole_cases(model, onnx_path, raw_dims, input_type, prop, pairs):
 # The share of the time left for a search with replaced slopes, its steps, and
 # the points it starts from.
 _SLOPE_SHARE, _SLOPE_STEPS, _SLOPE_STARTS = 0.5, 30, 50
+# The widths of the step that stands for a sign, as shares of the mean size of
+# its arguments. A wide step gives signs a slope that no input of a small box
+# can flip, and a narrow one leaves few signs with a slope.
+_SIGN_WIDTHS = (0.1, 0.3, 0.03, 1.0)
 
 # `_search_in_eight_bits`: its share of the time, the steps from each start,
 # the steps between two looks at the tensors that have no model, and the first
@@ -599,24 +603,30 @@ _EIGHT_BIT_INSIDE = 0.2
 
 
 class _SmoothSign(torch.autograd.Function):
-    """The sign with the slope of a smooth step that is as wide as the numbers
-    of the tensor are large. The sign itself has the slope 0."""
+    """The sign with the slope of a smooth step. The sign itself has the slope
+    0. `shares` are the widths of the step for the points of a batch in turn,
+    in units of the mean size of the numbers."""
 
     @staticmethod
-    def forward(ctx, x):
+    def forward(ctx, x, shares):
         ctx.save_for_backward(x)
+        ctx.shares = shares
         return torch.sign(x)
 
     @staticmethod
     def backward(ctx, slope):
         x, = ctx.saved_tensors
-        width = x.abs().mean() + 1e-9
-        return slope / (1 + (x / width) ** 2) / width
+        turn = torch.arange(x.shape[0] if x.dim() else 1, device=x.device) % len(ctx.shares)
+        shares = x.new_tensor(ctx.shares)[turn]
+        width = (x.abs().mean() + 1e-9) * shares.reshape([-1] + [1] * (x.dim() - 1) if x.dim() else [])
+        return slope / (1 + (x / width) ** 2) / width, None
 
 
 class _SignWithSlope(torch.nn.Module):
+    shares = _SIGN_WIDTHS
+
     def forward(self, x):
-        return _SmoothSign.apply(x)
+        return _SmoothSign.apply(x, self.shares)
 
 
 def _operators(path):
@@ -701,6 +711,9 @@ def _search_with_slopes(onnx_path, prop, pairs):
             if time.monotonic() > end:
                 return None
             model = model or _gradient_model(onnx_path, compares)
+            for module in model.modules():
+                if isinstance(module, _SignWithSlope):          # one point at a time, so the starts take turns
+                    module.shares = _SIGN_WIDTHS[start % len(_SIGN_WIDTHS):][:1]
             z = torch.tensor(x, dtype=torch.float32, requires_grad=True)
             y = model(*(z[a:b].reshape(shape) for shape, a, b in zip(shapes, ends[:-1], ends[1:])))
             y = torch.cat([part.reshape(-1) for part in (y if isinstance(y, (tuple, list)) else [y])]).double()
