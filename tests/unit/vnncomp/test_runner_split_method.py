@@ -131,9 +131,40 @@ def test_a_point_that_the_file_does_not_confirm_is_no_counterexample(tmp_path, e
 
 
 @pytest.mark.parametrize("category,method", [
-    ("cifar100_2024", "split"), ("tinyimagenet_2024", "split"), ("vggnet16_2022", "forward")])
-def test_the_categories_use_it(category, method):
-    assert (method, {}) in R.get_config(category, "x.onnx", "y.vnnlib")["reach_methods"]
+    ("cifar100_2024", "split"), ("tinyimagenet_2024", "split"), ("vggnet16_2022", "forward"), ("yolo_2023", "split"),
+    ("challenging_certified_training_2026", "split"), ("relusplitter", "split"), ("relusplitter_2026", "split"),
+    ("malbeware", "split"), ("safenlp_2024", "split"), ("cora_2024", "split"), ("metaroom_2023", "split"),
+    ("soundnessbench", "split"), ("soundnessbench_2026", "split")])
+def test_the_categories_use_it_first(category, method):
+    assert R.get_config(category, "x.onnx", "y.vnnlib")["reach_methods"][0] == (method, {})
+
+
+def test_what_the_search_leaves_open_goes_to_the_next_method(tmp_path, monkeypatch):
+    """The search proves the first of two regions and gets a part of the time. The next method sees the second one."""
+    seen, limits = [], []
+
+    def prove(self, lb, ub, *rows, seconds=float("inf"), **options):
+        limits.append(seconds)
+        return len(limits) == 1
+
+    def verify(reach_sets, prop):
+        seen.append(prop)
+        return original(reach_sets, prop)
+    original = R.verify_specification
+    monkeypatch.setattr(R, "verify_specification", verify)
+    monkeypatch.setattr(R, "get_config", lambda *a, **k: {
+        "reach_methods": [("split", {}), ("approx", {})], "n_rand": 50, "falsify_method": "random"})
+    monkeypatch.setattr(ENGINES["split"], "prove", prove)
+    monkeypatch.setattr(R, "_split_stages", lambda chain: [])
+    monkeypatch.setattr(R, "_graph_of", lambda *a, **k: None)
+    spec = _spec(tmp_path / "s.vnnlib", ["(>= Y_0 100)"], boxes=((0.1, 0.3), (0.5, 0.6)))
+    R._arm_timeout(40)
+    try:
+        answer = R.verify_instance(_net(tmp_path / "n.onnx"), spec, "any", workers=1)
+    finally:
+        R._disarm_timeout()
+    assert answer["result"] == "unsat" and [s["method"] for s in answer["stages"]] == ["falsify", "split", "approx"]
+    assert len(seen) == 1 and limits[0] < 0.6 * 40
 
 
 def test_the_time_left_limits_the_search(tmp_path, engine, monkeypatch):

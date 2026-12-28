@@ -94,7 +94,7 @@ BENCHMARK_CONFIGS = {
     'challenging_certified_training_2026': {
         # CNN7: exact never finishes (burns the whole budget) -> approx-only (sound);
         # random falsify (PGD too slow on CNN7, like cifar100/tinyimagenet).
-        'reach_methods': [('approx', {})],
+        'reach_methods': [('split', {}), ('approx', {})],
         'n_rand': 100,
         'falsify_method': 'random',
     },
@@ -109,7 +109,7 @@ BENCHMARK_CONFIGS = {
 
     'relusplitter_2026': {
         # Mirror relusplitter (relax-area 1.0); avoids the exact-star timeout.
-        'reach_methods': [('approx', {'relax_factor': 1.0, 'relax_method': 'area'})],
+        'reach_methods': [('split', {}), ('approx', {'relax_factor': 1.0, 'relax_method': 'area'})],
         'n_rand': 100,
         # Default 'random+pgd' (500 grad steps on 784-dim) burned ~94s finding
         # no CE on these safe MNIST specs, starving the fast (~30s) sound reach
@@ -145,10 +145,12 @@ BENCHMARK_CONFIGS = {
         # Resolved by get_config() using onnx_path
         'reach_methods_by_model': {
             '-set': [
+                ('split', {}),
                 ('approx', {'relax_factor': 0.5, 'relax_method': 'area'}),
                 ('approx', {}),
             ],
             '_default': [
+                ('split', {}),
                 ('approx', {'relax_factor': 0.7, 'relax_method': 'area'}),
             ],
         },
@@ -175,12 +177,12 @@ BENCHMARK_CONFIGS = {
 
     'malbeware': {
         # NNV overwrite bug: only exact-star runs
-        'reach_methods': [('exact', {})],
+        'reach_methods': [('split', {}), ('exact', {})],
         'n_rand': 100,
     },
 
     'metaroom_2023': {
-        'reach_methods': [('approx', {})],
+        'reach_methods': [('split', {}), ('approx', {})],
         'n_rand': 100,
     },
 
@@ -196,7 +198,7 @@ BENCHMARK_CONFIGS = {
     },
 
     'safenlp_2024': {
-        'reach_methods': [('approx', {}), ('exact', {})],
+        'reach_methods': [('split', {}), ('approx', {}), ('exact', {})],
         'n_rand': 500,
     },
 
@@ -221,7 +223,7 @@ BENCHMARK_CONFIGS = {
         # A/B-verified this keeps every SAT 'strong' found (0 regressions) at
         # ~2.5x the speed, so Square runs within budget. n_rand held at 5000 (no
         # coverage cut); n_iters=20000 mirrors sat_relu.
-        'reach_methods': [('approx', {}), ('exact', {})],
+        'reach_methods': [('split', {}), ('approx', {}), ('exact', {})],
         'n_rand': 5000,
         'falsify_method': 'random+square',
         'falsify_kwargs': {'n_iters': 20000},
@@ -231,7 +233,7 @@ BENCHMARK_CONFIGS = {
         # 2026 variant. Same fix as soundnessbench: random+square (drop the
         # budget-eating, gradient-useless APGD) so Square runs on the planted CEs.
         # A/B-verified 0 regressions vs 'strong', ~2.5x faster.
-        'reach_methods': [('approx', {}), ('exact', {})],
+        'reach_methods': [('split', {}), ('approx', {}), ('exact', {})],
         'n_rand': 5000,
         'falsify_method': 'random+square',
         'falsify_kwargs': {'n_iters': 20000},
@@ -304,6 +306,7 @@ BENCHMARK_CONFIGS = {
         'falsify_method': 'random+apgd',
         'falsify_kwargs': {'n_restarts': 1, 'n_steps': 30},
         'reach_methods': [
+            ('split', {}),
             ('approx', {'relax_factor': 1.0, 'relax_method': 'area'}),
         ],
         'n_rand': 100,
@@ -340,7 +343,7 @@ BENCHMARK_CONFIGS = {
     'yolo_2023': {
         # ZERO-RISK: was probabilistic. Sound approx (TinyYOLO is small; may prove
         # holds, else unknown). random falsify (PGD too slow for TinyYOLO).
-        'reach_methods': [('approx', {})],
+        'reach_methods': [('split', {}), ('approx', {})],
         'n_rand': 100,
         'falsify_method': 'random',
     },

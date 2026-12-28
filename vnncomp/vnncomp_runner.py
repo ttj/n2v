@@ -475,6 +475,9 @@ _SPLIT_CHOICES = 256
 # The share of the time left for the splits of ReLU phases. With one hidden
 # layer they describe the network exactly and run first.
 _PHASE_SHARE_SHALLOW, _PHASE_SHARE_DEEP = 0.8, 0.25
+# The share for the engine on the graphics card when another method follows it,
+# and the share of the last method, which leaves the time to report.
+_ENGINE_SHARE, _ALL_OF_THE_TIME = 0.6, 0.97
 # The parts of a box of two networks that are bounded at once.
 _PAIR_WAVE = 256
 # Splits over the graph of operations (`verify_regions`): the share of the time
@@ -833,7 +836,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     forward = dict(get_config(category, onnx_path, vnnlib_path)["reach_methods"]).get("forward")
     if prop.get("format") != "nonlinear" and forward is not None:
         input_type, witnesses = _onnx_input(onnx_path)[1], []
-        stages.append(_engine_stage("forward", onnx_path, prop["pairs"], input_type, forward, 0.6, witnesses))
+        stages.append(_engine_stage("forward", onnx_path, dict(enumerate(prop["pairs"])), input_type, forward, 0.6,
+                                    witnesses))
         if stages[-1]["outcome"] == "UNSAT":
             return _answer(RESULT_UNSAT, t0, stages)
         for index, x in witnesses:
@@ -1052,12 +1056,13 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     # disjoint.
     # The input set of a pair is its proof box (_proof_box).
     net = NeuralNetwork(model)
-    for method, kwargs in cfg["reach_methods"]:
+    for number, (method, kwargs) in enumerate(cfg["reach_methods"], 1):
         began, open_regions = time.time(), 0
         if method == "forward":                         # it came first
             continue
         if method == "split":
-            stages.append(_engine_stage(method, onnx_path, pairs, input_type, kwargs))
+            share = _ALL_OF_THE_TIME if number == len(cfg["reach_methods"]) else _ENGINE_SHARE
+            stages.append(_engine_stage(method, onnx_path, open_pairs, input_type, kwargs, share))
             if stages[-1]["outcome"] == "UNSAT":
                 return _answer(RESULT_UNSAT, t0, stages)
             continue
@@ -1318,11 +1323,12 @@ def _open_pairs(prove, pairs, input_type):
     return open_pairs
 
 
-def _engine_stage(method, onnx_path, pairs, input_type, options, share=0.97, witnesses=None):
+def _engine_stage(method, onnx_path, open_pairs, input_type, options, share=_ALL_OF_THE_TIME, witnesses=None):
     """The proof attempt on the network as the file holds it, on the graphics card if there is one: with bounds and
     splits of the ReLUs ("split"), or with forward passes for boxes in which few inputs change ("forward"). The
     second one may append (number of a region, an input that seems to be a counterexample) to ``witnesses``.
-    ``share`` is the part of the time left that it may use, less than 1 so that the stage can still report."""
+    ``open_pairs`` maps the numbers of the regions to them, and loses those that are proved. ``share`` is the part
+    of the time left that the stage may use."""
     from n2v.nn.conv_bounds import Search, load_conv_onnx, property_rows
     from n2v.nn.forward_bounds import ForwardSearch
     began, end = time.time(), time.monotonic() + _share_of_time(share)
@@ -1331,7 +1337,10 @@ def _engine_stage(method, onnx_path, pairs, input_type, options, share=0.97, wit
     except NotImplementedError as e:
         logger.warning("the method %s does not cover this network: %s", method, e)
         return _stage(method, "unsupported", began, str(e))
-    for index, pair in enumerate(pairs):
+    if not open_pairs:
+        return _stage(method, "UNKNOWN", began, "the property has no region")
+    regions = len(open_pairs)
+    for index, pair in list(open_pairs.items()):
         try:
             proved = search.prove(*_proof_box(pair["lb"], pair["ub"], input_type), *property_rows(pair["prop"]),
                                   **{"seconds": end - time.monotonic(), **options})
@@ -1341,10 +1350,9 @@ def _engine_stage(method, onnx_path, pairs, input_type, options, share=0.97, wit
         if not proved:
             if witnesses is not None and getattr(search, "witness", None) is not None:
                 witnesses.append((index, search.witness))
-            return _stage(method, "UNKNOWN", began, f"region {index} of {len(pairs)} not proved")
-    if not pairs:
-        return _stage(method, "UNKNOWN", began, "the property has no region")
-    return _stage(method, "UNSAT", began, f"every region proved ({len(pairs)})")
+            return _stage(method, "UNKNOWN", began, f"region {index} not proved, {len(open_pairs)} of {regions} open")
+        del open_pairs[index]
+    return _stage(method, "UNSAT", began, f"every region proved ({regions})")
 
 
 def verify_vit_instance(onnx_path, prop, input_shape, category, t0,
