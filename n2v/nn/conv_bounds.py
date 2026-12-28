@@ -508,6 +508,8 @@ class Search(Parts):
         ascent steps for its ``most`` important ReLUs and ``last`` steps for its goal.
         """
         rows, s, a, b, v = part
+        if not s.shape[1]:                                          # no open ReLUs, no bounds to improve
+            return part
         with torch.no_grad():
             gain = self.gains(rows, s, a, b)[1]
         U, N = gain.shape[1], len(self.root.lb)

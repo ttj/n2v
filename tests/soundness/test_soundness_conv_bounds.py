@@ -665,6 +665,24 @@ def test_open_parts_are_never_dropped(stuck):
         _is_a_partition(signs[rows == k])
 
 
+@pytest.mark.parametrize("kind", ["linear", "stable"])
+def test_a_network_without_open_relus(tmp_path, kind):
+    """The bounds are exact there. A false property stays open without an error, and a true one is proved."""
+    W = np.array([[1.0, -2.0], [0.5, 1.0]], dtype=np.float32)
+    nodes = [helper.make_node("Gemm", ["x", "W"], ["h"], transB=1)]
+    nodes += [helper.make_node("Relu", ["h"], ["r"])] if kind == "stable" else []
+    nodes.append(helper.make_node("Gemm", ["r" if kind == "stable" else "h", "W"], ["y"], transB=1))
+    graph = helper.make_graph(nodes, "net", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+                              [numpy_helper.from_array(W, "W")])
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 12)], ir_version=7), tmp_path / "n.onnx")
+    lb, ub, G = np.array([3.0, 1.0]), np.array([3.5, 1.2]), np.eye(2)[:1]          # both inputs of the ReLUs are positive
+    least = min(float((W @ (W @ x))[0]) for x in np.stack(np.meshgrid(*zip(lb, ub)), -1).reshape(-1, 2))
+    net = cb.load_conv_onnx(str(tmp_path / "n.onnx"))
+    assert cb.Search(net).prove(lb, ub, G, [least - 1e-6], seconds=20)
+    assert not cb.Search(net).prove(lb, ub, G, [least + 1e-6], seconds=20)
+
+
 def test_a_stuck_part_that_stays_open_is_no_proof():
     class Problem(sp.Parts):
         fast_rows, sure_rows = 7, 5
