@@ -643,7 +643,8 @@ def _gradient_model(path, compares_outputs):
 def _search_with_slopes(onnx_path, prop, pairs):
     """A counterexample (x, y) of a network with several inputs or with steps
     that have no slope, by gradient steps of `_gradient_model` from the middle
-    and from random points of each region, or None. The file itself decides on
+    and from random points of each region, or None. With a graphics card many
+    points of a network with one input move at once. The file itself decides on
     each point, in ONNX Runtime. The outputs of a quantized network can depend
     on the processor (`make_onnx_forward`), so there the point also has to be a
     counterexample without the optimization of the graph."""
@@ -670,6 +671,19 @@ def _search_with_slopes(onnx_path, prop, pairs):
     rng, model = np.random.default_rng(0), None
     regions = [(np.ravel(pair["lb"]), np.ravel(pair["ub"]), unsafe_groups(pair["prop"])) for pair in pairs]
     compares = all(not np.any(part.g) for _, _, groups in regions for group in groups for part in group)
+    if not quantized and card is not None and len(shapes) == 1:
+        model = _gradient_model(onnx_path, compares)
+        try:
+            found, starts = attack(
+                model, regions, shapes[0][1:], end - time.monotonic(),
+                lambda k, x: _replayed_witness(forward, prop, regions[k][2], x, *regions[k][:2]),
+                reference=lambda x: model(torch.as_tensor(np.float32(x)).reshape(shapes[0])).detach().numpy(),
+                device=card)
+        except Exception as e:  # noqa: BLE001
+            found, starts = None, 0
+            logger.warning("no search in batches with replaced slopes: %s", e)
+        if starts:
+            return found
     for start, (lb, ub, groups) in itertools.product(range(_SLOPE_STARTS), regions):
         rows = [[(torch.tensor(part.G), torch.tensor(part.g).reshape(-1)) for part in group] for group in groups]
         x = (lb + ub) / 2 if start == 0 else lb + (ub - lb) * rng.random(lb.size)

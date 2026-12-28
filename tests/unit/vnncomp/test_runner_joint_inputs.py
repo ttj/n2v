@@ -9,10 +9,12 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
+import torch
 from onnx import TensorProto, helper, numpy_helper
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..', 'vnncomp'))
 import vnncomp_runner as R  # noqa: E402
+from n2v.sets.halfspace import HalfSpace  # noqa: E402
 from n2v.utils.dequantized import without_rounding  # noqa: E402
 
 SIZE = 40
@@ -189,3 +191,30 @@ def test_a_counterexample_behind_signs_is_found(tmp_path, monkeypatch, radius, e
         x = np.array(numbers, np.float32)
         y = ort.InferenceSession(path, providers=["CPUExecutionProvider"]).run(None, {"X": x[None]})[0][0]
         assert len(x) == SIZE and np.abs(x).max() <= np.float32(radius) and y[0] <= y[1]
+
+
+@pytest.mark.parametrize("batches", [True, False])
+def test_the_search_behind_signs_runs_in_batches(tmp_path, monkeypatch, batches):
+    """With a graphics card many points move at once. When the network does not run on a batch, single points do."""
+    calls = []
+
+    def attack(model, regions, shape, seconds, confirm, *, reference, device, **kwargs):
+        calls.append((shape, device))
+        # The search sees the values before the Softmax, and the file decides.
+        assert not any(isinstance(m, torch.nn.Softmax) for m in model.modules())
+        assert reference(np.zeros(SIZE)).shape == (1, 2)
+        if not batches:
+            return None, 0
+        return real(model, regions, shape, seconds, confirm, reference=reference, device=device, **kwargs)
+    real = R.attack
+    monkeypatch.setattr(R, "attack", attack)
+    monkeypatch.setattr(R, "_card_for_the_search", lambda: "cpu")
+    monkeypatch.setattr(R, "_SLOPE_STARTS", 0 if batches else 2)
+    path = _sign_network(tmp_path)
+    box = {"lb": -np.ones(SIZE), "ub": np.ones(SIZE),
+           "prop": [{"Hg": HalfSpace(np.array([[1.0, -1.0]]), np.zeros((1, 1)))}]}
+    x, y = R._search_with_slopes(path, {"pairs": [box]}, [box])
+    assert calls == [((SIZE,), "cpu")] and np.abs(x).max() <= 1
+    run = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    y = run.run(None, {"X": np.float32(x).reshape(1, -1)})[0][0]
+    assert y[0] <= y[1]
