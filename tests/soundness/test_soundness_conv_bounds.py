@@ -147,18 +147,18 @@ def test_a_network_with_other_outputs_is_refused(tmp_path, monkeypatch):
 
 
 def test_the_transposed_maps(tmp_path):
-    """<map(x), g> = <x, back(g)> for every layer, in the plain form of the sure pass and in the fast one."""
+    """<map(x), g> = <x, back(g)> for every layer, and the map is the convolution of torch."""
     net = _net(tmp_path, 1)
     for op in net.ops:
         if op.W is None:
             continue
         x = torch.randn(1, *net.shapes[op.inputs[0]], dtype=F64)
         g = torch.randn(3, *net.shapes[op.out], dtype=F64)
-        for plain in (False, True):
-            y, back = net.map(op, x, op.W, plain), net.back(op, g, plain)
-            assert back.shape[1:] == x.shape[1:]
-            assert torch.allclose((y * g).flatten(1).sum(1), (x * back).flatten(1).sum(1), rtol=1e-12)
-            assert torch.allclose(y, net.map(op, x, op.W)) and torch.allclose(back, net.back(op, g))
+        y, back = net.map(op, x, op.W), net.back(op, g)
+        assert back.shape[1:] == x.shape[1:]
+        assert torch.allclose((y * g).flatten(1).sum(1), (x * back).flatten(1).sum(1), rtol=1e-12)
+        if op.kind == "conv":
+            assert torch.allclose(y, torch.nn.functional.conv2d(x, op.W, stride=op.stride, padding=op.pad))
 
 
 # ---- bounds ----
@@ -167,13 +167,13 @@ def test_the_transposed_maps(tmp_path):
 @pytest.mark.parametrize("steps", [0, 5])
 def test_all_layer_bounds_contain_the_values(tmp_path, seed, radius, steps):
     net = _net(tmp_path, seed)
-    (lb, ub), search = _box(seed, radius), cb.Search(net)
-    st, x = search.layers(lb, ub, steps), _points(lb, ub, 400)
+    lb, ub = _box(seed, radius)
+    st, x = cb.Search(net).layers(lb, ub, steps), _points(lb, ub, 400)
     for k, v in net.forward(x).items():
         assert torch.isfinite(st.lo[k]).all() and torch.isfinite(st.up[k]).all()
         assert (v >= st.lo[k] - 1e-13).all() and (v <= st.up[k] + 1e-13).all(), k
         assert (v.abs() <= st.size[k] + 1e-13).all()
-    assert st.lines[0].shape[1] > 0
+    assert st.small.lo.shape[1] > 0
     for y in _inputs(net)[1:]:                                  # and attacked, for the entries with an open sign
         lo, up = st.lo[y].flatten(), st.up[y].flatten()
         for entry in ((lo < 0) & (up > 0)).nonzero().flatten()[:2].tolist():
@@ -186,75 +186,87 @@ def test_all_layer_bounds_contain_the_values(tmp_path, seed, radius, steps):
 def test_the_backward_pass_is_better_than_intervals(tmp_path):
     """The test above is not empty: the passes decide signs that the intervals leave open."""
     net, (lb, ub) = _net(tmp_path, 1), _box(1, 0.05)
-    search = cb.Search(net)
-    st, plain = search.layers(lb, ub, 5), search.x.start(lb, ub)
+    st, plain = cb.Search(net).layers(lb, ub, 5), cb.Bounds(net, lb, ub)
     for op in net.ops:
-        search.x.push(plain, op)
+        plain.push(op)
     y = _inputs(net)[-1]
     assert (st.up[y] - st.lo[y]).max() < 0.8 * (plain.up[y] - plain.lo[y]).max()
+
+
+def _signs_at(net, st, x):
+    """The inputs [n, U] and the outputs of the open ReLUs at the points x."""
+    v = net.forward(x)
+    h = torch.cat([v[op.inputs[0]].flatten(1)[:, st.read[op.out]] for op in net.ops if op.kind == "relu"], 1)
+    return h, h.clamp_min(0)
+
+
+@pytest.mark.parametrize("seed,radius", [(1, 0.05), (2, 0.3), (3, 1.0)])
+def test_the_rows_are_the_network(tmp_path, seed, radius):
+    """On the box, the inputs of the open ReLUs and the outputs are the linear functions of the rows, up to e."""
+    net, (lb, ub) = _net(tmp_path, seed), _box(seed, radius)
+    st, x, out = cb.Search(net).layers(lb, ub, 3), _points(lb, ub, 300), len(net.shapes) - 1
+    G = torch.randn(5, OUT, dtype=F64)
+    (h, r), small, goal = _signs_at(net, st, x), st.small, st.functions(out, G)
+    assert h.shape[1] == small.lo.shape[1] > 3
+    for rows, want in ((small.open, h), (goal, net.forward(x)[out] @ G.T)):
+        X, R = x.flatten(1) @ rows.X.T, r @ rows.R.T
+        assert (X + R + rows.c - want).abs().max() < 1e-12
+        assert ((X.abs() + R.abs() + rows.c.abs()) <= rows.size * 1.01 + 1e-12).all()
+        assert (rows.e > 0).all() and (rows.e < 1e-7).all()
 
 
 @pytest.mark.parametrize("numbers", ["plain", "random", "zero", "one"])
 @pytest.mark.parametrize("seed,radius", [(1, 0.05), (2, 0.3)])
 def test_output_bounds_hold_for_all_slopes(tmp_path, seed, radius, numbers):
     net, (lb, ub) = _net(tmp_path, seed), _box(seed, radius)
-    search, rng = cb.Search(net), torch.Generator().manual_seed(5)
-    st, x = search.layers(lb, ub, 3), _points(lb, ub, 400)
+    st, x, rng = cb.Search(net).layers(lb, ub, 3), _points(lb, ub, 400), torch.Generator().manual_seed(5)
     G = torch.randn(6, OUT, dtype=F64, generator=rng)
-    U = st.lines[0].shape[1]
+    U, out = st.small.lo.shape[1], len(net.shapes) - 1
     a = dict(plain=None, random=torch.rand(6, U, dtype=F64, generator=rng), zero=torch.zeros(6, U, dtype=F64),
              one=torch.ones(6, U, dtype=F64))[numbers]
-    out = len(net.shapes) - 1
-    low = search.x.low(st, out, G, a)
+    low = st.small.low(st.functions(out, G), a, sure=True)
     assert (net.forward(x)[out] @ G.T >= low).all()
     for row, bound in zip(G, low):
         assert _attacked(net, out, row, lb, ub, 20)[0] >= float(bound)
 
 
-def _signs_at(net, st, x):
-    """The inputs [n, U] of the open ReLUs at the points x."""
-    v = net.forward(x)
-    return torch.cat([v[op.inputs[0]].flatten(1)[:, st.read[op.out]] for op in net.ops if op.kind == "relu"], 1)
-
-
 def test_bounds_of_parts_hold_in_their_parts(tmp_path):
     """Random splits and multipliers: the bound of a part holds at the sampled points that lie in it."""
     net, (lb, ub) = _net(tmp_path, 2), _box(2, 0.1)
-    search, rng, S = cb.Search(net), torch.Generator().manual_seed(2), 40
-    st, x = search.layers(lb, ub, 3), _points(lb, ub, 400)
-    h = _signs_at(net, st, x)
+    st, x, S = cb.Search(net).layers(lb, ub, 3), _points(lb, ub, 400), 40
+    rng, (h, _) = torch.Generator().manual_seed(2), _signs_at(net, st, x)
     U, split = h.shape[1], torch.zeros(S, h.shape[1], dtype=torch.int8)
     for s in range(S):                                          # the signs of a sampled point: each part has points
         some = torch.randperm(U, generator=rng)[:3]
         split[s, some] = torch.where(h[s, some] >= 0, 1, -1).to(torch.int8)
     row = torch.randn(1, OUT, dtype=F64, generator=rng)
     a, b = torch.rand(S, U, dtype=F64, generator=rng), torch.rand(S, U, dtype=F64, generator=rng) * 0.3
-    low = search.x.low(st.parts(split), len(net.shapes) - 1, row.expand(S, -1), a, b)
+    goal, part = st.functions(len(net.shapes) - 1, row.expand(S, -1)), st.small.parts(split)
+    low = part.low(goal, a, b, sure=True)
     inside = ((h[:, None] * split[None]) >= 0).all(-1)
     assert inside.any(0).all() and not inside.all()
     values = (net.forward(x)[len(net.shapes) - 1] @ row[0])[:, None].expand_as(inside)
     assert (values >= low)[inside].all()
-    assert (search.x.low(st.parts(split), len(net.shapes) - 1, row.expand(S, -1), a) != low).any()
+    assert (part.low(goal, a, sure=True) != low).any()
 
 
 def test_sure_bounds_need_64_bits_and_stay_below(tmp_path):
     net, (lb, ub) = _net(tmp_path, 1), _box(1, 0.05)
-    with pytest.raises(ValueError, match="64-bit"):
-        cb.Bounds(net.to("cpu", torch.float32), sure=True)
     st = cb.Search(net).layers(lb, ub, 0)
-    G, out = torch.eye(OUT, dtype=F64), len(net.shapes) - 1
-    gap = cb.Bounds(net).low(st, out, G) - cb.Bounds(net, sure=True).low(st, out, G)
+    goal = st.functions(len(net.shapes) - 1, torch.eye(OUT, dtype=F64))
+    gap = st.small.low(goal) - st.small.low(goal, sure=True)
     assert (gap > 0).all() and (gap < 1e-6).all()
+    with pytest.raises(ValueError, match="64-bit"):
+        st.small.to(torch.float32).low(goal.each(lambda z: z.float()), sure=True)
 
 
 def test_sure_bounds_are_below_the_exact_values(tmp_path):
     """Without an open ReLU the bound of a box of one point is a rounded output. It stays below the rational one."""
     net = _net(tmp_path, 1)
     x = _box(3, 0.0)[0]
-    search = cb.Search(net)
-    st = search.layers(x, x, 0)
+    st = cb.Search(net).layers(x, x, 0)
     G = torch.randn(3, OUT, dtype=F64)
-    low = search.x.low(st, len(net.shapes) - 1, G)
+    low = st.small.low(st.functions(len(net.shapes) - 1, G), sure=True)
 
     def exact(a):
         return np.vectorize(Fraction)(a.numpy()).astype(object)
@@ -335,7 +347,7 @@ def test_splits_prove_what_the_root_does_not(tmp_path):
     assert search.prove(lb, ub, G, [g, g - 0.01], seconds=60, **HOW)
     assert search.parts > 4
     x = torch.cat([_points(lb, ub, 300), worst[None]])
-    h = _signs_at(net, search.root, x)
+    h, _ = _signs_at(net, search.bounds, x)
     rows, signs = (torch.cat(z) for z in zip(*search.closed))
     for k in range(2):
         closed = signs[rows == k]
@@ -354,11 +366,11 @@ def test_every_row_counts(tmp_path):
 def test_only_the_sure_bound_decides(tmp_path, monkeypatch):
     """A search that believes everything proved proves nothing: the 64-bit bounds close rows and parts."""
     net, lb, ub, row, value, _ = _question(tmp_path)
-    true_low = cb.Bounds.low
+    true_low = cb.Small.low
 
-    def boast(self, *args):
-        return true_low(self, *args) + (0.0 if self.sure else 1e3)
-    monkeypatch.setattr(cb.Bounds, "low", boast)
+    def boast(self, *args, sure=False, **more):
+        return true_low(self, *args, sure=sure, **more) + (0.0 if sure else 1e3)
+    monkeypatch.setattr(cb.Small, "low", boast)
     assert not cb.Search(net).prove(lb, ub, row[None], [value + 1e-9], seconds=4, **HOW)
 
 
@@ -366,8 +378,9 @@ def test_only_the_sure_bound_decides(tmp_path, monkeypatch):
 def test_nan_is_no_proof(tmp_path, monkeypatch, where):
     net, lb, ub, row, value, _ = _question(tmp_path)
     if where == "bounds":
-        true_low = cb.Bounds.low
-        monkeypatch.setattr(cb.Bounds, "low", lambda self, *a: true_low(self, *a) * (float("nan") if self.sure else 1))
+        true_low = cb.Small.low
+        monkeypatch.setattr(cb.Small, "low", lambda self, *a, sure=False, **more: true_low(
+            self, *a, sure=sure, **more) * (float("nan") if sure else 1))
         assert not cb.Search(net).prove(lb, ub, row[None], [-1e6], seconds=3, **HOW)
         return
     for op in [op for op in net.ops if op.W is not None]:
@@ -379,8 +392,8 @@ def test_nan_is_no_proof(tmp_path, monkeypatch, where):
 @pytest.mark.parametrize("stuck", [False, True])
 def test_open_parts_are_never_dropped(stuck):
     """The search says proved only after it closed a partition for each row, whatever the bounds refuse first."""
-    class Problem:
-        fast_rows, sure_rows, parts = 7, 5, 0
+    class Problem(sp.Parts):
+        fast_rows, sure_rows = 7, 5
 
         def __init__(self):
             self.calls, self.closed = 0, []
@@ -396,11 +409,8 @@ def test_open_parts_are_never_dropped(stuck):
         def gains(self, r, s, a, b):
             done = stuck and self.calls >= 6
             return torch.full((len(r),), -1.0), torch.where(s == 0, 0.0 if done else 1.0, 0.0)
-
-        def keep(self, r, s):
-            self.closed.append((r, s))
     problem = Problem()
-    assert sp.split_search(problem, torch.zeros(3, 12), float("inf"), wave=4, steps=1, tries=3)
+    assert sp.split_search(problem, torch.arange(3), torch.zeros(3, 12), float("inf"), wave=4, steps=1, tries=3)
     rows, signs = (torch.cat(z) for z in zip(*problem.closed))
     assert problem.calls > 6 and len(rows) > 6
     for k in range(3):
@@ -408,8 +418,8 @@ def test_open_parts_are_never_dropped(stuck):
 
 
 def test_a_stuck_part_that_stays_open_is_no_proof():
-    class Problem:
-        fast_rows, sure_rows, parts = 7, 5, 0
+    class Problem(sp.Parts):
+        fast_rows, sure_rows = 7, 5
 
         def value(self, r, s, a, b):
             return (a * 0).sum(1) + (b * 0).sum(1) + 1.0
@@ -419,7 +429,4 @@ def test_a_stuck_part_that_stays_open_is_no_proof():
 
         def gains(self, r, s, a, b):
             return torch.full((len(r),), -1.0), torch.zeros(s.shape)
-
-        def keep(self, r, s):
-            pass
-    assert not sp.split_search(Problem(), torch.zeros(3, 4), float("inf"))
+    assert not sp.split_search(Problem(), torch.arange(3), torch.zeros(3, 4), float("inf"))

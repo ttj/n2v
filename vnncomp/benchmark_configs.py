@@ -126,12 +126,9 @@ BENCHMARK_CONFIGS = {
         # Tiny-eps adversarial CEs on a differentiable ResNet: random alone can't
         # reach them (curse of dimensionality). Use a BOUNDED gradient attack —
         # 'random+apgd' with 1 restart / 30 steps (~31 fwd + 30 bwd) — affordable
-        # where the full default PGD (10x50=500 steps, ~220s) was not. Reach stays
-        # ZERO-RISK: dropped probabilistic (ResNet sound reach can't finish in
-        # budget -> would only ever emit an UNSOUND 'unsat'). Falsify-only
-        # (random+apgd) for the tiny-eps adversarial CEs; holds concede to
-        # unknown (sound). Reach=[] saves the wasted reach time.
-        'reach_methods': [],
+        # where the full default PGD (10x50=500 steps, ~220s) was not. No star reach
+        # finishes on these networks; 'split' (n2v.nn.conv_bounds) proves the rest.
+        'reach_methods': [('split', {})],
         'n_rand': 100,
         'falsify_method': 'random+apgd',
         'falsify_kwargs': {'n_restarts': 1, 'n_steps': 30},
@@ -243,11 +240,9 @@ BENCHMARK_CONFIGS = {
     'tinyimagenet_2024': {
         # Had no falsify_method -> inherited DEFAULT 'random+pgd' at DEFAULT budget
         # (10x50=500 grad steps, ~200s on a ResNet) -> the falsifier was likely
-        # timing out before reach even ran. Switch to a BOUNDED 'random+apgd'
-        # (1 restart / 30 steps): fixes the latent timeout AND upgrades to APGD's
-        # ZERO-RISK: dropped probabilistic (ResNet sound reach times out -> would
-        # only emit an unsound unsat). Falsify-only (random+apgd); holds -> unknown.
-        'reach_methods': [],
+        # timing out before reach even ran. A BOUNDED 'random+apgd' (1 restart /
+        # 30 steps) fixes that, and 'split' (n2v.nn.conv_bounds) proves the rest.
+        'reach_methods': [('split', {})],
         'n_rand': 500,
         'falsify_method': 'random+apgd',
         'falsify_kwargs': {'n_restarts': 1, 'n_steps': 30},

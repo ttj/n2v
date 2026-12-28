@@ -5,12 +5,11 @@ import time
 
 import torch
 
-_SIGNS = (1, -1)
 
-
-def improve(value, s, a, b, steps, stop=1e-3, common=()):
+def improve(value, s, a, b, steps, stop=1e-3, common=(), clamp=lambda: None):
     """Adam ascent on the slopes ``a`` in [0, 1] and the multipliers ``b`` >= 0 of each part, and on ``common``
-    numbers of all parts. ``value(s, a, b)`` gives the margins. Returns the best a, b and margin of each part."""
+    numbers of all parts, which ``clamp()`` puts back into their ranges. ``value(s, a, b)`` gives the margins.
+    Returns the best a, b and margin of each part."""
     on, steps = (s != 0).to(a.dtype), steps if a.shape[1] else 0
     a, b = (z.clone().requires_grad_(True) for z in (a, b))
     best = [a.detach().clone(), b.detach().clone(), a.new_full((len(s),), -float("inf")).detach()]
@@ -28,47 +27,78 @@ def improve(value, s, a, b, steps, stop=1e-3, common=()):
         (-v.clamp_max(10 * stop).sum()).backward()
         opt.step()
         with torch.no_grad():
-            a.clamp_(0, 1), b.clamp_(min=0)
+            a.clamp_(0, 1), b.clamp_(min=0), clamp()
 
 
-def split_search(problem, a, end, wave=256, steps=8, tries=64, log=lambda *_: None):
-    """Close every row of ``problem`` by parts with ReLUs h >= 0 and h <= 0. True only when no part stays open.
+class Parts:
+    """What ``split_search`` asks about the parts of a box. A part has a row of the property, the signs s [U] of
+    its splits (1 for h >= 0, -1 for h <= 0, 0 without a split), slopes a [U] in [0, 1] and multipliers b [U] >= 0."""
 
-    ``problem.value(rows, s, a, b)`` gives the 32-bit margins of parts: the row of each, the signs [S, U] of its
-    splits, slopes and multipliers. ``problem.sure`` does the same with 64-bit bounds, and only it closes a part.
-    ``problem.gains(rows, s, a, b)`` gives the margins and how much each ReLU may bring, 0 for a decided one.
-    ``a`` [R, U] holds the first slopes of each row. ``problem.closed`` counts, and keeps on request, the parts.
-    """
-    dev, real, never = a.device, a.dtype, -float("inf")
-    signs = torch.tensor(_SIGNS, device=dev, dtype=torch.int8)
-    open_ = (torch.arange(len(a), device=dev), torch.zeros_like(a, dtype=torch.int8), a, torch.zeros_like(a),
-             torch.full((len(a),), never, device=dev, dtype=real))
+    fast_rows, sure_rows = 4096, 1024           # the most parts of one pass
+    parts, closed = 0, None                     # how many the splits made; a list receives the proved ones
 
-    def close(r, s, a, b, v):
-        """What the 64-bit bounds prove among the parts with a positive margin."""
+    def value(self, rows, s, a, b):
+        """The margins that guide the search, with gradients."""
+        raise NotImplementedError
+
+    def sure(self, rows, s, a, b):
+        """The margins that hold in spite of the rounding. Only they close a part."""
+        raise NotImplementedError
+
+    def gains(self, rows, s, a, b):
+        """The margins, and [S, U] how much a split of each ReLU may bring, 0 where its sign is known."""
+        raise NotImplementedError
+
+    def between(self, turn, parts):
+        """Called before each round with (rows, s, a, b, margins) of all open parts."""
+
+    def last_try(self, rows, s, a, b):
+        """Which of these parts, that no split can improve, are proved after all."""
+        a, b, v = improve(lambda *z: self.value(rows, *z), s, a, b, 100)
+        return self.proved(rows, s, a, b, v)
+
+    def proved(self, rows, s, a, b, v):
+        """Which of the parts with a margin v > 0 the sure bounds prove."""
         done = v > 0
-        for z in done.nonzero().flatten().split(problem.sure_rows):
-            done[z] = problem.sure(r[z], s[z], a[z], b[z]) > 0          # a NaN is no proof
-        problem.keep(r[done], s[done])
+        with torch.no_grad():
+            for z in done.nonzero().flatten().split(self.sure_rows):
+                done[z] = self.sure(rows[z], s[z], a[z], b[z]) > 0          # a NaN is no proof
         return done
 
+    def keep(self, rows, s):
+        if self.closed is not None:
+            self.closed.append((rows.cpu(), s.cpu()))
+
+
+def split_search(problem: Parts, rows, a, end, wave=256, steps=8, tries=64, log=lambda *_: None):
+    """Close every one of ``rows`` by parts with ReLUs h >= 0 and h <= 0. True only when no part stays open.
+
+    ``a`` [R, U] holds the first slopes of the rows, ``end`` is the time to stop. A round takes up to ``wave``
+    parts, tries the ``tries`` most promising ReLUs of each, and gives the new parts ``steps`` ascent steps.
+    """
+    dev, never = a.device, -float("inf")
+    signs = torch.tensor([1, -1], device=dev, dtype=torch.int8)
+    open_ = (rows, torch.zeros_like(a, dtype=torch.int8), a, torch.zeros_like(a),
+             a.new_full((len(a),), never))
+    turn = 0
     while len(open_[0]):
         if time.monotonic() > end:
             return False
+        turn += 1
+        problem.between(turn, open_)
         order = open_[4].argsort(descending=True)
         (r, s, a, b, v), rest = ([z[o] for z in open_] for o in (order[:wave], order[wave:]))
         n = len(r)
         with torch.no_grad():
             now, gain = problem.gains(r, s, a, b)
-            k = min(tries, max(1, int((gain > 0).sum(1).max())))
+            k = min(tries, max(1, int((gain > 0).sum(1).max()))) if gain.shape[1] else 0
             gain, top = gain.topk(k, 1)
-            stuck = gain[:, 0] <= 0                                      # no split can improve these parts
+            stuck = ~(gain > 0).any(1)                                   # no split can improve these parts
         if bool(stuck.any()):
-            r1, s1, a1, b1 = (z[stuck] for z in (r, s, a, b))
-            a1, b1, v1 = improve(lambda *z: problem.value(r1, *z), s1, a1, b1, 100)
-            with torch.no_grad():
-                if not bool(close(r1, s1, a1, b1, v1).all()):
-                    return False
+            some = [z[stuck] for z in (r, s, a, b)]
+            if not bool(problem.last_try(*some).all()):
+                return False
+            problem.keep(*some[:2])
             open_ = tuple(torch.cat([old, z[~stuck]]) for old, z in zip(rest, (r, s, a, b, v)))
             continue
         with torch.no_grad():
@@ -83,8 +113,9 @@ def split_search(problem, a, end, wave=256, steps=8, tries=64, log=lambda *_: No
             pick = torch.cat([pick, pick + 1])                           # both signs, which cover the part
         r, s, a, b = r[parent[pick]], trial[pick], a[parent[pick]], b[parent[pick]]
         a, b, v = improve(lambda *z: problem.value(r, *z), s, a, b, steps)
-        with torch.no_grad():
-            done = close(r, s, a, b, v)
+        done = problem.proved(r, s, a, b, v)
+        problem.parts += len(r)
+        problem.keep(r[done], s[done])
         open_ = tuple(torch.cat([old, new[~done]]) for old, new in zip(rest, (r, s, a, b, v)))
-        log("parts", problem.parts, "open", len(open_[0]), "best", float(open_[4].max()) if len(open_[0]) else None)
+        log("parts", problem.parts, "open", len(open_[0]))
     return True
