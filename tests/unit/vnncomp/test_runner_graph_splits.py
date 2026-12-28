@@ -92,6 +92,17 @@ def test_one_false_region_of_many_is_found(net, tmp_path, only, bad):
     assert bad / n - 1e-9 <= x <= (bad + 1) / n + 1e-9
 
 
+@pytest.mark.parametrize("shift", [-1e-3, 1e-3])
+@pytest.mark.parametrize("n", [1, 20])
+def test_regions_that_stay_open_are_not_proved(net, tmp_path, only, monkeypatch, n, shift):
+    """Without time nothing is decided, whether the property holds or not."""
+    monkeypatch.setattr(R, "_SPLIT_SECONDS_WITHOUT_ALARM", 0.0)
+    answer = R.verify_instance(net, _many(tmp_path, [_least(i, n) + shift for i in range(n)]), "any")
+    stage = next(s for s in answer["stages"] if s["method"] == "graph splits")
+    assert answer["result"] == "unknown" and stage["outcome"] == "UNKNOWN"
+    assert stage["note"].startswith(f"{n} of {n} regions not proved")
+
+
 def test_the_search_sees_only_the_open_regions(net, tmp_path, only, monkeypatch):
     seen = []
     monkeypatch.setattr(R, "falsify", lambda model, lb, ub, *a, **k: (seen.append(float(np.ravel(lb)[0])), (2, None))[1])

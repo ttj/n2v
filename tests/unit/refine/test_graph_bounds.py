@@ -321,6 +321,26 @@ def test_exact_values_through_sparse_maps_and_convolutions():
             assert all(Fraction(float(l)) <= e for l, e in zip(margin[0], out + [-e for e in out]))
 
 
+def test_sums_that_cancel_keep_their_rounding_error():
+    """W x + b is almost 0 here. Its rounding error has the size of the parts
+    of the sum, not of the result."""
+    import scipy.sparse as sp
+    outside = 0
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        W, x = rng.normal(size=(5, 7)), rng.normal(size=(1, 7)) * 10.0 ** rng.integers(-1, 4)
+        b = torch.as_tensor(-(W @ x[0]))
+        net = GraphNet([Op("input", 7), Op("affine", 5, (0,), (Matrix(sp.csr_matrix(W), sp.csr_matrix(np.abs(W))),), b, b.abs())])
+        batch = GraphBatch(net, x, x, vary=np.arange(2)[None])
+        y = [sum(Fraction(float(w)) * Fraction(float(v)) for w, v in zip(row, x[0])) + Fraction(float(c)) for row, c in zip(W, b)]
+        assert all(Fraction(float(l)) <= e <= Fraction(float(u)) for l, e, u in zip(batch.lo[1][0], y, batch.hi[1][0]))
+        rows = torch.as_tensor(np.vstack([np.eye(5), -np.eye(5)]))[None]
+        margin, _ = batch.outputs(rows, torch.zeros((1, 10), dtype=torch.float64))
+        assert all(Fraction(float(l)) <= e for l, e in zip(margin[0], y + [-e for e in y]))
+        outside += sum(e != Fraction(float(c)) for e, c in zip(y, batch.c[1][0]))
+    assert outside > 50             # the computed centres alone are wrong
+
+
 def test_error_of_every_step_is_counted():
     """The slack is at least the error that each kind of step can make."""
     rng = np.random.default_rng(1)
