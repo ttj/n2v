@@ -1189,7 +1189,7 @@ def _open_pairs(prove, pairs, input_type):
 def _split_stage(onnx_path, pairs, input_type, options):
     """The proof attempt with bounds and splits of the ReLUs, on the network as the file holds it."""
     from n2v.nn.conv_bounds import Search, load_conv_onnx, property_rows
-    began = time.time()
+    began, end = time.time(), time.monotonic() + _share_of_time(0.97)      # so that the stage can still report
     try:
         search = _on_a_card(Search, load_conv_onnx(onnx_path))
     except NotImplementedError as e:
@@ -1197,8 +1197,8 @@ def _split_stage(onnx_path, pairs, input_type, options):
         return _stage("split", "unsupported", began, str(e))
     for index, pair in enumerate(pairs):
         try:
-            proved = search.prove(*_proof_box(pair["lb"], pair["ub"], input_type),
-                                  *property_rows(pair["prop"]), **options)
+            proved = search.prove(*_proof_box(pair["lb"], pair["ub"], input_type), *property_rows(pair["prop"]),
+                                  **{"seconds": end - time.monotonic(), **options})
         except Exception as e:  # noqa: BLE001
             logger.warning("the proof stopped with an error: %s", e)
             return _stage("split", "error", began, f"{type(e).__name__}: {e}")

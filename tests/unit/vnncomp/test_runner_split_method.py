@@ -105,3 +105,22 @@ def test_an_error_or_an_unknown_layer_is_no_proof(tmp_path, split_only, monkeypa
 @pytest.mark.parametrize("category", ["cifar100_2024", "tinyimagenet_2024"])
 def test_the_categories_use_it(category):
     assert ("split", {}) in R.get_config(category, "x.onnx", "y.vnnlib")["reach_methods"]
+
+
+def test_the_time_left_limits_the_search(tmp_path, monkeypatch):
+    """The search ends before the alarm of the runner, also in the second of two regions."""
+    seen = []
+
+    def prove(self, lb, ub, *rows, seconds=float("inf"), **options):
+        seen.append(seconds)
+        return True
+    monkeypatch.setattr(R, "get_config", lambda *a, **k: {
+        "reach_methods": [("split", {})], "n_rand": 50, "falsify_method": "random"})
+    monkeypatch.setattr(conv_bounds.Search, "prove", prove)
+    spec = _spec(tmp_path / "s.vnnlib", ["(>= Y_0 100)"], boxes=((0.1, 0.3), (0.5, 0.6)))
+    R._arm_timeout(40)
+    try:
+        assert R.verify_instance(_net(tmp_path / "n.onnx"), spec, "any", workers=1)["result"] == "unsat"
+    finally:
+        R._disarm_timeout()
+    assert len(seen) == 2 and 0 < seen[1] < seen[0] < 40
