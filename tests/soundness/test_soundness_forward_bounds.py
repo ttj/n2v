@@ -132,18 +132,71 @@ def test_linear_layer_against_exact_arithmetic(seed):
     assert bool((y.r[0] < 1e-2 * (plain + 1)).all()) and float(y.r.max()) < 1e-13
 
 
+def _layer(W, b):
+    net = cb.ConvNet([cb.Op("linear", 1, (0,), W=W, b=b, size=b.abs(), exact=True)], [(W.shape[1],), (len(W),)])
+    return fb.ForwardSearch(net), net.ops[0]
+
+
+def _dot(w, *parts):
+    return sum(Fraction(float(a)) * sum(Fraction(float(x)) for x in xs) for a, *xs in zip(w, *parts))
+
+
 def test_center_has_nearly_double_length():
     """Without symbols the error of a layer is that of the parts that are cut off, not that of a 64-bit sum."""
     rng = np.random.default_rng(5)
-    W, b = (torch.tensor(rng.standard_normal(s).astype(np.float32), dtype=F64) for s in ((5, 40), (5,)))
-    net = cb.ConvNet([cb.Op("linear", 1, (0,), W=W, b=b, size=b.abs(), exact=True)], [(40,), (5,)])
-    zero = torch.zeros(1, 40, dtype=F64)
-    v = fb.Form(torch.tensor(rng.standard_normal((1, 40))), zero, [], zero)
-    y = fb.ForwardSearch(net)._affine(net.ops[0], v)
-    for i in range(5):
-        true = sum(Fraction(float(w)) * Fraction(float(z)) for w, z in zip(W[i], v.h[0])) + Fraction(float(b[i]))
+    W = rng.standard_normal((20, 40)) * 10.0 ** rng.uniform(-9, 0, (20, 40))
+    W = torch.tensor(W.astype(np.float32), dtype=F64)
+    b = torch.tensor(rng.standard_normal(20).astype(np.float32), dtype=F64)
+    h, l = (torch.tensor(rng.standard_normal((1, 40)) * z) for z in (1, 1e-17))
+    search, op = _layer(W, b)
+    y = search._affine(op, fb.Form(h, l, [], torch.zeros(1, 40, dtype=F64)))
+    for i in range(20):
+        true = _dot(W[i], h[0], l[0]) + Fraction(float(b[i]))
         gap = abs(true - Fraction(float(y.h[0, i])) - Fraction(float(y.l[0, i])))
         assert gap <= Fraction(float(y.r[0, i])) and float(y.r[0, i]) < 1e-24
+
+
+def _cancelling(rng, W):
+    """Values whose first one is large and meets only weights 0, so that all others lie in the part that is cut off.
+    The sum for the first row nearly cancels, although its terms do not."""
+    x = rng.standard_normal(W.shape[1]) * 10.0 ** rng.uniform(-3, 0, W.shape[1])
+    x[0] = 2.0 ** 60
+    x[-1] = -float(_dot(W[0, 1:-1], x[1:-1]) / Fraction(float(W[0, -1])))
+    return torch.tensor(x)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_sums_that_cancel(seed):
+    """The result is far smaller than the rounding of its terms, for the center and for the part of a symbol."""
+    rng = np.random.default_rng(seed)
+    W = torch.tensor(rng.standard_normal((1, 40)))
+    W[0, 0] = 0
+    search, op = _layer(W, torch.zeros(1, dtype=F64))
+    for _ in range(40):
+        zero, x = torch.zeros(1, 40, dtype=F64), _cancelling(rng, W)
+        y = search._affine(op, fb.Form(zero, zero, [(0, x[None])], zero))
+        assert abs(_dot(W[0], x) - Fraction(float(y.G[0][1]))) <= Fraction(float(y.r))
+        y = search._affine(op, fb.Form(x[None], zero, [], zero))
+        assert abs(_dot(W[0], x) - Fraction(float(y.h)) - Fraction(float(y.l))) <= Fraction(float(y.r))
+
+
+def test_sum_against_exact_arithmetic():
+    """The two values hold different symbols, as after two branches. Each symbol has to keep its number."""
+    rng = np.random.default_rng(7)
+    for exponent in (0, -17):
+        def value(*blocks):
+            G = [(start, torch.tensor(rng.standard_normal((n, 30)) * 10.0 ** exponent)) for start, n in blocks]
+            return fb.Form(*(torch.tensor(rng.standard_normal((1, 30)) * z) for z in (1, 1e-17)), G,
+                           torch.zeros(1, 30, dtype=F64))
+        for blocks in (((0, 3), (3, 2)), ((0, 2), (5, 4))), (((0, 3),), ((0, 3),)), ((), ()):
+            v, w = (value(*b) for b in blocks)
+            y = fb.ForwardSearch(cb.ConvNet([], [(30,)]))._sum(v, w)
+            for _ in range(5):
+                e = [Fraction(int(s)) for s in rng.choice([-1, 1], 9)]
+                a, b, c = ([Fraction(float(f.h[0, i])) + Fraction(float(f.l[0, i])) + sum(
+                    e[start + k] * Fraction(float(g[i])) for start, block in f.G for k, g in enumerate(block))
+                    for i in range(30)] for f in (v, w, y))
+                assert all(abs(p + q - z) <= Fraction(float(d)) for p, q, z, d in zip(a, b, c, y.r[0]))
 
 
 def _holds(form, e, value):
@@ -189,6 +242,58 @@ def test_relu_and_maximum_against_exact_arithmetic(kind, room):
                 cube = np.array(x, dtype=object).reshape(shape)
                 true = [max(cube[c, i:i + 2, j:j + 2].flatten()) for c in range(2) for i in (0, 2) for j in (0, 2)]
             assert _holds(y, e, true)
+
+
+@pytest.mark.parametrize("low", [1e-3, 1e-9, 1e-14])
+def test_relu_at_its_upper_end(low):
+    """An input that hardly gets negative: the error of the line is far below the rounding of the center."""
+    rng = np.random.default_rng(11)
+    G = torch.tensor(rng.standard_normal((3, 400)))
+    h = G.abs().sum(0, keepdim=True) * (1 - low)
+    net = cb.ConvNet([cb.Op("relu", 1, (0,))], [(400,), (400,)])
+    search = fb.ForwardSearch(net)
+    search.count, search.room = 3, lambda entries, used: 0
+    zero = torch.zeros(1, 400, dtype=F64)
+    y = search._relu(net.ops[0], fb.Form(h, zero, [(0, G)], zero))
+    for i in range(400):                                            # each input at the end of its own range
+        e = [Fraction(int(s)) for s in G[:, i].sign()]
+        parts = [Fraction(float(h[0, i]))] + [f * Fraction(float(g)) for f, g in zip(e, G[:, i])]
+        form = [Fraction(float(z[0, i])) for z in (y.h, y.l)]
+        form += [f * Fraction(float(g)) for f, g in zip(e, y.G[0][1][:, i])]
+        assert abs(max(sum(parts), 0) - sum(form)) <= Fraction(float(y.r[0, i]))
+
+
+def test_maximum_of_values_that_differ_in_the_low_part():
+    """The centers tie in h, and their low parts differ by much less than their size."""
+    rng = np.random.default_rng(13)
+    net = cb.ConvNet([cb.Op("maxpool", 1, (0,), kernel=(2, 2), stride=(2, 2))], [(1, 40, 40), (1, 20, 20)])
+    search = fb.ForwardSearch(net)
+    search.room = lambda entries, used: 0
+    h = torch.tensor(np.repeat(np.repeat(rng.standard_normal((1, 1, 20, 20)), 2, 2), 2, 3))
+    l = torch.tensor(np.repeat(np.repeat(rng.standard_normal((1, 1, 20, 20)), 2, 2), 2, 3) * 1e-17
+                     * (1 + 1e-9 * rng.random((1, 1, 40, 40))))
+    y = search._maximum(net.ops[0], fb.Form(h, l, [], torch.zeros_like(h)))
+    for i in range(20):
+        for j in range(20):
+            true = max(Fraction(float(h[0, 0, a, b])) + Fraction(float(l[0, 0, a, b]))
+                       for a in (2 * i, 2 * i + 1) for b in (2 * j, 2 * j + 1))
+            gap = abs(true - Fraction(float(y.h[0, 0, i, j])) - Fraction(float(y.l[0, 0, i, j])))
+            assert not y.G and gap <= Fraction(float(y.r[0, 0, i, j]))
+
+
+def test_blocks_keep_their_symbols(monkeypatch):
+    """A layer may cut a block into several ones when its output is large."""
+    rng = np.random.default_rng(17)
+    W, b = (torch.tensor(rng.standard_normal(s)) for s in ((6, 8), (6,)))
+    search, op = _layer(W, b)
+    zero = torch.zeros(1, 8, dtype=F64)
+    v = fb.Form(zero, zero, [(start, torch.tensor(rng.standard_normal((n, 8)))) for start, n in ((0, 7), (9, 4))], zero)
+    monkeypatch.setattr(fb.ForwardSearch, "_length", staticmethod(lambda shape: 3))
+    y = search._affine(op, v)
+    assert [(start, len(g)) for start, g in y.G] == [(0, 3), (3, 3), (6, 1), (9, 3), (12, 1)]
+    for start, g in y.G:
+        old = torch.cat([v.G[0][1], torch.zeros(2, 8, dtype=F64), v.G[1][1]])[start:start + len(g)]
+        assert torch.allclose(g, old @ W.T, atol=1e-12)
 
 
 # ---- whole networks ----
