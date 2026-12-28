@@ -3,16 +3,19 @@ import copy
 import itertools
 
 import numpy as np
+import onnx
 import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
+from onnx import TensorProto, helper, numpy_helper
 
 from n2v.refine.formula import TooManySets, lower_rows, unsafe_sets
 from n2v.refine.graph import agrees, lower_graph
 from n2v.refine.graph_bounds import GraphBatch
 from n2v.refine.graph_split import Region, verify_regions
 from n2v.refine.types import LinearSpec, Status
+from n2v.utils.model_loader import load_onnx
 from n2v.utils.vnnlib2 import evaluate_ast
 
 X0, X1, Y0, Y1 = ("var", "in", 0), ("var", "in", 1), ("var", "out", 0), ("var", "out", 1)
@@ -250,3 +253,52 @@ def test_an_operation_with_an_unknown_error_in_32_bits_is_refused():
     model = fx.symbolic_trace(nn.Sequential(nn.Linear(2, 3), nn.Sigmoid(), nn.Linear(3, 2))).eval()
     assert lowered(model, ("<=", ("*", Y0, Y1), number(-3)), reasons=reasons) is None
     assert "32 bits" in reasons[0]
+
+
+def onnx_network(path, width, *nodes):
+    """A network with two inputs, whose nodes lead from x to y."""
+    index = [numpy_helper.from_array(np.array([i], dtype=np.int64), name) for i, name in enumerate(("first", "second"))]
+    graph = helper.make_graph([helper.make_node(kind, list(of), [to], **more) for kind, of, to, more in nodes], "g",
+                              [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, width])], index)
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8), str(path))
+    return load_onnx(str(path)).eval()
+
+
+def at_a_point(model, x, assertion):
+    """The answer of the splits for the box that is only the point x."""
+    box = x.astype(np.float64), x.astype(np.float64)
+    rows, sets = unsafe_sets([assertion], *box)
+    net, _ = lower_rows(model, (1, 2), rows)
+    region = Region(*box, [LinearSpec(np.eye(len(rows))[list(chosen)], np.zeros(len(chosen))) for chosen in sets])
+    return verify_regions(net, [region], 5.0).status[0]
+
+
+def rounded_up(exact, rounded):
+    """A point whose rounded value is more than 1e-8 above the exact one."""
+    x = np.random.default_rng(0).uniform(0.5, 1, (1000, 2)).astype(np.float32)
+    return x[np.argmax(rounded(x).astype(np.float64) - exact(x.astype(np.float64)) > 1e-8)]
+
+
+def test_a_square_in_the_property_is_not_the_rounded_one_of_the_network(tmp_path):
+    model = onnx_network(tmp_path / "net.onnx", 1, ("Gather", ["x", "first"], "a", {"axis": 1}),
+                         ("Mul", ["a", "a"], "y", {}))
+    x = rounded_up(lambda x: x[:, 0] ** 2, lambda x: x[:, 0] * x[:, 0])
+    y = model(torch.tensor(x)[None]).item()
+    assert y - float(x[0]) ** 2 > 1e-8                                  # a counterexample
+    error = "-", Y0, ("*", X0, X0)
+    assert at_a_point(model, x, (">=", error, number(1e-8))) is not Status.UNSAT
+    assert at_a_point(model, x, (">=", error, number(1e-6))) is Status.UNSAT
+
+
+def test_a_sum_in_the_property_is_not_the_rounded_one_of_the_network(tmp_path):
+    model = onnx_network(tmp_path / "net.onnx", 1, ("Gather", ["x", "first"], "a", {"axis": 1}),
+                         ("Gather", ["x", "second"], "b", {"axis": 1}), ("Add", ["a", "b"], "c", {}),
+                         ("Relu", ["c"], "y", {}))
+    x = rounded_up(lambda x: x.sum(1), lambda x: x[:, 0] + x[:, 1])
+    y = model(torch.tensor(x)[None]).item()
+    total = "+", X0, X1
+    assert y ** 2 - (float(x[0]) + float(x[1])) ** 2 > 1e-8             # a counterexample
+    error = "-", ("*", Y0, Y0), ("*", total, total)
+    assert at_a_point(model, x, (">=", error, number(1e-8))) is not Status.UNSAT
+    assert at_a_point(model, x, (">=", error, number(1e-5))) is Status.UNSAT

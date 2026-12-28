@@ -190,6 +190,8 @@ def lower_rows(model: nn.Module, input_shape, rows: Sequence[Row],
         # The output is an operation of its own: what comes after it is not part of the run.
         y, count = reader.operation(y), y.b.size
         reader.ops[:] = with_errors_of_a_run(reader.ops)
+        # The property is computed exactly. Where it repeats a step of the network, it must not take the rounded value.
+        reader.known.clear()
         x, y = (reader.entries(j, np.arange(n), (n,)) for j, n in ((0, x.b.size), (y, count)))
         _check_variables(rows, {"in": x.b.size, "out": y.b.size})
 

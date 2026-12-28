@@ -829,6 +829,8 @@ def test_a_nonlinear_instance_the_reach_cannot_decide_is_unknown(
     spec = _sum_spec_v2(tmp_path / "s.vnnlib", 2,
                         ["(>= (* Y[0,0] Y[0,0]) 0.5625)",
                          "(<= (* Y[0,0] Y[0,0]) 0.5625000001)"])
+    # The splits of the box find the point. This test is about the reach.
+    monkeypatch.setattr(R, "_split_formula", lambda *args: ("unsupported", None, "switched off"))
     _config(monkeypatch, reach=[("approx", {}), ("exact", {})])
     assert R.verify_instance(onnx_p, spec, "nonlinear_demo",
                              workers=1)["result"] == R.RESULT_UNKNOWN
