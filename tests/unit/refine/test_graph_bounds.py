@@ -642,7 +642,7 @@ def test_a_slow_second_search_takes_a_small_part_of_the_time(tmp_path, monkeypat
     found = verify_regions(graph, regions, 1e6)
     assert found.status == [Status.UNSAT] * 40
     slow = sum(count * 0.5 for tight, count in clock.waves if tight)
-    assert 0 < slow < 0.5 * clock.now
+    assert 0 < slow < 0.4 * clock.now
 
 
 def test_a_search_that_would_not_end_in_time_stops_early(tmp_path, monkeypatch):

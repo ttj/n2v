@@ -11,7 +11,7 @@ of it over the whole part. A part that is not safe is halved.
 Two searches take turns. The first bounds with the forms and one backward
 pass, the second bounds the arguments of undecided operations by backward
 passes too. Each covers every region by itself, so either may close a region.
-The search that is expected to end first gets most of the time.
+The search that closes parts fastest gets most of the time.
 
 The backward pass gives for each row r of an unsafe set a linear function
 L_r(x) <= G_r y(x) - g_r on the box. An unsafe input has L_r(x) <= 0 for all
@@ -36,7 +36,8 @@ from n2v.refine.types import LinearSpec, Status
 _BYTES = 200_000_000        # for the numbers of one wave
 _MIN_WIDTH = 1e-9
 _SHARES = (0.1, 0.3, 0.5, 0.7, 0.9)     # the weights of the first of two rows in a sum
-_FAVOUR = 4.0               # how much more time the search gets that is expected to end first
+_FAVOUR = 4.0               # how much more time the favourite of the searches gets
+_EARLY = 0.1                # the first search is the favourite for this share of the time
 _HOPE = 2.0                 # a search may be expected to need this many times its limit
 _PAD = 1e-12                # more than the relative rounding of the sums in _cut
 
@@ -175,10 +176,10 @@ class _Search(_Tree):
     def rate(self) -> float:
         return self.closed.sum() / max(self.seconds, 1e-9)
 
-    def turn(self, fastest: float) -> float:
+    def turn(self, favourite: "_Search") -> float:
         """The search with the least number goes on: its time, which counts
-        less for the fastest one."""
-        return self.seconds / (_FAVOUR if self.rate >= fastest else 1.0)
+        less for the favourite."""
+        return self.seconds / (_FAVOUR if self is favourite else 1.0)
 
     def keep(self, lb, ub, depth, sets, owner) -> None:
         """Add boxes as they are."""
@@ -348,8 +349,10 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
                 if len(searches) == len(tighten):
                     break
                 continue
-            fastest = max(s.rate for s in alive)
-            search = min(alive, key=lambda s: s.turn(fastest))
+            # The first search closes its first parts only after some levels of halves.
+            early = alive[0] is searches[0] and alive[0].seconds < _EARLY * seconds
+            favourite = alive[0] if early else max(alive, key=lambda s: s.rate)
+            search = min(alive, key=lambda s: s.turn(favourite))
             lb, ub, depth, sets, owner = search.take(min(search.wave, search.pending))
             np.subtract.at(search.count, owner[:, 0], 1)
             keep = is_open[owner[:, 0]] & ~search.stuck[owner[:, 0]]
