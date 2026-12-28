@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from n2v.refine import graph
 from n2v.refine import sign_regions as sr
 from n2v.refine.graph import lower_graph
 from n2v.refine.types import LinearSpec
@@ -194,8 +195,28 @@ def test_numbers_that_cancel_are_not_trusted(closed_loop):
         assert sr.prove_by_signs(closed_loop(1, big)[0], -box, box, unsafe(rho, (2, top + 0.05)), 5.0) is answer
 
 
-def test_every_rounded_number_comes_with_its_error(closed_loop):
+def test_the_eigenvectors_need_not_be_exact(closed_loop, monkeypatch):
+    """What they leave of the function counts too."""
+    _, _, search = searched(closed_loop(0)[0], 1.0, 9.0)
+    rng = torch.Generator().manual_seed(0)
+    H = torch.randn(200, N + 1, N + 1, dtype=F64, generator=rng)
+    H = H + H.transpose(1, 2)
+    C = torch.tensor([[[0.0] * N + [1.0]]], dtype=F64).expand(200, 1, N + 1)        # the whole ball
+    u = torch.randn(20000, N, dtype=F64, generator=rng)
+    w = torch.cat([u / u.norm(dim=1, keepdim=True), torch.ones(20000, 1, dtype=F64)], 1)
+    values = torch.einsum("pn,bnm,pm->bp", w, H, w).amax(1)
+    eigh = torch.linalg.eigh
+    for error in (0.0, 0.1):
+        monkeypatch.setattr(torch.linalg, "eigh", lambda A: (lambda value, V: (
+            value, V + error * torch.randn(V.shape, dtype=F64, generator=rng)))(*eigh(A)))
+        assert (search._quadratic(C, H, 200)[0] >= values).all()
+
+
+@pytest.mark.parametrize("one_matrix", [True, False])
+def test_every_rounded_number_comes_with_its_error(closed_loop, monkeypatch, one_matrix):
     """The magnitudes of products keep the terms that cancel, and each output of a ReLU has an error."""
+    if not one_matrix:                  # a linear map after another one
+        monkeypatch.setattr(graph, "_MAX_ENTRIES", 0)
     small, large = (sr._read(closed_loop(1, big)[0]) for big in (0.0, 1e6))
     assert torch.allclose(small.Q, large.Q, atol=1e-3)
     assert large.Q_size[1, :N, :N].diagonal().min() > 1e11 > 1e6 * small.Q_size.max()
