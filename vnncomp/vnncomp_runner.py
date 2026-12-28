@@ -87,6 +87,7 @@ from n2v.refine.formula import TooManySets, lower_rows, unsafe_sets  # noqa: E40
 from n2v.refine.graph import agrees, lower_graph  # noqa: E402
 from n2v.refine.graph_split import Region, verify_regions  # noqa: E402
 from n2v.refine.pair import box_of_equal_inputs, coupled_chain  # noqa: E402
+from n2v.refine.sign_regions import prove_by_signs  # noqa: E402
 from n2v.specs import in_unsafe_region, unsafe_groups  # noqa: E402
 from n2v.sets import Star  # noqa: E402
 from n2v.sets.image_star import ImageStar  # noqa: E402
@@ -513,6 +514,8 @@ _GRAPH_SPARSER = 2
 _GRAPH_ENTRIES = 2**27
 # Seconds for the splits of a property with products. The proofs that are known take less than one.
 _FORMULA_SECONDS = 10.0
+# The share of the time left for the proofs over the signs of all ReLUs.
+_SIGNS_SHARE = 0.4
 # From this number of regions on, the splits come before the search, and the
 # search in all regions that are left gets a share of the time.
 _MANY_REGIONS, _MANY_SHARE = 10, 0.3
@@ -1096,6 +1099,30 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         stages.append(_stage(name, "SAT", began, f"a counterexample in region {found[0]}"))
         return True, _answer(RESULT_SAT, t0, stages, format_counterexample(*found[1], vnnlib_path))
 
+    def signs_stage():
+        """The answer if the signs of the ReLUs prove all open regions, else None. For unsafe inputs in an ellipsoid."""
+        began, name, seconds, tried = time.time(), "signs of the ReLUs", _share_of_time(_SIGNS_SHARE), False
+        net = graphs[0][0].plain[0] if graphs[0][0].plain else graphs[0][0]
+        try:
+            for index, pair in list(open_pairs.items()):
+                sets = [LinearSpec(np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen]))
+                        for chosen in itertools.product(*unsafe_groups(pair["prop"]))]
+                proved = prove_by_signs(net, *_proof_box(pair["lb"], pair["ub"], input_type), sets,
+                                        seconds - (time.time() - began))
+                if proved is None:                  # a property of another form
+                    break
+                tried = True
+                if proved:
+                    del open_pairs[index]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("error in the %s: %s", name, e)
+            stages.append(_stage(name, "error", began, f"{type(e).__name__}: {e}"))
+            return None
+        if tried:
+            stages.append(_stage(name, "UNKNOWN" if open_pairs else "UNSAT", began,
+                                 f"{len(open_pairs)} of {len(pairs)} regions not proved"))
+        return None if open_pairs else _answer(RESULT_UNSAT, t0, stages)
+
     many = len(pairs) >= _MANY_REGIONS
     if many and (answer := graph_stage()) is not None:
         return answer
@@ -1119,6 +1146,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
                 return answer
     # A question that a few parts decide needs neither the long searches nor the engine.
     if open_pairs and not many and (answer := graph_stage(("easy",))) is not None:
+        return answer
+    if open_pairs and not many and graphs[0] is not None and (answer := signs_stage()) is not None:
         return answer
     if open_pairs and card is not None:
         methods = cfg["reach_methods"]

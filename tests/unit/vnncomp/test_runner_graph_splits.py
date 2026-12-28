@@ -204,9 +204,12 @@ def test_a_chain_with_many_zeros_goes_over_the_graph(tmp_path, only):
 def test_a_card_gets_only_what_the_processor_leaves(net, tmp_path, only, monkeypatch, settled):
     """With a graphics card the splits begin on the processor. Its answers stay, and the card is not
     called without a region."""
+    monkeypatch.setattr(R, "prove_by_signs", lambda *a: None)
     verify, calls = R.verify_regions, []
 
     class Net:
+        plain = ()
+
         def __init__(self, net, device):
             self.net, self.device = net, device
 
