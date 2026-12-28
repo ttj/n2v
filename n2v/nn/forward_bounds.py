@@ -98,10 +98,14 @@ class ForwardSearch:
         zero = torch.zeros((1, *shape), dtype=torch.float64, device=h.device)
         return Form(h.reshape(1, *shape), zero, self._grow([], self.free, half[self.free], shape), zero.clone())
 
+    @staticmethod
+    def _length(shape) -> int:
+        """How many symbols a block holds: at most half a gigabyte."""
+        return max(1, min(256, 2 ** 26 // int(np.prod(shape))))
+
     def _grow(self, G, where, sizes, shape):
         """One new symbol for each of the entries ``where``."""
-        entries, G = int(np.prod(shape)), list(G)
-        block = max(1, min(256, 2 ** 28 // entries))
+        entries, G, block = int(np.prod(shape)), list(G), self._length(shape)
         for i in range(0, len(where), block):
             at = where[i:i + block]
             new = torch.zeros((len(at), entries), dtype=torch.float64, device=where.device)
@@ -154,24 +158,28 @@ class ForwardSearch:
         y, z = _two(s, tail)
         if not op.exact:                                # W and b themselves are rounded
             err = err + 16 * _U * (net.map(op, h.abs() + v.reach(), size) + net.shift(op, op.size))
-        blocks, sums = [], torch.zeros_like(s)
+        blocks, sums, length = [], torch.zeros_like(s), self._length(net.shapes[op.out])
         left, used = torch.zeros_like(h), torch.zeros_like(h)
         entries = (W[0].numel() if op.kind == "conv" else 1) * int(np.prod(net.shapes[op.out][1:]))
         step = max(1, 2 ** 30 // (8 * max(entries, int(np.prod(net.shapes[op.out])))))
         G = v.G if spend else list(v.G)
         while G:
             start, block = G.pop(0)
-            new = []
-            for g in block.split(step):
+            new, count = [], 0
+            for g in block.split(min(step, length)):
                 g1, g2 = _cut(g, many)
                 rough = net.map(op, g1, rest) + net.map(op, g2, W)
                 n = net.map(op, g1, W1) + rough
                 sums += (n.abs() + rough.abs()).sum(0, keepdim=True)
                 left += g2.abs().sum(0, keepdim=True)
                 used += g1.abs().sum(0, keepdim=True)
+                if new and count + len(n) > length:
+                    blocks.append((start, new[0] if len(new) == 1 else torch.cat(new)))
+                    start, new, count = start + count, [], 0
                 new.append(n)
+                count += len(n)
             blocks.append((start, new[0] if len(new) == 1 else torch.cat(new)))
-            del block
+            del block, new, n, g, g1, g2, rough
             self._check()
         err = err + 2 * _U * sums + (K + 4 * _U) * (net.map(op, used, rest.abs()) + net.map(op, left, size))
         return Form(y, z, blocks, _UP * (net.map(op, v.r, size) + err) + _TINY)
@@ -221,7 +229,7 @@ class ForwardSearch:
         h, z = _two(v.h, w.h)
         l = v.l + w.l + z  # noqa: E741
         r = v.r + w.r + 4 * _U * (v.l.abs() + w.l.abs() + z.abs())
-        blocks, block = [], max(1, min(256, 2 ** 28 // v.h.numel()))
+        blocks, block = [], self._length(v.h.shape)
         ends = sorted({end for f in (v, w) for start, g in f.G for end in (start, start + len(g))})
         for i, j in zip(ends, ends[1:]):
             for i in range(i, j, block):
