@@ -218,6 +218,13 @@ class Rows:
         return Rows(*(torch.cat([z, -z]) for z in (self.X, self.R, self.c)),
                     *(torch.cat([z, z]) for z in (self.e, self.size)))
 
+    def plus(self, other, f) -> Rows:
+        """These functions plus f [S] >= 0 times the ``other`` ones. The error covers 64-bit rounding."""
+        X, R, c = (a + f.reshape(-1, *[1] * (a.dim() - 1)) * b
+                   for a, b in ((self.X, other.X), (self.R, other.R), (self.c, other.c)))
+        size = 1.01 * (self.size + f * other.size)
+        return Rows(X, R, c, self.e + f * other.e + 16 * _HALF * size, size)
+
     @staticmethod
     def join(parts) -> Rows:
         """The rows of all ``parts``."""
@@ -231,7 +238,7 @@ class Small:
     ub: torch.Tensor
     open: List[Rows]                            # for each layer, with a column for each open ReLU before it
     spans: List[Tuple[int, int]]                # the numbers of the open ReLUs of each layer
-    lo: torch.Tensor                            # [1, U], or [S, U] for rows that have a part each
+    lo: torch.Tensor                            # [1, U], or [S, U] for rows that have their own bounds each
     up: torch.Tensor
     split: Optional[torch.Tensor] = None        # [S, U]: 1 for h >= 0, -1 for h <= 0, 0 without a split
 
@@ -239,11 +246,11 @@ class Small:
         lb, ub, lo, up = (z.to(dtype) for z in (self.lb, self.ub, self.lo, self.up))
         return Small(lb, ub, [rows.each(lambda z: z.to(dtype)) for rows in self.open], self.spans, lo, up)
 
-    def parts(self, split) -> Small:
-        """The same box for rows that have a part each. An empty part may get any bound."""
-        lo = torch.where(split > 0, self.lo.clamp_min(0), self.lo)
-        up = torch.where(split < 0, self.up.clamp_max(0), self.up)
-        return Small(self.lb, self.ub, self.open, self.spans, lo, torch.maximum(lo, up), split.to(lo.dtype))
+    def parts(self, split, at) -> Small:
+        """The same box for rows that have a part each, with the bounds ``at``. An empty part may get any bound."""
+        lo, up = self.lo[at], self.up[at]
+        lo, up = torch.where(split > 0, lo.clamp_min(0), lo), torch.where(split < 0, up.clamp_max(0), up)
+        return Small(self.lb, self.ub, self.open, self.spans, lo, torch.maximum(lo, up), split.sign().to(lo.dtype))
 
     def around(self, rows: Rows):
         """What ``rows`` depend on: the same bounds, and the rows, without the columns that are zero for all of
@@ -263,6 +270,14 @@ class Small:
                   for z, u, n in zip(self.open, use, ends)]
         small = Small(self.lb[X], self.ub[X], layers, list(zip(ends, ends[1:])), self.lo[:, R], self.up[:, R])
         return small, Rows(rows.X[:, X], rows.R[:, R], rows.c, rows.e, rows.size)
+
+    def pick(self, at) -> Rows:
+        """The inputs of the open ReLUs with the numbers ``at``, in ascending order and with all columns."""
+        some = []
+        for (i, j), layer in zip(self.spans, self.open):
+            rows = layer.each(lambda z: z[at[(at >= i) & (at < j)] - i])
+            some.append(replace(rows, R=F.pad(rows.R, (0, self.lo.shape[1] - rows.R.shape[1]))))
+        return Rows.join(some)
 
     def low(self, rows: Rows, slopes=None, beta=None, sure=False, watch=None):
         """Lower bounds [S] of ``rows`` over the box. With ``sure`` they hold in spite of the rounding.
@@ -429,14 +444,17 @@ class Search(Parts):
     def __init__(self, net, device="cpu", log=None):
         self.net, self.log = net.to(device, torch.float64), log or (lambda *_: None)
 
-    def prove(self, lb, ub, G, g, cases=None, seconds=float("inf"), fit=20, **how) -> bool:
+    def prove(self, lb, ub, G, g, cases=None, seconds=float("inf"), fit=20, rounds=1, again=(256, 10, 8), wave=32,
+              **how) -> bool:
         """True only when 64-bit bounds with their rounding terms prove G y > g for the rows of G. False means nothing.
 
         Every row has to hold. With ``cases``, a number for each row, one row of each case has to hold: the rows of
         a case with G y <= g are then an unsafe set that the outputs do not reach. ``seconds`` limits the search,
-        ``fit`` is the number of ascent steps for the bounds of the layers, ``how`` goes to ``split_search``.
+        ``fit`` is the number of ascent steps for the bounds of the layers, ``rounds`` the most calls of ``assume``
+        before the splits, ``again`` holds its numbers after each split, or None, and ``wave`` and ``how`` go to
+        ``split_search``.
         """
-        end, net, self.parts = time.monotonic() + seconds, self.net, 0
+        end, net, self.parts, self.again = time.monotonic() + seconds, self.net, 0, again
         real = dict(dtype=torch.float64, device=net.device)
         G, g = (torch.tensor(np.asarray(a, dtype=np.float64), **real) for a in (G, g))
         G, g = G.reshape(-1, *net.shapes[-1]), g.reshape(-1)
@@ -451,10 +469,12 @@ class Search(Parts):
             self.bounds = self.layers(lb, ub, fit, G)
             goal = self.bounds.functions(len(net.shapes) - 1, G)
             self.goal = Rows(goal.X, goal.R, goal.c - g, goal.e, goal.size + g.abs())
+        self.case = torch.arange(len(members), device=net.device)   # the bounds with number k are for case[k]
         self.root = self.bounds.small
+        self.root = replace(self.root, lo=self.root.lo.repeat(len(members), 1), up=self.root.up.repeat(len(members), 1))
         self.quick, self.goal32 = self.root.to(torch.float32), self.goal.each(lambda z: z.float())
         self.log("open ReLUs", [j - i for i, j in self.root.spans])
-        rows, first = torch.arange(len(members), device=net.device), _slopes(self.quick, len(members))
+        rows, first = self.case, _slopes(self.quick)
         zero, none = torch.zeros_like(first), torch.zeros_like(first, dtype=torch.int8)
         with torch.no_grad():
             if len(members) < len(g):                               # the shares of the rows: first the best one alone
@@ -464,35 +484,117 @@ class Search(Parts):
         done = self.proved(rows, none, a, b, v)
         self.keep(rows[done], none[done])
         self.log("open rows", int((~done).sum()), "worst", float(v.min()))
-        return split_search(self, rows[~done], a[~done], b[~done], end, log=self.log, **how)
+        part = [z[~done] for z in (rows, none, a, b, v)]
+        most = time.monotonic() + 0.3 * (end - time.monotonic())
+        for _ in range(rounds):
+            before = part[-1]
+            if not len(before) or time.monotonic() > most:
+                break
+            part = self.assume(part, most)
+            self.log("unsafe outputs only", len(part[-1]), "worst", float(part[-1].min()) if len(part[-1]) else None)
+            if len(part[-1]) == len(before) and bool((part[-1] < 0.95 * before).all()):
+                break                                               # little is gained
+        return split_search(self, part[0], part[2], part[3], end, wave, log=self.log, **how)
+
+    def assume(self, part, end, most=None, steps=10, last=40):
+        """Better bounds for the open ReLUs of each part. They hold for the unsafe outputs of the part, where the goal
+        is <= 0: there h >= h + f * goal for all f >= 0, and the right side has the larger bounds. When these prove
+        a part, it has no unsafe outputs. Returns the open parts with their new bounds. Each part gets ``steps``
+        ascent steps for its ``most`` important ReLUs and ``last`` steps for its goal.
+        """
+        rows, s, a, b, v = part
+        with torch.no_grad():
+            gain = self.gains(rows, s, a, b)[1]
+        U, N = gain.shape[1], len(self.root.lb)
+        goal = self._goal(self.goal, rows, a.double().clamp(0, 1))
+        goal32 = goal.each(lambda z: z.float())
+        root = self.root.parts(s, rows)
+        if most is not None and most < U:
+            gain = torch.where(gain >= gain.topk(most, 1).values[:, -1:], gain, 0.0)
+        k, h = (gain > 0).nonzero(as_tuple=True)
+        order = gain[k, h].argsort(descending=True)                 # the most important ReLUs first
+        for z in order.split(max(1, min(self.fast_rows, 2 ** 24 // (N + U)))):
+            if time.monotonic() > end:
+                break
+            z = z[h[z].argsort()]
+            i, j = k[z].repeat(2), h[z]
+            both, unsafe = self.root.pick(j).both(), goal.each(lambda y: y[i])
+            here = replace(root, lo=root.lo[i], up=root.up[i], split=root.split[i])
+            quick = replace(self.quick, lo=here.lo.float(), up=here.up.float(), split=here.split.float())
+            both32, unsafe32 = both.each(lambda y: y.float()), goal32.each(lambda y: y[i])
+            f = (here.up - here.lo).gather(1, j.repeat(2)[:, None])[:, 0].clamp_min(0)
+            f = f / (-v[i].double()).clamp_min(1e-3)                # a scale for the ascent
+            on = torch.cat([torch.ones_like(s[i, :1]), s[i]], 1)
+
+            def low(_, p, q):
+                return quick.low(both32.plus(unsafe32, q[:, 0] * f.float()), p, q[:, 1:])
+            first = 0.3 * torch.cat([torch.ones_like(f[:, None]), f[:, None] * b[i]], 1).float()
+            p, q, _ = improve(low, on, a[i, :U], first, steps, stop=0.0)            # from the numbers of the goal
+            p, q = p.double().clamp(0, 1), q.double().clamp_min(0)
+            with torch.no_grad():
+                new = []
+                for w in torch.arange(len(i), device=i.device).split(self.sure_rows):
+                    part, more = replace(here, lo=here.lo[w], up=here.up[w], split=here.split[w]), q[w, 0] * f[w]
+                    sums = both.each(lambda y: y[w]).plus(unsafe.each(lambda y: y[w]), more)
+                    new.append(part.low(sums, p[w], q[w, 1:], sure=True))
+                new = torch.cat(new).chunk(2)
+                root.lo[k[z], j] = torch.fmax(root.lo[k[z], j], new[0])                     # a NaN changes nothing
+                root.up[k[z], j] = torch.fmin(root.up[k[z], j], -new[1])
+        at = torch.arange(len(rows), device=rows.device) + len(self.case)
+        self.case = torch.cat([self.case, self.case[rows]])
+        self.root = replace(self.root, lo=torch.cat([self.root.lo, root.lo]), up=torch.cat([self.root.up, root.up]))
+        self.quick = replace(self.quick, lo=self.root.lo.float(), up=self.root.up.float())
+        known = 2 * ((root.lo >= 0).to(s.dtype) - (root.up <= 0).to(s.dtype))
+        s = torch.where(s == 0, known, s)                           # 2 and -2: signs that follow for the unsafe outputs
+        a, b, v = improve(lambda *z: self.value(at, *z), s, a, b, last)
+        done = self.proved(at, s, a, b, v)
+        self.keep(at[done], s[done])
+        return [z[~done] for z in (at, s, a, b, v)]
+
+    def between(self, turn, parts):
+        """Drop the bounds that no open part has."""
+        rows = parts[0]
+        if len(self.case) > 2 * len(rows) + 1000:
+            used, new = rows.unique(return_inverse=True)
+            rows.copy_(new)
+            self.case = self.case[used]
+            for small in (self.root, self.quick):
+                small.lo, small.up = small.lo[used], small.up[used]
+
+    def sharpen(self, parts, end):
+        return self.assume(parts, end, *self.again) if self.again else parts
+
+    def keep(self, rows, s):
+        super().keep(self.case[rows], torch.where(s.abs() == 1, s, 0))
 
     def _best_row(self):
         """[cases, rows] 1 for the row of each case with the largest margin."""
         case, low = self.member.argmax(0), []
         for z in torch.arange(len(case), device=case.device).split(self.sure_rows):
-            low.append(self.quick.low(self.goal32.each(lambda y: y[z])))
+            low.append(replace(self.quick, lo=self.quick.lo[case[z]], up=self.quick.up[case[z]]).low(
+                self.goal32.each(lambda y: y[z])))
         low = torch.where(self.member > 0, torch.cat(low), -float("inf"))
         return F.one_hot(low.argmax(1), len(case))
 
-    def _goal(self, goal, cases, a) -> Rows:
+    def _goal(self, goal, rows, a) -> Rows:
         """The function that shows that one row of its case holds, for each part: a mean of the rows, with weights
         from the last columns of ``a``. Where it is positive, one of the rows is."""
         if len(self.member) == len(goal.c):
-            return goal.each(lambda z: z[self.member.argmax(1)[cases]])
-        w = a[:, -len(goal.c):] * self.member[cases].to(a.dtype)
+            return goal.each(lambda z: z[self.member.argmax(1)[self.case[rows]]])
+        w = a[:, -len(goal.c):] * self.member[self.case[rows]].to(a.dtype)
         w = w / w.sum(1, keepdim=True).clamp_min(1e-6)
         X, R, c, e, size = w @ goal.X, w @ goal.R, w @ goal.c, w @ goal.e, w @ goal.size
         return Rows(X, R, c, e + 8 * (len(goal.c) + 200) * _HALF * size, 1.01 * size)
 
     def value(self, rows, s, a, b, watch=None):
-        return self.quick.parts(s).low(self._goal(self.goal32, rows, a), a, b, watch=watch)
+        return self.quick.parts(s, rows).low(self._goal(self.goal32, rows, a), a, b, watch=watch)
 
     def sure(self, rows, s, a, b):
         a, b = a.detach().double().clamp(0, 1), b.detach().double().clamp_min(0)
-        return self.root.parts(s).low(self._goal(self.goal, rows, a), a, b, sure=True)
+        return self.root.parts(s, rows).low(self._goal(self.goal, rows, a), a, b, sure=True)
 
     def gains(self, rows, s, a, b):
-        watch, part = [], self.quick.parts(s)
+        watch, part = [], self.quick.parts(s, rows)
         now, lo, up = self.value(rows, s, a, b, watch), part.lo, part.up
         r = torch.cat(watch[::-1], 1) if watch else lo
         return now, torch.where((lo < 0) & (up > 0), -r.abs() * lo * up / (up - lo).clamp_min(1e-20), 0.0)
@@ -522,7 +624,7 @@ class Search(Parts):
             rows = bounds.rows(x, z)
             near, both = small.around(rows.both())
             quick, both32 = near.to(torch.float32), both.each(lambda y: y.float())
-            a = _slopes(quick, 2 * len(z))
+            a = _slopes(quick).repeat(2 * len(z), 1)
             with torch.enable_grad():
                 a, _, _ = improve(lambda s, a, b: quick.low(both32, a), a, a, torch.zeros_like(a), fit, stop=0.0)
             low, high = near.low(both, a.double().clamp(0, 1), sure=True).chunk(2)
@@ -551,6 +653,6 @@ def property_rows(prop, most=1000):
     return np.vstack(G), np.concatenate(g), np.repeat(np.arange(len(G)), [len(x) for x in G])
 
 
-def _slopes(small, rows):
-    """First slopes [rows, U] of the lower lines: the smaller area."""
-    return (small.up > -small.lo).to(small.lo.dtype).repeat(rows, 1)
+def _slopes(small):
+    """First slopes of the lower lines: the smaller area."""
+    return (small.up > -small.lo).to(small.lo.dtype)

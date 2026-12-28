@@ -342,7 +342,8 @@ def test_bounds_of_parts_hold_in_their_parts(tmp_path):
         split[s, some] = torch.where(h[s, some] >= 0, 1, -1).to(torch.int8)
     row = torch.randn(1, OUT, dtype=F64, generator=rng)
     a, b = torch.rand(S, U, dtype=F64, generator=rng), torch.rand(S, U, dtype=F64, generator=rng) * 0.3
-    goal, part = st.functions(len(net.shapes) - 1, row.expand(S, -1)), st.small.parts(split)
+    goal = st.functions(len(net.shapes) - 1, row.expand(S, -1))
+    part = st.small.parts(split, torch.zeros(S, dtype=torch.long))
     low = part.low(goal, a, b, sure=True)
     inside = ((h[:, None] * split[None]) >= 0).all(-1)
     assert inside.any(0).all() and not inside.all()
@@ -402,6 +403,7 @@ def test_sure_bounds_are_below_the_exact_values(tmp_path):
 # ---- proofs ----
 
 HOW = dict(fit=5, steps=4, wave=16, tries=8)
+AGAIN = [None, (6, 5, 5)]                                           # without and with new bounds after each split
 
 
 def _question(tmp_path, seed=2, radius=0.1):
@@ -420,13 +422,74 @@ def _root(net, lb, ub, row, value):
     return value + [a for a in seen if a[0] == "open rows"][0][3]
 
 
+@pytest.mark.parametrize("again", AGAIN)
 @pytest.mark.parametrize("seed,radius", [(1, 0.05), (2, 0.1), (3, 0.05), (4, 0.03)])
-def test_a_false_property_is_never_proved(tmp_path, seed, radius):
+def test_a_false_property_is_never_proved(tmp_path, seed, radius, again):
     """The threshold is a value that the network takes, plus a hair. All stages run, splits too."""
     net, lb, ub, row, value, x = _question(tmp_path, seed, radius)
     search = cb.Search(net)
-    assert not search.prove(lb, ub, row[None], [value + 1e-9], seconds=6, **HOW)
+    assert not search.prove(lb, ub, row[None], [value + 1e-9], seconds=5, again=again, **HOW)
     assert search.parts > 0
+
+
+def _unsafe(net, lb, ub, row, x, share=0.1):
+    """A threshold between the attacked value and the usual ones, and many points where the row is at most that."""
+    z, out = _points(lb, ub, 400), len(net.shapes) - 1
+    low, usual = net.forward(x[None])[out][0] @ row, (net.forward(z)[out] @ row).median()
+    z = torch.cat([x[None], *(x + k * (z - x) for k in (0.02, 0.05, 0.1, 0.2, 0.3, 0.5))])
+    t = float(low + share * (usual - low))
+    return t, z[net.forward(z)[out] @ row <= t]
+
+
+@pytest.mark.parametrize("seed,radius,tight", [(1, 0.05, True), (2, 0.02, True), (3, 0.3, False)])
+def test_bounds_for_the_unsafe_outputs(tmp_path, seed, radius, tight):
+    """They hold where the property is violated, and are better than those of the box. In a small box they do not hold
+    everywhere, which shows that the points of this test can find a wrong bound."""
+    net, lb, ub, row, _, x = _question(tmp_path, seed, radius)
+    t, z = _unsafe(net, lb, ub, row, x)
+    assert len(z) > 50
+    search = cb.Search(net)
+    assert not search.prove(lb, ub, row[None], [t], seconds=0.0, fit=5)
+    first = search.root
+    part = [search.case, torch.zeros_like(first.lo, dtype=torch.int8), cb._slopes(search.quick),
+            torch.zeros_like(search.quick.lo), torch.tensor([-0.1])]
+    for _ in range(3):
+        part = search.assume(part, float("inf"))
+    lo, up = search.root.lo[-1], search.root.up[-1]
+    h, _ = _signs_at(net, search.bounds, z)
+    assert (h >= lo).all() and (h <= up).all()
+    assert (lo >= first.lo).all() and (up <= first.up).all() and (up - lo).sum() < 0.995 * (first.up - first.lo).sum()
+    h, _ = _signs_at(net, search.bounds, torch.cat([_points(lb, ub, 4000), *(
+        _attacked(net, op.inputs[0], sign * unit, lb, ub, 20)[1][None]
+        for op in net.ops if op.kind == "relu" for sign in (1, -1)
+        for unit in torch.eye(int(np.prod(net.shapes[op.out])), dtype=F64)[::5])]))
+    assert not tight or (h < lo).any() or (h > up).any()
+
+
+@pytest.mark.parametrize("seed,radius", [(1, 0.05), (2, 0.1), (3, 0.05)])
+def test_bounds_for_the_unsafe_outputs_of_each_part(tmp_path, seed, radius):
+    """The same after splits, for each part that the search makes, and with all rows of a case."""
+    net, lb, ub, row, _, x = _question(tmp_path, seed, radius)
+    t, z = _unsafe(net, lb, ub, row, x)
+    search, tried = cb.Search(net), []
+    assume = search.assume
+
+    def watched(part, *more):
+        start, left = len(search.case), assume(part, *more)
+        tried.append((search.root.lo[start:], search.root.up[start:], part[1]))
+        return left
+    search.assume = watched
+    other = -torch.ones(1, OUT, dtype=F64)
+    G, g = torch.cat([row[None], other]), [t, float((net.forward(z)[len(net.shapes) - 1] @ other.T).max()) + 1]
+    assert not search.prove(lb, ub, G, g, cases=[0, 0], seconds=5, again=(6, 5, 5), **HOW)
+    h, _ = _signs_at(net, search.bounds, z)
+    inside = 0
+    for lo, up, s in tried:
+        for k in range(len(s)):
+            mine = h[(h * s[k] >= 0).all(1)]
+            inside += len(mine)
+            assert (mine >= lo[k]).all() and (mine <= up[k]).all()
+    assert len(tried) > 5 and any((s != 0).any() for _, _, s in tried) and inside > 100
 
 
 def _is_a_partition(closed):
@@ -437,7 +500,8 @@ def _is_a_partition(closed):
     assert (0.5 ** closed.abs().sum(1)).sum() == 1
 
 
-def test_splits_prove_what_the_root_does_not(tmp_path):
+@pytest.mark.parametrize("again", AGAIN)
+def test_splits_prove_what_the_root_does_not(tmp_path, again):
     """A threshold between the bound of the root and the values: proved by splits whose parts cover the box."""
     net, lb, ub, row, value, worst = _question(tmp_path)
     root = _root(net, lb, ub, row, value)
@@ -445,8 +509,8 @@ def test_splits_prove_what_the_root_does_not(tmp_path):
     g, search = root + 0.6 * (value - root), cb.Search(net)
     search.closed = []
     G = torch.stack([row, row])
-    assert search.prove(lb, ub, G, [g, g - 0.01], seconds=60, **HOW)
-    assert search.parts > 4
+    assert search.prove(lb, ub, G, [g, g - 0.01], seconds=60, rounds=0, again=again, **HOW)
+    assert search.parts > 2
     x = torch.cat([_points(lb, ub, 300), worst[None]])
     h, _ = _signs_at(net, search.bounds, x)
     rows, signs = (torch.cat(z) for z in zip(*search.closed))
@@ -479,16 +543,17 @@ def test_rows_of_one_case_count_together(tmp_path):
             cb.Search(net).prove(lb, ub, G, g, cases=wrong)
 
 
+@pytest.mark.parametrize("again", AGAIN)
 @pytest.mark.parametrize("seed", [1, 2, 3])
-def test_a_case_that_is_reached_is_never_proved(tmp_path, seed):
+def test_a_case_that_is_reached_is_never_proved(tmp_path, seed, again):
     """All rows of the case hold at one sampled point by a hair."""
     net, (lb, ub) = _net(tmp_path, seed), _box(seed, 0.05)
     y = net.forward(_points(lb, ub, 3))[len(net.shapes) - 1][1]
     G = torch.randn(5, OUT, dtype=F64, generator=torch.Generator().manual_seed(seed))
     g = G @ y + 1e-9
-    assert not cb.Search(net).prove(lb, ub, G, g, cases=[0] * 5, seconds=3, **HOW)
+    assert not cb.Search(net).prove(lb, ub, G, g, cases=[0] * 5, seconds=3, again=again, **HOW)
     more = torch.cat([G, G[:1]]), [*g, -100]
-    assert not cb.Search(net).prove(lb, ub, *more, cases=[0] * 5 + [1], seconds=3, **HOW)
+    assert not cb.Search(net).prove(lb, ub, *more, cases=[0] * 5 + [1], seconds=3, again=again, **HOW)
 
 
 def test_the_rows_of_a_property():

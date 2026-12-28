@@ -32,8 +32,8 @@ def improve(value, s, a, b, steps, stop=1e-3, common=(), clamp=lambda: None):
 
 class Parts:
     """What ``split_search`` asks about the parts of a box. A part has a row of the property, the signs s [U] of
-    its splits (1 for h >= 0, -1 for h <= 0, 0 without a split), numbers a in [0, 1], first of all the slopes of the
-    ReLUs, and multipliers b [U] >= 0 of the splits."""
+    its splits (positive for h >= 0, negative for h <= 0, 0 without a split), numbers a in [0, 1], first of all the
+    slopes of the ReLUs, and multipliers b [U] >= 0 of the splits."""
 
     fast_rows, sure_rows = 4096, 1024           # the most parts of one pass
     parts, closed = 0, None                     # how many the splits made; a list receives the proved ones
@@ -52,6 +52,10 @@ class Parts:
 
     def between(self, turn, parts):
         """Called before each round with (rows, s, a, b, margins) of all open parts."""
+
+    def sharpen(self, parts, end):
+        """Called with the open parts of each round. Returns those that stay open, maybe with better margins."""
+        return parts
 
     def last_try(self, rows, s, a, b):
         """Which of these parts, that no split can improve, are proved after all."""
@@ -116,6 +120,9 @@ def split_search(problem: Parts, rows, a, b, end, wave=256, steps=8, tries=64, l
         done = problem.proved(r, s, a, b, v)
         problem.parts += len(r)
         problem.keep(r[done], s[done])
-        open_ = tuple(torch.cat([old, new[~done]]) for old, new in zip(rest, (r, s, a, b, v)))
+        left = [z[~done] for z in (r, s, a, b, v)]
+        if len(left[0]):
+            left = problem.sharpen(left, end)
+        open_ = tuple(torch.cat([old, new]) for old, new in zip(rest, left))
         log("parts", problem.parts, "open", len(open_[0]))
     return True
