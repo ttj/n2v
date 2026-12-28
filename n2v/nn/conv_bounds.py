@@ -667,7 +667,7 @@ class Search(Parts):
             self.member[k, torch.as_tensor(rows, device=net.device)] = 1
         with torch.no_grad():
             self.bounds = self.layers(lb, ub, fit, G)
-            goal = self.bounds.functions(len(net.shapes) - 1, G)
+            goal = Rows.join([self.bounds.functions(len(net.shapes) - 1, z) for z in G.split(self.bounds.chunk)])
             self.goal = Rows(goal.X, goal.R, goal.c - g, goal.e, goal.size + g.abs())
         self.case = torch.arange(len(members), device=net.device)   # the bounds with number k are for case[k]
         self.root = self.bounds.small
@@ -819,23 +819,28 @@ class Search(Parts):
 
     def _tighten(self, bounds, op, fit, needed=None):
         """Better bounds for the inputs of the ReLU layer ``op`` whose sign the intervals leave open."""
-        x, small, kept = op.inputs[0], bounds.small, []
+        x = op.inputs[0]
         lo, up = (z[x].reshape(-1) for z in (bounds.lo, bounds.up))
         at = _open(lo, up) if needed is None else _open(lo, up) & needed.reshape(-1)
         at, n = at.nonzero().flatten(), self.sure_rows // 2
-        for z in _near(at, bounds.net.shapes[x], n).split(n):
-            rows = bounds.rows(x, z)
-            near, both = small.around(rows.both())
-            quick, both32 = near.to(torch.float32), both.each(lambda y: y.float())
-            a = _slopes(quick).repeat(2 * len(z), 1)
-            with torch.enable_grad():
-                a, _, _ = improve(lambda s, a, b: quick.low(both32, a), a, a, torch.zeros_like(a), fit, stop=0.0)
-            low, high = near.low(both, a.double().clamp(0, 1), sure=True).chunk(2)
-            lo[z], up[z] = torch.fmax(lo[z], low), torch.fmin(up[z], -high)                 # a NaN changes nothing
-            left = _open(lo[z], up[z])
-            kept.append((rows.each(lambda y: y[left]), z[left]))
+        kept = [self._piece(bounds, x, z, lo, up, fit) for z in _near(at, bounds.net.shapes[x], n).split(n)]
         rows, places = zip((bounds.no_rows(), at[:0]), *kept)
         bounds.settle(op, Rows.join(rows), torch.cat(places))
+
+    @staticmethod
+    def _piece(bounds, x, z, lo, up, fit):
+        """Better bounds in ``lo`` and ``up`` for the entries ``z`` of the value ``x``. Returns those that stay open,
+        with their rows. The copies made here are the largest of the proof, and they end with this function."""
+        rows = bounds.rows(x, z)
+        near, both = bounds.small.around(rows.both())
+        quick, both32 = near.to(torch.float32), both.each(lambda y: y.float())
+        a = _slopes(quick).repeat(2 * len(z), 1)
+        with torch.enable_grad():
+            a, _, _ = improve(lambda s, a, b: quick.low(both32, a), a, a, torch.zeros_like(a), fit, stop=0.0)
+        low, high = near.low(both, a.double().clamp(0, 1), sure=True).chunk(2)
+        lo[z], up[z] = torch.fmax(lo[z], low), torch.fmin(up[z], -high)                     # a NaN changes nothing
+        left = _open(lo[z], up[z])
+        return rows.each(lambda y: y[left]), z[left]
 
 
 def property_rows(prop, most=1000):

@@ -5,6 +5,7 @@ at points that gradient descent pushes toward the bound. The networks are small 
 ONNX files with the layers of ``cifar100_2024``: normalization, a first convolution without padding, convolutions
 with stride 2 that leave a row unread, and sums with and without a convolution in the second branch.
 """
+import weakref
 from fractions import Fraction
 
 import numpy as np
@@ -350,6 +351,42 @@ def test_the_backward_pass_is_better_than_intervals(tmp_path):
         plain.push(op)
     y = _inputs(net)[-1]
     assert (st.up[y] - st.lo[y]).max() < 0.8 * (plain.up[y] - plain.lo[y]).max()
+
+
+def test_the_copies_of_one_piece_are_gone_before_the_next(tmp_path, monkeypatch):
+    """On a graphics card with little memory the copies for two pieces at once were too many."""
+    made, around = [], cb.Small.around
+
+    def count(small, rows):
+        assert not any(ref() is not None for ref in made), "the copies of the piece before are still there"
+        near = around(small, rows)
+        made.append(weakref.ref(near[0]))
+        return near
+    monkeypatch.setattr(cb.Small, "around", count)
+    monkeypatch.setattr(cb.Search, "sure_rows", 4)
+    cb.Search(_net(tmp_path, 1)).layers(*_box(1, 0.2), 3)
+    assert len(made) > 10
+
+
+def test_the_rows_of_the_property_come_in_pieces_too(tmp_path, monkeypatch):
+    """200 classes need as much memory at once as 200 ReLUs."""
+    passes, functions, start = [], cb.Bounds.functions, cb.Bounds.__init__
+
+    def count(bounds, value, L):
+        passes.append(len(L))
+        return functions(bounds, value, L)
+    net, (lb, ub) = _net(tmp_path, 1), _box(1, 0.05)
+    G = np.random.default_rng(0).standard_normal((23, OUT))
+    g = (net.forward(lb)[len(net.shapes) - 1] @ torch.as_tensor(G).T).numpy().reshape(-1) - 40
+    whole = cb.Search(net)
+    assert whole.prove(lb, ub, G, g)
+    monkeypatch.setattr(cb.Bounds, "functions", count)
+    monkeypatch.setattr(cb.Bounds, "__init__", lambda bounds, *a: start(bounds, *a, memory=2 ** 16))
+    pieces = cb.Search(net)
+    assert pieces.prove(lb, ub, G, g)
+    assert max(passes) == pieces.bounds.chunk < 23 and whole.bounds.chunk > 23
+    for name in ("X", "R", "c"):
+        assert torch.allclose(getattr(pieces.goal, name), getattr(whole.goal, name), rtol=1e-12, atol=1e-12)
 
 
 def _signs_at(net, st, x):
