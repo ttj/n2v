@@ -35,6 +35,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
+from n2v.nn.split_search import Parts, improve, split_search
+
 _ELEMENTARY = 2.0 ** -45        # relative error of exp and log
 _FAR = 1e12                     # above this sum of exponentials the softmax gets constant bounds
 _PIXELS, _CHANNELS = 32, 3
@@ -150,6 +152,18 @@ class State:
         return State(self.lb, self.ub, self.bounds, self.sizes, signs, cut)
 
 
+def relu_lines(lo, up, slope):
+    """low x <= relu(x) <= s x + t on [lo, up]."""
+    on, off = lo >= 0, up <= 0
+    mixed = ~(on | off)
+    if slope is None:
+        slope = (up > -lo).to(lo.dtype)
+    low = torch.where(on, 1.0, torch.where(off, 0.0, slope))
+    s = torch.where(mixed, up / torch.where(mixed, up - lo, 1.0), on.to(lo.dtype))
+    pad = 4 * torch.finfo(lo.dtype).eps * (up.abs() + lo.abs())
+    return low, s, torch.where(mixed, torch.maximum(-s * lo, up - s * up) + pad, 0.0)
+
+
 class Bounds:
     """The backward pass of a network. With ``sure`` its results hold in spite of the rounding.
 
@@ -179,24 +193,12 @@ class Bounds:
         W, b, size = maps
         return L @ W.T, (L * b).sum((-1, -2)), self._cost(L, m @ W.abs() + size) if self.sure else 0.0
 
-    @staticmethod
-    def relu_lines(lo, up, slope):
-        """low x <= relu(x) <= s x + t on [lo, up]."""
-        on, off = lo >= 0, up <= 0
-        mixed = ~(on | off)
-        if slope is None:
-            slope = (up > -lo).to(lo.dtype)
-        low = torch.where(on, 1.0, torch.where(off, 0.0, slope))
-        s = torch.where(mixed, up / torch.where(mixed, up - lo, 1.0), on.to(lo.dtype))
-        pad = 4 * torch.finfo(lo.dtype).eps * (up.abs() + lo.abs())
-        return low, s, torch.where(mixed, torch.maximum(-s * lo, up - s * up) + pad, 0.0)
-
     def _ff(self, st, i, L, P):
         """From the tokens after block i to those before its ReLU layer."""
         W, size, sure = self.net.blocks[i], st.sizes[i], self.sure
         R, c, err = self._affine(L, W["ff"], size.get("r"))
         lo, up = (x[:, None] for x in st.bounds[i]["h"]) if st.cut is None else st.cut[i]
-        low, s, t = self.relu_lines(lo, up, P.get(("h", i)))
+        low, s, t = relu_lines(lo, up, P.get(("h", i)))
         pos, neg = R.clamp_min(0), R.clamp_max(0)
         G, c = pos * low + neg * s, c + (neg * t).sum((-1, -2))
         if self.watch is not None:
@@ -492,12 +494,11 @@ class Search:
         self.log, self.parts = log or (lambda *_: None), 0
         self.closed = None              # a list receives the splits [S, blocks, N, F] of the parts that were proved
 
-    def prove(self, lb, ub, G, g, seconds=float("inf"), joint=60, wave=1024, steps=8, tries=64) -> bool:
+    def prove(self, lb, ub, G, g, seconds=float("inf"), joint=60, wave=1024, **how) -> bool:
         """True only when each row is proved by 64-bit bounds with their rounding terms. False means nothing.
 
         ``seconds`` limits the search. ``joint`` is the number of ascent steps for the lines of all layers together
-        (small networks only). A round of splits takes up to ``wave`` parts, tries the ``tries`` most promising
-        ReLUs of each, and gives the new parts ``steps`` ascent steps.
+        (small networks only). ``wave`` and ``how`` go to ``split_search``.
         """
         end, f, x, depth = time.monotonic() + seconds, self.f, self.x, len(self.f.net.blocks)
         self.parts = 0
@@ -542,113 +543,77 @@ class Search:
             if settle("better lines in all layers"):
                 return True
         return all(self._split(root, fast, Gx[row], gx[row], map_numbers(P, lambda v: v[:, i:i + 1]), end,
-                               wave, steps, tries) for i, row in enumerate(rows.tolist()))
+                               wave=wave, **how) for i, row in enumerate(rows.tolist()))
 
-    def _split(self, root, fast, G, g, P, end, wave, steps, tries) -> bool:
+    def _split(self, root, fast, G, g, P, end, **how) -> bool:
         """One row, with ReLUs split into h >= 0 and h <= 0 until the 64-bit bounds prove every part."""
-        f, x, depth, dev = self.f, self.x, len(self.f.net.blocks), G.device
-        real, never = f.net.dtype, -float("inf")
-        shared = {key: v for key, v in P.items() if key[0] != "h"}       # mixes and points are the same for all parts
-        slopes = torch.stack([P["h", i][0] for i in range(depth)], 1)
-        shape = slopes.shape[1:]
-        # the open parts: signs of the splits, slopes, multipliers, and the margin found
-        open_ = (torch.zeros(1, *shape, device=dev, dtype=torch.int8), slopes, torch.zeros_like(slopes),
-                 torch.full((1,), never, device=dev, dtype=real))
-        signs = torch.tensor([1, -1], device=dev, dtype=torch.int8)
+        problem = _Row(self, root, fast, G, g, P)
+        rows = torch.zeros(1, dtype=torch.long, device=G.device)
+        proved = split_search(problem, rows, problem.slopes, torch.zeros_like(problem.slopes), end, log=self.log, **how)
+        self.parts += problem.parts
+        return proved
 
-        def numbers(a, b):
-            own = [{("h", i): a[None, :, i], ("beta", i): b[None, :, i]} for i in range(depth)]
-            return {**shared, **{key: z for block in own for key, z in block.items()}}
 
-        def value(s, a, b, bounds=f, state=fast):
-            P = numbers(a, b) if bounds is f else inside(numbers(a, b))
-            G_, g_ = (z.to(bounds.net.dtype) for z in (G, g))
-            return bounds.outputs(state.parts(s), G_.expand(1, len(s), -1), P)[0] - g_
+class _Row(Parts):
+    """The parts of one row. The mixes and points of the attention layers are the same for all of them."""
 
-        def improve(s, a, b, steps, common=()):
-            """Ascent on the slopes and multipliers of each part, and on ``common`` numbers of all parts."""
-            on = (s != 0).to(real)
-            a, b = (z.clone().requires_grad_(True) for z in (a, b))
-            best = [a.detach().clone(), b.detach().clone(), torch.full((len(s),), never, device=dev, dtype=real)]
-            groups = [dict(params=[a], lr=0.1), dict(params=[b], lr=0.02), dict(params=common, lr=0.03)]
-            opt = torch.optim.Adam(groups[:3 if common else 2])
-            for step in range(steps + 1):
-                opt.zero_grad(set_to_none=True)
-                v = value(s, a, b * on)
-                with torch.no_grad():
-                    up = v > best[2]
-                    best = [torch.where(up.reshape(-1, *[1] * (z.dim() - 1)), z, old)
-                            for z, old in zip((a, b * on, v), best)]
-                if step == steps or bool((best[2] > 1e-3).all()):
-                    return best
-                (-v.clamp_max(0.01).sum()).backward()
-                opt.step()
-                with torch.no_grad():
-                    a.clamp_(0, 1), b.clamp_(min=0), _clamp(shared)
+    def __init__(self, search, root, fast, G, g, P):
+        self.search, self.root, self.fast, self.G, self.g = search, root, fast, G, g
+        self.f, self.x, self.depth = search.f, search.x, len(search.f.net.blocks)
+        self.shared = {key: v for key, v in P.items() if key[0] != "h"}
+        slopes = torch.stack([P["h", i][0] for i in range(self.depth)], 1)
+        self.shape, self.slopes = slopes.shape[1:], slopes.flatten(1)
 
-        def alone(s, a, b):
-            """Lines of its own for each of these parts, also in the attention layers. True when all are proved."""
-            P = map_numbers(numbers(a, b), lambda z: z.detach().expand(1, len(s), *z.shape[2:]).clone())
-            state = fast.parts(s)
-            row = G.expand(1, len(s), -1)
-            (P,), _ = ascend(lambda: f.outputs(state, row.to(real), P) - g.to(real), [P], 60, 0.05, stop=0.01)
+    def numbers(self, a, b):
+        a, b = (z.reshape(-1, *self.shape) for z in (a, b))
+        own = [{("h", i): a[None, :, i], ("beta", i): b[None, :, i]} for i in range(self.depth)]
+        return {**self.shared, **{key: z for block in own for key, z in block.items()}}
+
+    def _margins(self, bounds, state, s, P):
+        G, g = (z.to(bounds.net.dtype) for z in (self.G, self.g))
+        return bounds.outputs(state.parts(s.reshape(-1, *self.shape)), G.expand(1, len(s), -1), P)[0] - g
+
+    def value(self, rows, s, a, b):
+        return self._margins(self.f, self.fast, s, self.numbers(a, b))
+
+    def sure(self, rows, s, a, b):
+        return self._margins(self.x, self.root, s, inside(self.numbers(a, b)))
+
+    def gains(self, rows, s, a, b):
+        f, f.watch = self.f, {}
+        now = self.value(rows, s, a, b)
+        R, f.watch = torch.stack([f.watch[i][0] for i in range(self.depth)], 1), None
+        cut = self.fast.parts(s.reshape(-1, *self.shape)).cut
+        lo, up = (torch.stack([block[side][0] for block in cut], 1) for side in (0, 1))
+        gain = torch.where((lo < 0) & (up > 0), -R.abs() * lo * up / (up - lo).clamp_min(1e-20), 0.0)
+        return now, gain.flatten(1)
+
+    def between(self, turn, parts):
+        """Fit the shared numbers to a sample of the open parts from time to time."""
+        if turn % 25 != 7 or len(parts[0]) < 32:
+            return
+        some = torch.randperm(len(parts[0]), device=self.G.device)[:1024]
+        rows, s, a, b, v = (z[some] for z in parts)
+        old = map_numbers(self.shared, lambda z: z.detach().clone())
+        common = [z.requires_grad_(True) for z in _leaves(self.shared)]
+        a, b, _ = improve(lambda *z: self.value(rows, *z), s, a, b, 25, common=common,
+                          clamp=lambda: _clamp(self.shared))
+        for z in common:
+            z.requires_grad_(False)
+        with torch.no_grad():
+            if self.value(rows, s, a, b).mean() < v.mean():
+                self.shared.update(old)
+
+    def last_try(self, rows, s, a, b):
+        """Lines of its own for each of these parts, also in the attention layers."""
+        done = []
+        for s, a, b in zip(*(z.split(64) for z in (s, a, b))):
+            P = map_numbers(self.numbers(a, b), lambda z: z.detach().expand(1, len(s), *z.shape[2:]).clone())
+            (P,), _ = ascend(lambda: self._margins(self.f, self.fast, s, P)[None], [P], 60, 0.05, stop=0.01)
             with torch.no_grad():
-                return bool((x.outputs(root.parts(s), row, inside(P)) - g > 0).all())
+                done.append(self._margins(self.x, self.root, s, inside(P)) > 0)
+        return torch.cat(done)
 
-        turn = 0
-        while len(open_[0]):
-            if time.monotonic() > end:
-                return False
-            turn += 1
-            if turn % 25 == 7 and len(open_[0]) >= 32:        # fit the shared numbers to a sample of the open parts
-                some = torch.randperm(len(open_[0]), device=dev)[:wave]
-                s, a, b, v = (z[some] for z in open_)
-                old = map_numbers(shared, lambda z: z.detach().clone())
-                common = [z.requires_grad_(True) for z in _leaves(shared)]
-                a, b, _ = improve(s, a, b, 25, common)
-                for z in common:
-                    z.requires_grad_(False)
-                with torch.no_grad():
-                    if value(s, a, b).mean() < v.mean():
-                        shared.update(old)
-            order = open_[3].argsort(descending=True)
-            s, a, b, v = (z[order[:wave]] for z in open_)
-            rest, n = [z[order[wave:]] for z in open_], len(s)
-            with torch.no_grad():
-                f.watch = {}
-                now = value(s, a, b)
-                R, f.watch = torch.stack([f.watch[i][0] for i in range(depth)], 1), None
-                lo, up = (torch.stack([cut[side][0] for cut in fast.parts(s).cut], 1) for side in (0, 1))
-                gain = torch.where((lo < 0) & (up > 0), -R.abs() * lo * up / (up - lo).clamp_min(1e-20), 0.0).flatten(1)
-                k = min(tries, max(1, int((gain > 0).sum(1).max())))
-                gain, top = gain.topk(k, 1)
-                stuck = gain[:, 0] <= 0                        # no split of a ReLU can improve these parts
-            if bool(stuck.any()):
-                if not all(alone(*(z[some] for z in (s, a, b))) for some in stuck.nonzero().flatten().split(64)):
-                    return False
-                if self.closed is not None:
-                    self.closed.append(s[stuck].cpu())
-                open_ = tuple(torch.cat([old, z[~stuck]]) for old, z in zip(rest, (s, a, b, v)))
-                self.log("parts", self.parts, "open", len(open_[0]), "closed with lines of their own", int(stuck.sum()))
-                continue
-            with torch.no_grad():
-                trial = s.flatten(1)[:, None, None].repeat(1, k, 2, 1)
-                trial.scatter_(3, top[..., None, None].expand(-1, -1, 2, -1), signs[:, None].expand(n, k, -1, 1))
-                trial, parent = trial.reshape(-1, *shape), torch.arange(n, device=dev).repeat_interleave(2 * k)
-                pieces = torch.arange(len(trial), device=dev).split(4096)
-                found = torch.cat([value(trial[z], a[parent[z]], b[parent[z]]) for z in pieces]).reshape(n, k, 2)
-                score = found.amin(2) + 0.1 * torch.minimum(found.amax(2), now.abs()[:, None])
-                pick = 2 * (torch.arange(n, device=dev) * k + torch.where(gain > 0, score, never).argmax(1))
-                pick = torch.cat([pick, pick + 1])            # both sides of the ReLU, which cover the part
-            s = trial[pick]
-            a, b, v = improve(s, a[parent[pick]], b[parent[pick]], steps)
-            done = v > 0
-            with torch.no_grad():                             # only the 64-bit bound closes a part
-                for z in done.nonzero().flatten().split(1024):
-                    done[z] = value(s[z], a[z], b[z], x, root) > 0
-            if self.closed is not None:
-                self.closed.append(s[done].cpu())
-            self.parts += len(s)
-            open_ = tuple(torch.cat([old, new[~done]]) for old, new in zip(rest, (s, a, b, v)))
-            self.log("parts", self.parts, "open", len(open_[0]))
-        return True
+    def keep(self, rows, s):
+        if self.search.closed is not None:
+            self.search.closed.append(s.cpu())

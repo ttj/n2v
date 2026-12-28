@@ -177,7 +177,7 @@ def test_relu_lines():
     lo = torch.randn(1, 1, 50, 40, dtype=F64, generator=rng)
     up = lo + torch.rand(lo.shape, dtype=F64, generator=rng) * 2
     for slope in (None, torch.rand(lo.shape, dtype=F64, generator=rng)):
-        low, s, t = vb.Bounds.relu_lines(lo, up, slope)
+        low, s, t = vb.relu_lines(lo, up, slope)
         for share in torch.linspace(0, 1, 41, dtype=F64):
             h = lo + (up - lo) * share
             relu = h.clamp_min(0)

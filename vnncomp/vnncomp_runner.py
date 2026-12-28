@@ -924,6 +924,11 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     net = NeuralNetwork(model)
     for method, kwargs in cfg["reach_methods"]:
         began, open_regions = time.time(), 0
+        if method == "split":
+            stages.append(_split_stage(onnx_path, pairs, input_type, kwargs))
+            if stages[-1]["outcome"] == "UNSAT":
+                return _answer(RESULT_UNSAT, t0, stages)
+            continue
         outcome, note = "UNSAT", f"every region proved ({len(pairs)})"
         for index, pair in enumerate(pairs):
             try:
@@ -1139,21 +1144,69 @@ def _vit_pgd(md, lb, ub, group, rng, n_starts=8, steps=60):
     return np.asarray(outs)
 
 
-def _vit_search(model):
-    """The proof engine for a rebuilt ViT, on the graphics card if there is one.
-    None for a model that it does not cover: the older bounds take that one."""
+def _on_a_card(search, network):
+    """The proof engine `search` for a network, on the graphics card if there is one."""
     import torch
+    if torch.cuda.is_available():
+        try:
+            return search(network, "cuda")
+        except RuntimeError as e:
+            logger.warning("the graphics card failed, the processor takes over: %s", e)
+    return search(network, "cpu")
+
+
+def _vit_search(model):
+    """The proof engine for a rebuilt ViT. None for a model that it does not cover: the
+    older bounds take that one."""
     from n2v.nn.vit_bounds import Search
     try:
-        if torch.cuda.is_available():
-            try:
-                return Search(model, "cuda")
-            except RuntimeError as e:
-                logger.warning("the graphics card failed, the processor takes over: %s", e)
-        return Search(model, "cpu")
+        return _on_a_card(Search, model)
     except (AttributeError, NotImplementedError) as e:
         logger.warning("ViT bounds with splits do not cover this model: %s", e)
         return None
+
+
+def _open_pairs(prove, pairs, input_type):
+    """How many of the pairs stay open. `prove(lb, ub, G, g)` says whether every output y over
+    the box has G y > g in all rows. An error leaves the pair open."""
+    open_pairs = 0
+    for pair in pairs:
+        lb, ub = (end.reshape(-1) for end in _proof_box(pair["lb"], pair["ub"], input_type))
+        safe = False
+        for group in unsafe_groups(pair["prop"]):     # AND across groups: safe if ANY is unreachable
+            G = np.vstack([np.atleast_2d(h.G) for h in group])
+            g = np.concatenate([np.asarray(h.g).reshape(-1) for h in group])
+            try:
+                safe = bool(prove(lb, ub, G, g))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("the proof stopped with an error: %s", e)
+            if safe:
+                break
+        open_pairs += not safe
+    return open_pairs
+
+
+def _split_stage(onnx_path, pairs, input_type, options):
+    """The proof attempt with bounds and splits of the ReLUs, on the network as the file holds it."""
+    from n2v.nn.conv_bounds import Search, load_conv_onnx, property_rows
+    began = time.time()
+    try:
+        search = _on_a_card(Search, load_conv_onnx(onnx_path))
+    except NotImplementedError as e:
+        logger.warning("the bounds with splits do not cover this network: %s", e)
+        return _stage("split", "unsupported", began, str(e))
+    for index, pair in enumerate(pairs):
+        try:
+            proved = search.prove(*_proof_box(pair["lb"], pair["ub"], input_type),
+                                  *property_rows(pair["prop"]), **options)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("the proof stopped with an error: %s", e)
+            return _stage("split", "error", began, f"{type(e).__name__}: {e}")
+        if not proved:
+            return _stage("split", "UNKNOWN", began, f"region {index} of {len(pairs)} not proved")
+    if not pairs:
+        return _stage("split", "UNKNOWN", began, "the property has no region")
+    return _stage("split", "UNSAT", began, f"every region proved ({len(pairs)})")
 
 
 def verify_vit_instance(onnx_path, prop, input_shape, category, t0,
@@ -1217,29 +1270,11 @@ def verify_vit_instance(onnx_path, prop, input_shape, category, t0,
 
     # Stage 2: LP-free CROWN reach over the proof box of each pair. UNSAT iff
     # every pair is provably safe.
-    began, open_regions, search = time.time(), 0, _vit_search(model)
-    for pair in pairs:
-        lb, ub = (end.reshape(-1) for end in
-                  _proof_box(pair["lb"], pair["ub"], fwd.input_type))
-        groups = unsafe_groups(pair["prop"])
-        pair_safe = False
-        for group in groups:           # AND across groups: safe if ANY is unreachable
-            G = np.vstack([np.atleast_2d(h.G) for h in group])
-            g = np.concatenate([np.asarray(h.g).reshape(-1) for h in group])
-            try:
-                if search is not None:
-                    safe = search.prove(lb, ub, G, g)
-                else:
-                    safe, _ = verify_halfspace_group_safe(
-                        ops, lb, ub, G, g, refine=True, refine_iters=2, alpha=True)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("CROWN reach error: %s", e)
-                safe = False
-            if safe:
-                pair_safe = True
-                break
-        if not pair_safe:
-            open_regions += 1
+    began, search = time.time(), _vit_search(model)
+
+    def crown(lb, ub, G, g):
+        return verify_halfspace_group_safe(ops, lb, ub, G, g, refine=True, refine_iters=2, alpha=True)[0]
+    open_regions = _open_pairs(search.prove if search is not None else crown, pairs, fwd.input_type)
     if pairs and not open_regions:
         stages.append(_stage("crown", "UNSAT", began, f"every region proved ({len(pairs)})"))
         return _answer(RESULT_UNSAT, t0, stages)
