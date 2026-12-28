@@ -341,13 +341,16 @@ class _Loader:
             self.refuse("not covered")
 
     def normalize(self, k, full, at, scale, shift, mean, var):
-        """Multiply the normalization into the linear layer before it, if nothing else reads that layer."""
+        """Multiply the normalization into the linear layer before it, if nothing else reads that layer.
+
+        A layer that moves nothing gives its input a second name. Then the readers of both would have to be known,
+        so the normalization stays a layer of its own."""
         if at.get("training_mode", 0) or len(full) < 2:
             self.refuse("only fixed normalizations of channels are covered")
         scale = scale / torch.sqrt(var + at.get("epsilon", 1e-5))
         op = self.ops[-1] if self.ops else None
         if (op is None or op.out != k or op.kind not in ("conv", "deconv", "linear")
-                or self.readers.count(self.node.input[0]) != 1):
+                or self.readers.count(self.node.input[0]) != 1 or [v[0] for v in self.value.values()].count(k) != 1):
             one = [1, -1] + [1] * (len(full) - 2)
             self.set(self.scale((k, full), *(z.reshape(one).numpy() for z in (
                 scale, shift - mean * scale, mean.abs() * scale.abs() + shift.abs()))))

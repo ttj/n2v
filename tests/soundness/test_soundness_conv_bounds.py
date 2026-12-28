@@ -251,6 +251,20 @@ def test_a_normalization_whose_input_is_read_twice(tmp_path):
     assert [op.kind for op in net.ops[:4]] == ["conv", "scale", "relu", "add"]
 
 
+def _renamed_input(nodes, weights):
+    """The same, but the second reader and the normalization use different names of the value."""
+    nodes[2].input[0] = "c0_raw"
+    nodes.insert(1, helper.make_node("Identity", ["c0_raw"], ["c0_too"]))
+    nodes[2].input[0] = "c0_too"
+    nodes.insert(4, helper.make_node("Add", ["c0", "r0"], ["both"]))
+    nodes[5].input[0] = "both"
+
+
+def test_a_normalization_whose_input_has_two_names(tmp_path):
+    net = _net(tmp_path, 0, change=_renamed_input)
+    assert [op.kind for op in net.ops[:4]] == ["conv", "scale", "relu", "add"]
+
+
 @pytest.mark.parametrize("change", [_group, _uneven, _sigmoid])
 def test_what_is_not_covered_is_refused(tmp_path, change):
     with pytest.raises(NotImplementedError):
