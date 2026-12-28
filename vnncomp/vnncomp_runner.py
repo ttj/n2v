@@ -1139,6 +1139,23 @@ def _vit_pgd(md, lb, ub, group, rng, n_starts=8, steps=60):
     return np.asarray(outs)
 
 
+def _vit_search(model):
+    """The proof engine for a rebuilt ViT, on the graphics card if there is one.
+    None for a model that it does not cover: the older bounds take that one."""
+    import torch
+    from n2v.nn.vit_bounds import Search
+    try:
+        if torch.cuda.is_available():
+            try:
+                return Search(model, "cuda")
+            except RuntimeError as e:
+                logger.warning("the graphics card failed, the processor takes over: %s", e)
+        return Search(model, "cpu")
+    except (AttributeError, NotImplementedError) as e:
+        logger.warning("ViT bounds with splits do not cover this model: %s", e)
+        return None
+
+
 def verify_vit_instance(onnx_path, prop, input_shape, category, t0,
                         vnnlib_path=None, workers=None):
     """Verify a ViT robustness instance LP-free (method translated from NNV ViTCrown, no NNV dep).
@@ -1200,7 +1217,7 @@ def verify_vit_instance(onnx_path, prop, input_shape, category, t0,
 
     # Stage 2: LP-free CROWN reach over the proof box of each pair. UNSAT iff
     # every pair is provably safe.
-    began, open_regions = time.time(), 0
+    began, open_regions, search = time.time(), 0, _vit_search(model)
     for pair in pairs:
         lb, ub = (end.reshape(-1) for end in
                   _proof_box(pair["lb"], pair["ub"], fwd.input_type))
@@ -1210,8 +1227,11 @@ def verify_vit_instance(onnx_path, prop, input_shape, category, t0,
             G = np.vstack([np.atleast_2d(h.G) for h in group])
             g = np.concatenate([np.asarray(h.g).reshape(-1) for h in group])
             try:
-                safe, _ = verify_halfspace_group_safe(
-                    ops, lb, ub, G, g, refine=True, refine_iters=2, alpha=True)
+                if search is not None:
+                    safe = search.prove(lb, ub, G, g)
+                else:
+                    safe, _ = verify_halfspace_group_safe(
+                        ops, lb, ub, G, g, refine=True, refine_iters=2, alpha=True)
             except Exception as e:  # noqa: BLE001
                 logger.warning("CROWN reach error: %s", e)
                 safe = False
