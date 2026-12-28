@@ -502,6 +502,10 @@ _GRAPH_SHARE = ((8, 0.9), (50, 0.5), (400, 0.2))
 _GRAPH_CHOICES = 1024
 # After this part of their time the splits stop if they would not end in time.
 _GRAPH_TRIAL = 0.25
+# Forward passes with few symbols come before the splits over the graph when at
+# most this many inputs of a network with convolutions change, for this share
+# of the time left.
+_FORWARD_INPUTS, _FORWARD_SHARE = 100, 0.5
 # Seconds on the processor before the long search, and before the splits go to a
 # graphics card. Easy regions are proved before the card has started.
 _GRAPH_EASY = 2.0
@@ -845,6 +849,12 @@ def _split_inputs(chain, lb, ub, groups, seconds, rows=None, bounds=None, wave=N
     return ("UNSAT" if proved else "UNKNOWN"), None
 
 
+def _few_inputs_of_convolutions(onnx_path, pairs):
+    """Whether the network has convolutions, and at most _FORWARD_INPUTS inputs change in each region."""
+    return bool({"Conv", "ConvTranspose"} & set(_operators(onnx_path))) and all(
+        np.count_nonzero(np.ravel(pair["ub"]) > np.ravel(pair["lb"])) <= _FORWARD_INPUTS for pair in pairs)
+
+
 def _graph_of(model, raw_dims, pairs, input_type, chain):
     """The operations of the network for splits over its graph, and the share
     of the time left they get, or None when such splits would not pay: many
@@ -977,13 +987,10 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         return verify_vit_instance(onnx_path, prop, get_input_shape(onnx_path),
                                    category, t0, vnnlib_path, workers=workers)
 
-    # Forward passes take seconds where few inputs change. The search, and even
-    # loading the network for the other methods, can take longer.
-    forward = dict(get_config(category, onnx_path, vnnlib_path)["reach_methods"]).get("forward")
-    if prop.get("format") != "nonlinear" and forward is not None:
-        input_type, witnesses = _onnx_input(onnx_path)[1], []
-        stages.append(_engine_stage("forward", onnx_path, dict(enumerate(prop["pairs"])), input_type, forward, 0.6,
-                                    witnesses))
+    def forward_stage(open_pairs, input_type, options, share):
+        """The answer if forward passes with few symbols give one, else None."""
+        witnesses = []
+        stages.append(_engine_stage("forward", onnx_path, open_pairs, input_type, options, share, witnesses))
         if stages[-1]["outcome"] == "UNSAT":
             return _answer(RESULT_UNSAT, t0, stages)
         for index, x in witnesses:
@@ -993,6 +1000,15 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
             if checked is not None:
                 stages[-1].update(outcome="SAT", note=f"a counterexample in region {index}")
                 return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
+        return None
+
+    # Forward passes take seconds where few inputs change. The search, and even
+    # loading the network for the other methods, can take longer.
+    forward = dict(get_config(category, onnx_path, vnnlib_path)["reach_methods"]).get("forward")
+    if prop.get("format") != "nonlinear" and forward is not None:
+        answer = forward_stage(dict(enumerate(prop["pairs"])), _onnx_input(onnx_path)[1], forward, 0.6)
+        if answer is not None:
+            return answer
 
     model = load_onnx(onnx_path)
     raw_dims, input_type = _onnx_input(onnx_path)
@@ -1223,6 +1239,13 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
             return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
         if outcome == "UNSAT":
             return _answer(RESULT_UNSAT, t0, stages)
+
+    # Splits over the graph bound all of a large image in every part. With few
+    # changing inputs most ReLUs have one sign, and one pass can use that.
+    if open_pairs and not many and forward is None and _few_inputs_of_convolutions(onnx_path, open_pairs.values()):
+        answer = forward_stage(open_pairs, input_type, {}, _FORWARD_SHARE)
+        if answer is not None:
+            return answer
 
     if not many and (answer := graph_stage(("rest",))) is not None:
         return answer

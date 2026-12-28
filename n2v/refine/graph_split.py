@@ -304,17 +304,24 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
                 continue
             share, waiting = left * len(now) / waiting, waiting - len(now)
             started = time.monotonic()
-            low, high, vary, part = LB[now], UB[now], None, net
-            if small is not None:
-                try:
+            try:
+                low, high, vary, part = LB[now], UB[now], None, net
+                if small is not None:
                     ends = small.ends(net, low, high, min(1024, wave_size(net, 1, 0)), started + share)
-                except TimeoutError:
-                    continue
-                if ends is not None:
-                    (low, high), part, k = ends, small.net, len(small.changing)
-                    vary = changing_inputs(low[:, :k], high[:, :k])     # the other inputs are numbers
-            found = _verify(part, low, high, vary, [regions[p] for p in now], share - (time.monotonic() - started),
-                            max_boxes=most, **options)
+                    if ends is not None:
+                        (low, high), part, k = ends, small.net, len(small.changing)
+                        vary = changing_inputs(low[:, :k], high[:, :k])     # the other inputs are numbers
+                found = _verify(part, low, high, vary, [regions[p] for p in now],
+                                share - (time.monotonic() - started), max_boxes=most, **options)
+            except TimeoutError:
+                continue
+            except torch.OutOfMemoryError:
+                if alone:
+                    raise
+                found = None
+            if found is None:                   # what the other pieces have proved stays
+                torch.cuda.empty_cache()
+                continue
             boxes += found.boxes
             for p, answer, x in zip(now, found.status, found.points):
                 status[p] = answer

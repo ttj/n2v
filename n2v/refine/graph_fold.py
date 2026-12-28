@@ -64,23 +64,39 @@ class Folded:
         Raises:
             TimeoutError: `time.monotonic()` has passed `until`.
         """
-        low, high = [], []
-        with torch.no_grad():
-            for start in range(0, len(lb), at_once):
-                if time.monotonic() > until:
-                    raise TimeoutError
-                points = lb[start:start + at_once].copy()
-                points[:, self.changing] += (ub - lb)[start:start + at_once][:, self.changing] / 2
-                batch = GraphBatch(whole, points, points)
-                if not bool(batch.valid.all()):
+        low, high, start = [], [], 0
+        while start < len(lb):
+            if time.monotonic() > until:
+                raise TimeoutError
+            points = lb[start:start + at_once].copy()
+            points[:, self.changing] += (ub - lb)[start:start + at_once][:, self.changing] / 2
+            try:
+                ends = self._ends(whole, points)
+            except torch.OutOfMemoryError:
+                if len(points) == 1:
+                    raise
+                ends, at_once = None, len(points) // 2
+            else:
+                if ends is None:
                     return None
-                ends = [self._number(batch, *number) for number in self.numbers]
-                low.append(torch.cat([x for x, _ in ends], 1).cpu().numpy())
-                high.append(torch.cat([x for _, x in ends], 1).cpu().numpy())
+                low.append(ends[0])
+                high.append(ends[1])
+                start += len(points)
+            if ends is None:                    # after the except block, which still holds the tensors
+                torch.cuda.empty_cache()
         low, high = np.vstack(low), np.vstack(high)
         if not (np.isfinite(low).all() and np.isfinite(high).all()):
             return None
         return np.hstack([lb[:, self.changing], low]), np.hstack([ub[:, self.changing], high])
+
+    def _ends(self, whole: GraphNet, points: np.ndarray):
+        """The ends of the numbers for each point, or None if one has none."""
+        with torch.no_grad():
+            batch = GraphBatch(whole, points, points)
+            if not bool(batch.valid.all()):
+                return None
+            ends = [self._number(batch, *number) for number in self.numbers]
+            return [torch.cat([end[side] for end in ends], 1).cpu().numpy() for side in (0, 1)]
 
     def _number(self, batch: GraphBatch, source, into, rows):
         if into is None:

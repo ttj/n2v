@@ -252,6 +252,53 @@ def test_a_part_of_a_layer_on_the_last_axis(columns, blocks, odd):
     assert torch.allclose(part.size(x[:, live.flatten()].abs()), layer.size(x.abs())[:, rows], rtol=1e-13, atol=1e-13)
 
 
+@pytest.mark.parametrize("most", [1, 5])
+def test_a_full_card_halves_the_regions_that_are_taken_at_once(monkeypatch, most):
+    rng = np.random.default_rng(0)
+    net = tokens(rng)
+    lb, ub = token_boxes(rng, 40)
+    small = fold(net, np.array([2, 5]))
+    whole, sizes = small.ends(net, lb, ub), []
+
+    def batch(net, low, high, *args):
+        sizes.append(len(low))
+        if len(low) > most:
+            raise torch.OutOfMemoryError
+        return GraphBatch(net, low, high, *args)
+
+    monkeypatch.setattr(graph_fold, "GraphBatch", batch)
+    for a, b in zip(whole, small.ends(net, lb, ub)):
+        np.testing.assert_array_equal(a, b)
+    assert sum(x for x in sizes if x <= most) == 40
+    most = 0
+    with pytest.raises(torch.OutOfMemoryError):
+        small.ends(net, lb, ub)
+
+
+def test_a_piece_that_does_not_fit_does_not_lose_the_others(monkeypatch):
+    rng = np.random.default_rng(0)
+    net = tokens(rng)
+    lb, ub = token_boxes(rng, 6)
+    regions = [Region(a, b, [LinearSpec(np.array([[-1.0, 0.0]]), np.array([-100.0]))]) for a, b in zip(lb, ub)]
+    pieces = [(None, np.array([0, 1])), (None, np.array([2, 3])), (None, np.array([4, 5]))]
+    monkeypatch.setattr(graph_split, "_pieces", lambda *_: pieces)
+    verify, calls = graph_split._verify, []
+
+    def full(net, low, *args, **kwargs):
+        calls.append(len(low))
+        if len(calls) in (1, 4):
+            raise torch.OutOfMemoryError
+        return verify(net, low, *args, **kwargs)
+
+    monkeypatch.setattr(graph_split, "_verify", full)
+    assert verify_regions(net, regions, 5.0).status == [Status.UNKNOWN] * 2 + [Status.UNSAT] * 4
+    assert len(calls) == 4
+    monkeypatch.setattr(graph_split, "_pieces", lambda *_: [(None, np.arange(6))])
+    calls.clear()
+    with pytest.raises(torch.OutOfMemoryError):         # nothing is proved then, and the caller can go on without a card
+        verify_regions(net, regions, 5.0)
+
+
 def test_the_numbers_are_computed_in_time(monkeypatch):
     rng = np.random.default_rng(0)
     net = tokens(rng)

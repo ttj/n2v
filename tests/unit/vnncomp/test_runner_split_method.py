@@ -130,6 +130,77 @@ def test_a_point_that_the_file_does_not_confirm_is_no_counterexample(tmp_path, e
     assert answer["result"] == R.RESULT_UNKNOWN and [s["method"] for s in answer["stages"]] == ["forward", "falsify"]
 
 
+def _convolution(path):
+    """x (1, 2) -> Gemm to 16 values -> ReLU -> as a 4 x 4 image, convolution, ReLU -> Gemm to 2 outputs."""
+    rng = np.random.default_rng(1)
+    weights = {name: rng.normal(size=shape).astype(np.float32) for name, shape in (
+        ("A", (16, 2)), ("K", (2, 1, 3, 3)), ("B", (2, 8)))}
+    nodes = [helper.make_node("Gemm", ["x", "A"], ["h"], transB=1), helper.make_node("Relu", ["h"], ["r"]),
+             helper.make_node("Reshape", ["r", "image"], ["i"]), helper.make_node("Conv", ["i", "K"], ["c"]),
+             helper.make_node("Relu", ["c"], ["d"]), helper.make_node("Reshape", ["d", "flat"], ["f"]),
+             helper.make_node("Gemm", ["f", "B"], ["y"], transB=1)]
+    graph = helper.make_graph(nodes, "net", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+                              [numpy_helper.from_array(w, name) for name, w in weights.items()]
+                              + [numpy_helper.from_array(np.array(shape), name) for name, shape in (
+                                  ("image", [1, 1, 4, 4]), ("flat", [1, 8]))])
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 12)], ir_version=7), path)
+    return str(path)
+
+
+@pytest.fixture
+def small_box(tmp_path, monkeypatch):
+    """A network with a convolution, and its largest first output over the box. The early graph splits do not run."""
+    monkeypatch.setattr(R, "get_config", lambda *a, **k: {
+        "reach_methods": [("approx", {})], "n_rand": 50, "falsify_method": "random"})
+    monkeypatch.setattr(R, "_GRAPH_EASY", 0.0)
+    net = _convolution(tmp_path / "c.onnx")
+    forward, t = R.make_onnx_forward(net), np.linspace(0.1, 0.3, 41)
+    top = max(forward(np.array([[a, b]], dtype=np.float32))[0].ravel()[0] for a in t for b in t)
+    return net, lambda shift: _spec(tmp_path / "s.vnnlib", [f"(>= Y_0 {top + shift})"])
+
+
+def test_few_inputs_of_a_network_with_convolutions_go_forward(small_box):
+    """The passes come after the search for counterexamples and before the splits over the graph."""
+    net, spec = small_box
+    answer = R.verify_instance(net, spec(0.05), "any", workers=1)
+    assert answer["result"] == R.RESULT_UNSAT
+    methods = [s["method"] for s in answer["stages"]]
+    assert methods[-1] == "forward" and "falsify" in methods
+
+
+def test_a_forward_pass_can_find_the_counterexample(small_box, monkeypatch):
+    net, spec = small_box
+    monkeypatch.setattr(R, "falsify", lambda *a, **k: (2, None))
+    answer = R.verify_instance(net, spec(-0.02), "any", workers=1)
+    assert answer["result"] == R.RESULT_SAT and answer["stages"][-1]["method"] == "forward"
+
+    def prove(self, lb, ub, *rows, **more):         # the file does not confirm this point
+        self.witness = (np.ravel(lb) + np.ravel(ub)) / 2
+        return False
+    monkeypatch.setattr(forward_bounds.ForwardSearch, "prove", prove)
+    monkeypatch.setattr(R, "_graph_of", lambda *a: None)
+    answer = R.verify_instance(net, spec(5.0), "any", workers=1)
+    assert _outcome(answer, "forward") == "UNKNOWN" and answer["result"] != R.RESULT_SAT
+
+
+@pytest.mark.parametrize("why", ["no convolution", "many inputs", "it came first"])
+def test_other_questions_do_not_wait_for_the_forward_passes(small_box, tmp_path, monkeypatch, why):
+    net, spec = small_box
+    monkeypatch.setattr(forward_bounds.ForwardSearch, "prove", lambda *a, **k: False)
+    monkeypatch.setattr(R, "_graph_of", lambda *a: None)
+    spec = spec(5.0)
+    if why == "no convolution":
+        net = _net(tmp_path / "n.onnx")
+    elif why == "many inputs":
+        monkeypatch.setattr(R, "_FORWARD_INPUTS", 1)
+    else:
+        monkeypatch.setattr(R, "get_config", lambda *a, **k: {
+            "reach_methods": [("forward", {}), ("approx", {})], "n_rand": 50, "falsify_method": "random"})
+    methods = [s["method"] for s in R.verify_instance(net, spec, "any", workers=1)["stages"]]
+    assert methods.count("forward") == (why == "it came first") and methods[-1] != "forward"
+
+
 @pytest.mark.parametrize("category,method", [
     ("cifar100_2024", "split"), ("tinyimagenet_2024", "split"), ("vggnet16_2022", "forward"), ("yolo_2023", "split"),
     ("challenging_certified_training_2026", "split"), ("relusplitter", "split"), ("relusplitter_2026", "split"),
