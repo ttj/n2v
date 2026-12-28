@@ -30,10 +30,10 @@ the size of the value they stand for. The lines of an operation are moved
 outward by more than their own rounding. Sigmoid, tanh, sine and cosine are
 taken to be right to 2^-45.
 
-An affine operation with `Op.run` also has an error of its own: its value is
-W x + b + e with |e| at most `run` times the sum of the magnitudes. The bounds
-hold for all such e, so for the exact network and for a run of it with fewer
-bits.
+An operation with `Op.run` also has an error of its own. Its value is f(x) + e
+with |e| at most `run` times its size: the sum of the magnitudes for an affine
+operation, the largest value for the others. The bounds hold for all such e,
+so for the exact network and for a run of it with fewer bits.
 """
 
 import math
@@ -224,7 +224,7 @@ class GraphBatch:
         self.half: List[torch.Tensor] = []          # at least |v - c|
         self.size: List[torch.Tensor] = []          # at least |v|, and at least the sum of the parts of the form
         self.cost: Dict[int, torch.Tensor] = {}     # for affine operations: M |x| + |b|
-        self.run: Dict[int, torch.Tensor] = {}      # for those with an error of their own: at least that error
+        self.run: Dict[int, torch.Tensor] = {}      # for operations with an error of their own: at least that error
         self.lines: Dict[int, tuple] = {}           # for the others: what the backward pass needs
         self.joint: Dict[int, tuple] = {}           # for products: which are bounded jointly, and what that leaves
         centre, self.radius = _middle(lb, ub)
@@ -242,7 +242,13 @@ class GraphBatch:
 
     # ---- forward ----
 
-    def _store(self, c, A, r, lo=None, hi=None) -> None:
+    def _store(self, c, A, r, lo=None, hi=None, cost=None) -> None:
+        j = len(self.c)
+        if self.net.ops[j].run is not None:
+            cost = torch.maximum(lo.abs(), hi.abs()) if cost is None else cost
+            self.run[j] = error = self.net.ops[j].run * cost + _TINY
+            r = (r + error) * (1 + 4 * _U)
+            lo, hi = (lo - error) - 4 * _U * (lo.abs() + error), (hi + error) + 4 * _U * (hi.abs() + error)
         reach = A.abs().sum(1)
         size = (c.abs() + reach + r) * (1 + self.K)
         half = reach + r + self.K * size
@@ -270,10 +276,7 @@ class GraphBatch:
         # The middle and the radius are at most twice the size.
         middle, radius = both[:, 1] + op.b, radius + 4 * self.K * self.cost[j]
         r = r * (1 + self.K) + self.K * self.cost[j]
-        if op.run:
-            self.run[j] = op.run * self.cost[j] + _TINY
-            radius, r = (radius + self.run[j]) * (1 + 4 * _U), (r + self.run[j]) * (1 + 4 * _U)
-        self._store(both[:, 0] + op.b, both[:, 2:].contiguous(), r, middle - radius, middle + radius)
+        self._store(both[:, 0] + op.b, both[:, 2:].contiguous(), r, middle - radius, middle + radius, self.cost[j])
 
     def _unary(self, j, op) -> None:
         s, = op.of
@@ -371,11 +374,11 @@ class GraphBatch:
                 continue
             op, C = self.net.ops[j], L.pop(j)
             size = C.abs()
+            if j in self.run:
+                total = total - (size * of(self.run[j])).sum(-1)
             if op.kind == "affine":
                 total = total + C @ op.b
                 cost = cost + (size * of(self.cost[j])).sum(-1)
-                if j in self.run:
-                    total = total - (size * of(self.run[j])).sum(-1)
                 for linear, s in zip(op.maps, op.of):
                     add(s, linear.adjoint(C.reshape(-1, op.width)).reshape(*shape, -1))
                 continue

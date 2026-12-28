@@ -95,6 +95,7 @@ class Matrix(_Movable):
         W.sum_duplicates()
         M.sum_duplicates()
         self.terms = int(max(_most(W), _most(W.tocsc()), _most(M), _most(M.tocsc()), 1))
+        self.row_terms = torch.as_tensor(np.maximum(np.diff(W.indptr), np.diff(M.indptr)).astype(np.float64))
         dense = max(W.nnz, M.nnz) > _DENSE * self.rows * self.columns or self.rows * self.columns <= 4096
         self.entries = self.rows * self.columns if dense else 2 * W.nnz
         self.dense = dense
@@ -164,6 +165,7 @@ class LastAxis(_Movable):
         self.q, self.r = C.shape
         self.rows, self.columns = blocks * self.r, blocks * self.q
         self.terms, self.entries = max(C.shape), blocks * C.size
+        self.row_terms = torch.full((self.rows,), float(self.q), dtype=torch.float64)
 
     def _on_blocks(self, x, matrix):
         return _times(x.reshape(-1, matrix.shape[0]), matrix).reshape(len(x), -1)
@@ -199,6 +201,7 @@ class Convolution(_Movable):
         self.rows, self.columns = int(np.prod(self.after)), int(np.prod(self.before))
         self.terms = int(np.prod(module.kernel_size)) * max(module.in_channels, module.out_channels)
         self.entries = int(np.prod(module.kernel_size)) * module.in_channels * self.rows // module.groups
+        self.row_terms = torch.full((self.rows,), float(self.entries // self.rows), dtype=torch.float64)
 
     def _forward(self, x, weight):
         extra = dict(output_padding=self.extra) if self.turned else {}
@@ -236,7 +239,8 @@ class Op:
     b: Optional[torch.Tensor] = None
     b_size: Optional[torch.Tensor] = None
     k: int = 0                      # the count of roundings behind the entries of the maps and of b
-    run: float = 0.0                # the error of this operation in a run of the network, as a share of its cost
+    # The error of this operation in a run of the network, as a share of its size, (width). None: it has none.
+    run: Optional[torch.Tensor] = None
     table: Optional[Table] = None
 
 
@@ -265,7 +269,8 @@ class GraphNet(nn.Module):
         net = GraphNet([replace(op, maps=tuple(m.on(device) for m in op.maps),
                                 b=None if op.b is None else op.b.to(device),
                                 b_size=None if op.b_size is None else op.b_size.to(device),
-                                table=None if op.table is None else op.table.on(device)) for op in self.ops])
+                                table=None if op.table is None else op.table.on(device),
+                                run=None if op.run is None else op.run.to(device)) for op in self.ops])
         net.anchor = nn.Parameter(self.anchor.detach().to(device), requires_grad=False)
         return net
 
@@ -278,6 +283,30 @@ class GraphNet(nn.Module):
 
     def forward(self, x):
         return self.values(x.reshape(len(x), -1).double())[-1]
+
+
+def with_errors_of_a_run(ops: List[Op]) -> List[Op]:
+    """The operations of a network, not merged, each with its error in a run
+    in 32 bits. A sum of k products has the error gamma_k of its magnitudes,
+    in any order, and one product, division or root the error of its own
+    rounding. A ReLU and a floor are exact.
+
+    Raises:
+        _Unsupported: The accuracy of an operation is not known: it is an
+            approximation that differs from library to library.
+    """
+    out = []
+    for op in ops:
+        count = {"input": 0, "relu": 0, "floor": 0, "square": 1, "product": 1, "reciprocal": 1, "cube": 2,
+                 # the products of a row, its constant, and the roundings behind the entries
+                 "affine": sum(m.row_terms for m in op.maps) + op.k + 1}.get(op.kind)
+        if count is None:
+            raise _Unsupported(f"the error of {op.kind!r} in 32 bits is not known")
+        if op.kind not in ("input", "relu", "floor"):
+            share = torch.as_tensor(count, dtype=torch.float64).expand(op.width) * 2.0 ** -24
+            op = replace(op, run=torch.where(share < 0.5, share / (1 - share), torch.inf) * (1 + 2.0 ** -40))
+        out.append(op)
+    return out
 
 
 def evaluate(op: Op, x: List[torch.Tensor], batch: int) -> torch.Tensor:

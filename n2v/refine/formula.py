@@ -36,7 +36,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v.refine.graph import GraphNet, _constant, _Unsupported, lower_graph
+from n2v.refine.graph import GraphNet, _constant, _Unsupported, lower_graph, with_errors_of_a_run
 from n2v.utils.vnnlib2 import evaluate_ast
 
 Row = Tuple[tuple, tuple]           # (a, b) stands for a - b <= 0
@@ -151,20 +151,6 @@ def _without_larger(sets):
     return [tuple(sorted(s)) for s in _least(map(frozenset, sets))]
 
 
-def _with_errors_of_a_run(ops) -> None:
-    """Give the operations of a network the error of a run in 32 bits."""
-    for op in ops:
-        if op.kind == "affine":         # sums of products, rounded in any order. ReLUs are exact.
-            op.run = 2 * _gamma32(op.k + sum(m.terms for m in op.maps) + len(op.maps) + 2)
-        elif op.kind not in ("input", "relu"):
-            raise _Unsupported(f"the error of {op.kind!r} in 32 bits is not known")
-
-
-def _gamma32(k: int) -> float:
-    ku = k * 2.0 ** -24
-    return ku / (1 - ku) if ku < 0.5 else np.inf
-
-
 class _WithRows(nn.Module):
     """The loaded model with the rows as outputs, by the evaluator of the
     formulas. Only to compare with the operations."""
@@ -203,7 +189,7 @@ def lower_rows(model: nn.Module, input_shape, rows: Sequence[Row],
     def outputs(reader, x, y):
         # The output is an operation of its own: what comes after it is not part of the run.
         y, count = reader.operation(y), y.b.size
-        _with_errors_of_a_run(reader.ops)
+        reader.ops[:] = with_errors_of_a_run(reader.ops)
         x, y = (reader.entries(j, np.arange(n), (n,)) for j, n in ((0, x.b.size), (y, count)))
         _check_variables(rows, {"in": x.b.size, "out": y.b.size})
 
