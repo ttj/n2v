@@ -111,7 +111,117 @@ def test_the_loaded_network_is_the_file(tmp_path, seed):
     want = make_onnx_forward(str(path))(x.flatten(1).numpy())
     got = net.forward(x)[len(net.shapes) - 1].numpy()
     assert np.abs(want - got).max() < 1e-4 * (1 + np.abs(want).max())
-    assert {op.kind for op in net.ops} == {"conv", "linear", "relu", "add", "flat"}
+    assert {op.kind for op in net.ops} == {"conv", "linear", "relu", "add", "view"}
+
+
+def _shapes(tmp_path, seed=0, change=None):
+    """A network with the layers that only move entries, and with sums and products with constants."""
+    rng, nodes, weights = np.random.default_rng(seed), [], {}
+
+    def put(name, x, dtype=np.float32):
+        weights[name] = np.asarray(x, dtype=dtype)
+        return name
+
+    def ints(name, *x):
+        return put(name, x, np.int64)
+
+    def node(kind, inputs, y, **more):
+        nodes.append(helper.make_node(kind, inputs, [y] if isinstance(y, str) else y, **more))
+
+    node("Sub", ["x", put("mean", rng.standard_normal((1, 2, 1, 1)))], "a0")
+    node("Mul", [put("scale", rng.uniform(-2, 2, (2, 1, 1))), "a0"], "a1")                    # the constant first
+    node("Reshape", ["a1", ints("s1", 0, -1)], "a2")
+    node("MatMul", ["a2", put("W1", rng.standard_normal((24, 7)) / 5)], "a3")
+    node("Add", ["a3", put("b1", rng.standard_normal(7) / 5)], "a4"), node("Relu", ["a4"], "r1")
+    node("Slice", ["r1", ints("from", 1), ints("to", 6), ints("axis", 1), ints("step", 2)], "p1")                  # 3
+    node("Gather", ["a4", ints("twice", 0, 2, 2, 5)], "p2", axis=1)                             # one entry twice: 4
+    node("Neg", ["p2"], "p3")
+    node("Concat", ["p1", put("fixed", rng.standard_normal((1, 2))), "p3"], "c1", axis=1)                    # 9
+    node("Shape", ["c1"], "shape"), node("Gather", ["shape", put("zero", 0, np.int64)], "batch", axis=0)
+    node("Unsqueeze", ["batch"], "batch1", axes=[0])
+    node("Concat", ["batch1", ints("s3", 1, 3, 3)], "s2", axis=0), node("Reshape", ["c1", "s2"], "c2")   # [1, 1, 3, 3]
+    node("Conv", ["c2", put("W2", rng.standard_normal((2, 1, 2, 2))), put("b2", rng.standard_normal(2))], "d1",
+         kernel_shape=[2, 2])                                                                                # 2 x 2 x 2
+    node("Relu", ["d1"], "r2")
+    node("ConvTranspose", ["r2", put("W3", rng.standard_normal((2, 3, 3, 3)) / 2), put("b3", rng.standard_normal(3))],
+         "u1", kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1], output_padding=[1, 1])                # 3 x 4 x 4
+    node("Div", ["u1", put("by", [[[2.0]], [[-0.5]], [[3.0]]])], "u2"), node("Relu", ["u2"], "r3")
+    node("Transpose", ["r3"], "t1", perm=[0, 2, 3, 1])                                                       # 4 x 4 x 3
+    node("Split", ["t1"], ["t2", "t3"], axis=1), node("Sub", ["t2", "t3"], "t4")                             # 2 x 4 x 3
+    node("Pad", ["t4", ints("pads", 0, 1, 0, 0, 0, 0, 0, 0)], "t5")                                          # 3 x 4 x 3
+    node("Squeeze", ["t5"], "t6", axes=[0])
+    node("Unsqueeze", ["t6"], "t7", axes=[0]), node("Flatten", ["t7"], "t8", axis=1)
+    node("Gemm", ["t8", put("W4", rng.standard_normal((36, OUT)) / 4), put("b4", rng.standard_normal(OUT))], "y")
+    if change:
+        change(nodes, weights)
+    graph = helper.make_graph(nodes, "net", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 3, 4])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, OUT])],
+                              [numpy_helper.from_array(w, k) for k, w in weights.items()])
+    path = tmp_path / f"shapes{seed}.onnx"
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)], ir_version=7), path)
+    return path
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_layers_that_move_entries(tmp_path, seed):
+    """The network is the one of the file, and its bounds, rows and transposed maps are right."""
+    from n2v.utils.onnx_validate import make_onnx_forward
+    path = _shapes(tmp_path, seed)
+    net = cb.load_conv_onnx(path)
+    out = len(net.shapes) - 1
+    x = torch.randn(50, *net.shapes[0], dtype=F64) * 2
+    want = make_onnx_forward(str(path))(x.flatten(1).numpy())
+    assert np.abs(want - net.forward(x)[out].numpy()).max() < 1e-4 * (1 + np.abs(want).max())
+    assert {op.kind for op in net.ops} == {"conv", "deconv", "linear", "relu", "add", "view", "pick", "scale"}
+    for op in net.ops:                                          # <map(x) - map(0), g> = <x, back(g)>
+        if op.kind in ("relu", "add"):
+            continue
+        a = torch.randn(1, *net.shapes[op.inputs[0]], dtype=F64)
+        g = torch.randn(3, *net.shapes[op.out], dtype=F64)
+        assert torch.allclose((net.map(op, a, op.W) * g).flatten(1).sum(1), (a * net.back(op, g)).flatten(1).sum(1),
+                              rtol=1e-12, atol=1e-12), op.kind
+    for radius in (0.02, 0.3, 1.0):
+        center = torch.randn(1, *net.shapes[0], dtype=F64, generator=torch.Generator().manual_seed(seed))
+        lb, ub = center - radius, center + radius
+        st, x = cb.Search(net).layers(lb, ub, 5), _points(lb, ub, 400)
+        for k, v in net.forward(x).items():
+            assert (v >= st.lo[k] - 1e-13).all() and (v <= st.up[k] + 1e-13).all(), k
+            assert (v.abs() <= st.size[k] + 1e-13).all()
+        r, G = _signs_at(net, st, x)[1], torch.randn(5, OUT, dtype=F64)
+        goal = st.functions(out, G)
+        found = x.flatten(1) @ goal.X.T + r[:, :goal.R.shape[1]] @ goal.R.T + goal.c
+        assert (found - net.forward(x)[out] @ G.T).abs().max() < 1e-12 and (goal.e < 1e-7).all()
+    row = torch.randn(1, OUT, dtype=F64)
+    best = _attacked(net, out, row[0], lb, ub)[0]
+    assert not cb.Search(net).prove(lb, ub, row.numpy(), np.array([best + 1e-6]), seconds=3)
+    assert cb.Search(net).prove(lb, ub, row.numpy(), np.array([best - 1000.0]), seconds=20)
+
+
+def _wider(nodes, weights):
+    """A sum with a constant that makes the value larger."""
+    weights["mean"] = np.zeros((1, 2, 1, 4), dtype=np.float32)
+    weights["scale"] = np.zeros((5, 2, 1, 1), dtype=np.float32)
+
+
+def _filled(nodes, weights):
+    weights["fill"] = np.float32(1.5)
+    next(n for n in nodes if n.op_type == "Pad").input.append("fill")
+
+
+def _product(nodes, weights):
+    next(n for n in nodes if n.op_type == "Add").input[1] = "a3"
+    next(n for n in nodes if n.op_type == "Add").op_type = "Mul"
+
+
+def _divided(nodes, weights):
+    n = next(n for n in nodes if n.op_type == "Div")
+    n.input[0], n.input[1] = n.input[1], n.input[0]
+
+
+@pytest.mark.parametrize("change", [_wider, _filled, _product, _divided])
+def test_moves_that_are_not_covered_are_refused(tmp_path, change):
+    with pytest.raises(NotImplementedError, match="Mul|Pad|Div"):
+        cb.load_conv_onnx(_shapes(tmp_path, change=change))
 
 
 def _group(nodes, weights):
@@ -131,9 +241,17 @@ def _sigmoid(nodes, weights):
 def _shared_input(nodes, weights):
     """The normalization of the first layer may not be multiplied into it when its input is read twice."""
     nodes[2].input[0] = "c0_raw"
+    nodes.insert(3, helper.make_node("Add", ["c0", "r0"], ["both"]))
+    nodes[4].input[0] = "both"
 
 
-@pytest.mark.parametrize("change", [_group, _uneven, _sigmoid, _shared_input])
+def test_a_normalization_whose_input_is_read_twice(tmp_path):
+    """Multiplied into the layer before it, the other reader would get wrong numbers. The loader compares these."""
+    net = _net(tmp_path, 0, change=_shared_input)
+    assert [op.kind for op in net.ops[:4]] == ["conv", "scale", "relu", "add"]
+
+
+@pytest.mark.parametrize("change", [_group, _uneven, _sigmoid])
 def test_what_is_not_covered_is_refused(tmp_path, change):
     with pytest.raises(NotImplementedError):
         _net(tmp_path, 0, change=change)
@@ -170,8 +288,7 @@ def test_average_pooling(tmp_path):
     st, x = cb.Search(net).layers(lb, ub, 3), _points(lb, ub, 300)
     for k, v in net.forward(x).items():
         assert (v >= st.lo[k] - 1e-13).all() and (v <= st.up[k] + 1e-13).all(), k
-    with pytest.raises(NotImplementedError):
-        _net(tmp_path, 2, change=_padded)
+    assert "pick" in [op.kind for op in _net(tmp_path, 2, change=_padded).ops]                  # padding by zeros
 
 
 def test_the_transposed_maps(tmp_path):

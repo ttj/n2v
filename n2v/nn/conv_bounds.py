@@ -33,14 +33,16 @@ from n2v.nn.vit_crown import _require_same_outputs
 @dataclass
 class Op:
     """One layer: value ``out`` from the values ``inputs``. ``size`` holds the absolute values behind b."""
-    kind: str                                   # conv, linear, relu, add, flat
+    kind: str                                   # conv, deconv, linear, scale, pick, view, relu, add
     out: int
     inputs: Tuple[int, ...]
-    W: Optional[torch.Tensor] = None            # conv [out, in, k, k], linear [out, in]
+    W: Optional[torch.Tensor] = None            # conv [out, in, k, k], deconv [in, out, k, k], linear [out, in],
+    #                                             scale: the factor of each entry
     b: Optional[torch.Tensor] = None
     size: Optional[torch.Tensor] = None
     stride: Tuple[int, int] = (1, 1)
     pad: Tuple[int, int] = (0, 0)
+    at: Optional[torch.Tensor] = None           # pick: entry i of the output is 0 or entry at[i] - 1 of the input
 
 
 class ConvNet:
@@ -53,40 +55,60 @@ class ConvNet:
     def to(self, device, dtype) -> ConvNet:
         def put(x):
             return None if x is None else x.to(device, dtype)
-        net = ConvNet([Op(o.kind, o.out, o.inputs, put(o.W), put(o.b), put(o.size), o.stride, o.pad)
-                       for o in self.ops], self.shapes)
+        net = ConvNet([replace(o, W=put(o.W), b=put(o.b), size=put(o.size),
+                               at=None if o.at is None else o.at.to(device)) for o in self.ops], self.shapes)
         net.device, net.dtype = torch.device(device), dtype
         return net
 
     def map(self, op, x, W):
         """The linear part of a layer with the weights ``W``. Written as a matrix product over the windows of the
         input, because the libraries may choose a faster convolution whose rounding has no simple bound."""
+        out = self.shapes[op.out]
         if op.kind == "linear":
             return x @ W.T
+        if op.kind == "scale":
+            return x.reshape(len(x), *out) * W
+        if op.kind == "view":
+            return x.reshape(len(x), *out)
+        if op.kind == "pick":
+            return F.pad(x.flatten(1), (1, 0))[:, op.at].reshape(len(x), *out)
+        if op.kind == "deconv":
+            return F.fold(W.flatten(1).T @ x.flatten(2), out[1:], W.shape[2:], padding=op.pad, stride=op.stride)
         windows = F.unfold(x, W.shape[2:], padding=op.pad, stride=op.stride)
-        return (W.flatten(1) @ windows).reshape(len(x), *self.shapes[op.out])
+        return (W.flatten(1) @ windows).reshape(len(x), *out)
 
     def back(self, op, g):
         """The transposed linear part: coefficients of the inputs from those of the outputs."""
+        shape = self.shapes[op.inputs[0]]
         if op.kind == "linear":
             return g @ op.W
-        return F.fold(op.W.flatten(1).T @ g.flatten(2), self.shapes[op.inputs[0]][1:], op.W.shape[2:],
-                      padding=op.pad, stride=op.stride)
+        if op.kind in ("scale", "view"):
+            return (g if op.W is None else g * op.W).reshape(len(g), *shape)
+        if op.kind == "pick":
+            back = g.new_zeros(len(g), int(np.prod(shape)) + 1).index_add_(1, op.at, g.flatten(1))
+            return back[:, 1:].reshape(len(g), *shape)
+        if op.kind == "deconv":
+            windows = F.unfold(g, op.W.shape[2:], padding=op.pad, stride=op.stride)
+            return (op.W.flatten(1) @ windows).reshape(len(g), *shape)
+        return F.fold(op.W.flatten(1).T @ g.flatten(2), shape[1:], op.W.shape[2:], padding=op.pad, stride=op.stride)
+
+    def shift(self, op, b):
+        """The numbers ``b`` of a layer, one for each channel or for each entry, in the shape of its output."""
+        return b if op.kind == "scale" else b.reshape(-1, *[1] * (len(self.shapes[op.out]) - 1))
 
     def forward(self, x) -> Dict[int, torch.Tensor]:
         """All values for inputs [B, *shape]."""
         v = {0: x}
         for op in self.ops:
             a = v[op.inputs[0]]
-            if op.kind in ("conv", "linear"):
-                b = op.b.reshape(-1, *[1] * (len(self.shapes[op.out]) - 1))
-                v[op.out] = self.map(op, a, op.W) + b
+            if op.b is not None:
+                v[op.out] = self.map(op, a, op.W) + self.shift(op, op.b)
             elif op.kind == "relu":
                 v[op.out] = a.clamp_min(0)
             elif op.kind == "add":
                 v[op.out] = a + v[op.inputs[1]]
             else:
-                v[op.out] = a.flatten(1)
+                v[op.out] = self.map(op, a, None)
         return v
 
     def reach(self, G) -> Dict[int, torch.Tensor]:
@@ -96,107 +118,256 @@ class ConvNet:
             z = need.get(op.out)
             if z is None:
                 continue
-            if op.W is not None:                                    # counts, so nothing cancels or gets too small
-                z = self.back(replace(op, W=(op.W != 0).to(self.dtype)), z.to(self.dtype)) > 0
+            if op.kind not in ("relu", "add"):                      # counts, so nothing cancels or gets too small
+                W = None if op.W is None else (op.W != 0).to(self.dtype)
+                z = self.back(replace(op, W=W), z.to(self.dtype)) > 0
             for x in op.inputs:
                 back = z.reshape(1, *self.shapes[x])
                 need[x] = need[x] | back if x in need else back
         return need
 
 
+_MOVES = {"Concat", "DepthToSpace", "Expand", "Flatten", "Gather", "Identity", "Pad", "Reshape", "Slice", "Split",
+          "Squeeze", "Tile", "Transpose", "Unsqueeze"}                              # layers that only move entries
+
+
+class _Loader:
+    """Reads an ONNX graph for one input, that is, with 1 for a batch dimension without a size.
+
+    ``const`` holds the arrays that do not depend on the input. ``value`` holds, for each other name, the number of
+    its value in the network and its shape in the file. The network leaves out a leading dimension of 1.
+    """
+
+    def __init__(self, model):
+        from onnx import numpy_helper
+        graph = model.graph
+        self.opsets = list(model.opset_import)
+        self.const = {i.name: numpy_helper.to_array(i) for i in graph.initializer}
+        source = [i for i in graph.input if i.name not in self.const]
+        if len(source) != 1 or len(graph.output) != 1:
+            raise NotImplementedError("only networks with one input and one output are covered")
+        dims = [d.dim_value for d in source[0].type.tensor_type.shape.dim]
+        full = (dims[0] or 1, *dims[1:]) if dims else ()
+        if not full or 0 in full:
+            raise NotImplementedError("the shape of the input is not fixed")
+        self.shapes, self.ops, self.value = [self.inner(full)], [], {source[0].name: (0, full)}
+        self.readers = [name for node in graph.node for name in node.input] + [graph.output[0].name]
+        for node in graph.node:
+            self.node = node
+            self.read(node, self.attributes(node))
+        last, full = self.value.get(graph.output[0].name, (None, ()))
+        if last != len(self.shapes) - 1:
+            raise NotImplementedError("the output of the network is not its last layer")
+        if len(self.shapes[last]) != 1:
+            self.add("view", [last], (1, int(np.prod(full))))
+
+    @staticmethod
+    def inner(full):
+        return tuple(int(n) for n in (full[1:] if len(full) > 1 and full[0] == 1 else full or (1,)))
+
+    @staticmethod
+    def attributes(node):
+        import onnx
+        return {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+
+    def refuse(self, why):
+        raise NotImplementedError(f"{self.node.op_type} {self.node.name or self.node.output[0]}: {why}")
+
+    def real(self, name):
+        if name not in self.const:
+            self.refuse("a weight is no constant")
+        return torch.from_numpy(np.array(self.const[name], dtype=np.float64))
+
+    def add(self, kind, inputs, full, **more):
+        """A new layer with the output shape ``full`` in the file. Returns the value."""
+        self.shapes.append(self.inner(full))
+        self.ops.append(Op(kind, len(self.shapes) - 1, tuple(inputs), **more))
+        return len(self.shapes) - 1, tuple(int(n) for n in full)
+
+    def set(self, value):
+        self.value[self.node.output[0]] = value
+
+    def evaluate(self, arrays):
+        """The outputs of the node for the given inputs."""
+        from onnx import helper
+        from onnx.reference import ReferenceEvaluator
+        names = [n for n in dict.fromkeys(self.node.input) if n]
+        inputs = [helper.make_tensor_value_info(n, helper.np_dtype_to_tensor_dtype(np.asarray(arrays[n]).dtype), None)
+                  for n in names]
+        outputs = [helper.make_empty_tensor_value_info(n) for n in self.node.output]
+        model = helper.make_model(helper.make_graph([self.node], "node", inputs, outputs), opset_imports=self.opsets)
+        try:
+            return [np.asarray(y) for y in ReferenceEvaluator(model).run(None, {n: arrays[n] for n in names})]
+        except Exception as e:  # noqa: BLE001 - whatever does not run is not covered
+            raise NotImplementedError(f"{self.node.op_type} {self.node.name}: cannot be evaluated") from e
+
+    def pick(self, value, at):
+        """The value with the entries ``at``: 0 for a zero, i + 1 for entry i."""
+        k, full = value
+        if at.shape == full and np.array_equal(at.reshape(-1), np.arange(1, at.size + 1)):
+            return value
+        if np.array_equal(at.reshape(-1), np.arange(1, int(np.prod(full)) + 1)):
+            return self.add("view", [k], at.shape)
+        return self.add("pick", [k], at.shape, at=torch.from_numpy(at.reshape(-1).astype(np.int64)))
+
+    def move(self, at):
+        """A layer that only moves entries: it runs once on the numbers of the entries."""
+        names = [n for n in dict.fromkeys(self.node.input) if n]
+        if self.node.op_type == "Pad":
+            fill = self.const.get(self.node.input[2], 1) if len(self.node.input) > 2 and self.node.input[2] else 0
+            if np.any(np.asarray(at.get("value", 0.0)) != 0) or np.any(np.asarray(fill) != 0):
+                self.refuse("only zeros are filled in")
+        moved = [n for n in names if n in self.value]
+        if self.node.op_type != "Concat" and any(n in self.value for n in self.node.input[1:]):
+            self.refuse("only its first input may depend on the input of the network")
+        parts = [[] for _ in self.node.output]
+        for n in moved:                                             # a concatenation is a sum of padded parts
+            full = self.value[n][1]
+            numbers = np.arange(1, int(np.prod(full)) + 1, dtype=np.float64).reshape(full)
+            arrays = {m: numbers if m == n else np.zeros(self.value[m][1]) if m in self.value
+                      else self.const[m] if self.node.op_type != "Concat" else np.zeros(self.const[m].shape)
+                      for m in names}
+            for part, y in zip(parts, self.evaluate(arrays)):
+                part.append((n, y))
+        for name, part in zip(self.node.output, parts):
+            total = None
+            for n, y in part:
+                one = self.pick(self.value[n], y)
+                total = one if total is None else self.add("add", [total[0], one[0]], y.shape)
+            if self.node.op_type == "Concat" and any(m not in self.value for m in names):
+                fixed = self.evaluate({m: np.zeros(self.value[m][1]) if m in self.value
+                                       else self.const[m].astype(np.float64) for m in names})[0]
+                total = self.scale(total, 1.0, fixed)
+            self.value[name] = total
+
+    def scale(self, value, factor, shift, size=None):
+        """factor * value + shift, with arrays that broadcast to the shape of the value."""
+        k, full = value
+        try:
+            shape = np.broadcast_shapes(full, np.shape(factor), np.shape(shift))
+        except ValueError:
+            shape = ()
+        if int(np.prod(shape)) != int(np.prod(full)) or not shape:
+            self.refuse("the constant makes the value larger")
+        W, b, size = (torch.from_numpy(np.broadcast_to(np.asarray(z, dtype=np.float64), shape).reshape(
+            self.inner(shape)).copy()) for z in (factor, shift, np.abs(shift) if size is None else size))
+        if not (torch.isfinite(W).all() and torch.isfinite(b).all()):
+            self.refuse("a constant is not finite")
+        return self.add("scale", [k], shape, W=W, b=b, size=size)
+
+    def arithmetic(self, kind):
+        a, b = self.node.input
+        if a in self.value and b in self.value:
+            if kind not in ("Add", "Sub"):
+                self.refuse("a product of two values")
+            x, y = self.value[a], self.value[b]
+            if x[1] != y[1]:
+                self.refuse("sums of values with different shapes are not covered")
+            return self.add("add", [x[0], (y if kind == "Add" else self.scale(y, -1.0, 0.0))[0]], x[1])
+        x, c = (self.value[a], self.real(b).numpy()) if a in self.value else (self.value[b], self.real(a).numpy())
+        if kind == "Add":
+            return self.scale(x, 1.0, c)
+        if kind == "Sub":
+            return self.scale(x, 1.0, -c) if a in self.value else self.scale(x, -1.0, c)
+        if kind == "Div":
+            if a not in self.value or np.any(c == 0):
+                self.refuse("only divisions by constants are covered")
+            c = 1.0 / c
+        return self.scale(x, c, 0.0)
+
+    def windows(self, at, shape):
+        """Strides and padding of a layer with windows."""
+        pads = list(at.get("pads", [0, 0, 0, 0]))
+        if (len(shape) != 4 or shape[0] != 1 or at.get("group", 1) != 1 or any(d != 1 for d in at.get("dilations", [1]))
+                or pads[:2] != pads[2:] or at.get("auto_pad", b"NOTSET") != b"NOTSET"):
+            self.refuse("groups, dilations, uneven padding and other than two dimensions are not covered")
+        return tuple(at.get("strides", [1, 1])), tuple(pads[:2])
+
+    def read(self, node, at):
+        kind, inputs = node.op_type, list(node.input)
+        if kind == "Shape" and inputs[0] in self.value and not at:
+            self.const[node.output[0]] = np.array(self.value[inputs[0]][1], dtype=np.int64)
+            return
+        if not any(n in self.value for n in inputs):
+            if any(n and n not in self.const for n in inputs):
+                self.refuse("an input is not known")
+            self.const.update(zip(node.output, self.evaluate(self.const)))
+            return
+        if kind in _MOVES:
+            return self.move(at)
+        if kind in ("Add", "Sub", "Mul", "Div"):
+            return self.set(self.arithmetic(kind))
+        if inputs[0] not in self.value:
+            self.refuse("its first input is no value of the network")
+        k, full = self.value[inputs[0]]
+        if kind == "Relu":
+            self.set(self.add("relu", [k], full))
+        elif kind == "Neg":
+            self.set(self.scale((k, full), -1.0, 0.0))
+        elif kind in ("Conv", "ConvTranspose"):
+            (stride, pad), W = self.windows(at, full), self.real(inputs[1])
+            channels = W.shape[0 if kind == "Conv" else 1]
+            b = self.real(inputs[2]) if len(inputs) > 2 and inputs[2] else torch.zeros(channels, dtype=torch.float64)
+            if kind == "Conv":
+                size = [(n + 2 * p - k) // s + 1 for n, p, k, s in zip(full[2:], pad, W.shape[2:], stride)]
+            else:
+                more = at.get("output_padding", [0, 0])
+                size = [(n - 1) * s - 2 * p + k + m for n, p, k, s, m in zip(full[2:], pad, W.shape[2:], stride, more)]
+                if "output_shape" in at or any(m >= s for m, s in zip(more, stride)):
+                    self.refuse("a given output shape is not covered")
+            self.set(self.add("conv" if kind == "Conv" else "deconv", [k], (1, channels, *size), W=W, b=b, size=b.abs(),
+                              stride=stride, pad=pad))
+        elif kind == "AveragePool":
+            (stride, pad), size = self.windows(at, full), at["kernel_shape"]
+            if any(pad) or at.get("ceil_mode", 0):
+                self.refuse("padding and rounding up are not covered")
+            W = torch.eye(full[1], dtype=torch.float64)[:, :, None, None].expand(-1, -1, *size) / float(np.prod(size))
+            zero = torch.zeros(full[1], dtype=torch.float64)
+            self.set(self.add("conv", [k], (1, full[1], *((n - m) // s + 1 for n, m, s in zip(full[2:], size, stride))),
+                              W=W.contiguous(), b=zero, size=zero, stride=stride))
+        elif kind == "BatchNormalization":
+            self.normalize(k, full, at, *map(self.real, inputs[1:5]))
+        elif kind in ("Gemm", "MatMul"):
+            W = self.real(inputs[1])
+            if len(self.shapes[k]) != 1 or W.dim() != 2 or at.get("transA", 0) or (kind == "Gemm" and len(full) != 2):
+                self.refuse("the input is no vector")
+            W = W * at.get("alpha", 1.0)
+            W = W if at.get("transB", 0) else W.T
+            b = torch.zeros(len(W), dtype=torch.float64)
+            if len(inputs) > 2 and inputs[2]:
+                b = b + self.real(inputs[2]).reshape(-1) * at.get("beta", 1.0)
+            self.set(self.add("linear", [k], (*full[:-1], len(W)), W=W, b=b, size=b.abs()))
+        else:
+            self.refuse("not covered")
+
+    def normalize(self, k, full, at, scale, shift, mean, var):
+        """Multiply the normalization into the linear layer before it, if nothing else reads that layer."""
+        if at.get("training_mode", 0) or len(full) < 2:
+            self.refuse("only fixed normalizations of channels are covered")
+        scale = scale / torch.sqrt(var + at.get("epsilon", 1e-5))
+        op = self.ops[-1] if self.ops else None
+        if (op is None or op.out != k or op.kind not in ("conv", "deconv", "linear")
+                or self.readers.count(self.node.input[0]) != 1):
+            one = [1, -1] + [1] * (len(full) - 2)
+            self.set(self.scale((k, full), *(z.reshape(one).numpy() for z in (
+                scale, shift - mean * scale, mean.abs() * scale.abs() + shift.abs()))))
+            return
+        channels = [1, -1, 1, 1] if op.kind == "deconv" else [-1] + [1] * (op.W.dim() - 1)
+        op.W = op.W * scale.reshape(channels)
+        op.b, op.size = (op.b - mean) * scale + shift, (op.size + mean.abs()) * scale.abs() + shift.abs()
+        self.set((k, full))
+
+
 def load_conv_onnx(path) -> ConvNet:
-    """The network of an ONNX file, with each BatchNormalization multiplied into the layer before it.
+    """The network of an ONNX file, with each BatchNormalization multiplied into the layer before it if possible.
 
     Raises:
         NotImplementedError: A layer is not covered, or the file computes something else than the result.
     """
     import onnx
-    from onnx import numpy_helper
-    graph = onnx.load(str(path)).graph
-    const = {i.name: numpy_helper.to_array(i) for i in graph.initializer}
-    source = [i for i in graph.input if i.name not in const]
-    if len(source) != 1 or len(graph.output) != 1:
-        raise NotImplementedError("only networks with one input and one output are covered")
-    dims = [d.dim_value for d in source[0].type.tensor_type.shape.dim]
-    value, shapes, ops = {source[0].name: 0}, [tuple(dims[1:])], []
-    readers = [name for node in graph.node for name in node.input] + [graph.output[0].name]
-
-    def real(name):
-        return torch.from_numpy(np.array(const[name], dtype=np.float64))
-
-    def refuse(node, why):
-        raise NotImplementedError(f"{node.op_type} {node.name or node.output[0]}: {why}")
-
-    def add(node, kind, names, shape, **more):
-        shapes.append(tuple(shape))
-        ops.append(Op(kind, len(shapes) - 1, tuple(value[n] for n in names), **more))
-        value[node.output[0]] = len(shapes) - 1
-
-    for node in graph.node:
-        at = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-        kind, inputs = node.op_type, list(node.input)
-        if kind == "Constant":
-            if "value" not in at:
-                refuse(node, "no tensor")
-            const[node.output[0]] = numpy_helper.to_array(at["value"])
-            continue
-        if inputs[0] not in value:
-            refuse(node, "its first input is no value of the network")
-        shape = shapes[value[inputs[0]]]
-        if kind != "Add" and any(n and n not in const for n in inputs[1:]):
-            refuse(node, "a weight is no constant")
-        if kind == "Conv":
-            W, pads = real(inputs[1]), at.get("pads", [0, 0, 0, 0])
-            if (len(shape) != 3 or at.get("group", 1) != 1 or any(d != 1 for d in at.get("dilations", [1]))
-                    or pads[:2] != pads[2:] or at.get("auto_pad", b"NOTSET") != b"NOTSET"):
-                refuse(node, "groups, dilations, uneven padding and other than two dimensions are not covered")
-            b = real(inputs[2]) if len(inputs) > 2 and inputs[2] else torch.zeros(len(W), dtype=torch.float64)
-            stride, pad = tuple(at.get("strides", [1, 1])), tuple(pads[:2])
-            size = [(n + 2 * p - k) // s + 1 for n, p, k, s in zip(shape[1:], pad, W.shape[2:], stride)]
-            add(node, "conv", inputs[:1], (len(W), *size), W=W, b=b, size=b.abs(), stride=stride, pad=pad)
-        elif kind == "BatchNormalization":
-            op = ops[-1]
-            if (op.out != value[inputs[0]] or op.kind not in ("conv", "linear") or readers.count(inputs[0]) != 1
-                    or at.get("training_mode", 0)):
-                refuse(node, "it does not follow a linear layer")
-            scale, shift, mean, var = map(real, inputs[1:5])
-            scale = scale / torch.sqrt(var + at.get("epsilon", 1e-5))
-            op.W = op.W * scale.reshape(-1, *[1] * (op.W.dim() - 1))
-            op.b, op.size = (op.b - mean) * scale + shift, (op.size + mean.abs()) * scale.abs() + shift.abs()
-            value[node.output[0]] = op.out
-        elif kind == "Gemm":
-            if len(shape) != 1 or at.get("transA", 0):
-                refuse(node, "the input is no vector")
-            W = real(inputs[1]) * at.get("alpha", 1.0)
-            W = W if at.get("transB", 0) else W.T
-            b = torch.zeros(len(W), dtype=torch.float64)
-            if len(inputs) > 2 and inputs[2]:
-                b = b + real(inputs[2]).reshape(-1) * at.get("beta", 1.0)
-            add(node, "linear", inputs[:1], (len(W),), W=W, b=b, size=b.abs())
-        elif kind == "Relu":
-            add(node, "relu", inputs, shape)
-        elif kind == "AveragePool":
-            k, pads = at["kernel_shape"], at.get("pads", [0, 0, 0, 0])
-            if (len(shape) != 3 or any(pads) or at.get("ceil_mode", 0) or any(d != 1 for d in at.get("dilations", [1]))
-                    or at.get("auto_pad", b"NOTSET") != b"NOTSET"):
-                refuse(node, "padding, dilations and rounding up are not covered")
-            C, stride = shape[0], tuple(at.get("strides", [1, 1]))
-            W = torch.eye(C, dtype=torch.float64)[:, :, None, None].expand(-1, -1, *k) / float(np.prod(k))
-            size = [(n - m) // s + 1 for n, m, s in zip(shape[1:], k, stride)]
-            zero = torch.zeros(C, dtype=torch.float64)
-            add(node, "conv", inputs[:1], (C, *size), W=W.contiguous(), b=zero, size=zero, stride=stride)
-        elif kind == "Pad" and not np.any(const[inputs[1]] if len(inputs) > 1 else at.get("pads", [1])):
-            value[node.output[0]] = value[inputs[0]]
-        elif kind == "Flatten" and at.get("axis", 1) == 1:
-            add(node, "flat", inputs, (int(np.prod(shape)),))
-        elif kind == "Add" and inputs[1] in value and shapes[value[inputs[1]]] == shape:
-            add(node, "add", inputs, shape)
-        else:
-            refuse(node, "not covered")
-    if value[graph.output[0].name] != len(shapes) - 1:
-        raise NotImplementedError("the output of the network is not its last layer")
-    net = ConvNet(ops, shapes)
-    _require_same_outputs(lambda x: net.forward(x)[len(shapes) - 1], net.shapes[0], path)
+    graph = _Loader(onnx.load(str(path)))
+    net = ConvNet(graph.ops, graph.shapes)
+    _require_same_outputs(lambda x: net.forward(x)[len(net.shapes) - 1], net.shapes[0], path)
     return net
 
 
@@ -337,18 +508,20 @@ class Bounds:
         self.on, self.read, self.unread, self.span = {}, {}, {}, {}
         self.small = Small(lb.flatten(), ub.flatten(), [], [], lb.new_zeros(1, 0), lb.new_zeros(1, 0))
         entries = max(int(np.prod(s)) for s in net.shapes)
-        fans = max(max(op.W[0].numel(), op.W[:, 0].numel()) for op in net.ops if op.W is not None)
+        heavy = [op for op in net.ops if op.kind in ("conv", "deconv", "linear")]
+        fans = max((max(op.W[0].numel(), op.W[:, 0].numel()) for op in heavy), default=1)
         self.K = 8 * (entries + fans + len(net.ops) + 200) * _HALF
-        windows = max(op.W[0].numel() * int(np.prod(net.shapes[op.out][1:])) for op in net.ops if op.W is not None)
+        windows = max([entries] + [op.W[0].numel() * int(np.prod(net.shapes[op.inputs[0] if op.kind == "deconv"
+                                                                            else op.out][1:])) for op in heavy])
         self.chunk = max(1, memory // (16 * windows))
 
     def push(self, op):
         """Interval bounds of the value of ``op`` from those of its inputs."""
         x, K = op.inputs[0], self.K
         lo, up, size = self.lo[x], self.up[x], self.size[x]
-        if op.kind in ("conv", "linear"):
+        if op.b is not None:
             mid, rad, W = (lo + up) / 2, (up - lo) / 2, op.W.abs()
-            b, behind = (z.reshape(-1, *[1] * (lo.dim() - 2)) for z in (op.b, op.size))
+            b, behind = (self.net.shift(op, z) for z in (op.b, op.size))
             size = 1.01 * (self.net.map(op, torch.maximum(lo.abs(), up.abs()), W) + behind)
             mid, rad = self.net.map(op, mid, op.W) + b, self.net.map(op, rad, W) + 2 * K * size
             lo, up = mid - rad, mid + rad
@@ -359,7 +532,7 @@ class Bounds:
             size = 1.01 * (torch.maximum(lo.abs(), up.abs()) + torch.maximum(self.lo[y].abs(), self.up[y].abs()))
             lo, up = lo + self.lo[y] - K * size, up + self.up[y] + K * size
         else:
-            lo, up, size = (z.flatten(1) for z in (lo, up, size))
+            lo, up, size = (self.net.map(op, z, None) for z in (lo, up, size))
         self.lo[op.out], self.up[op.out], self.size[op.out] = lo, up, size
 
     def rows(self, value, at) -> Rows:
@@ -396,8 +569,8 @@ class Bounds:
             if g is None:
                 continue
             x = op.inputs[0]
-            if op.kind in ("conv", "linear"):
-                c = c + (g * op.b.reshape(-1, *[1] * (g.dim() - 2))).flatten(1).sum(1)
+            if op.b is not None:
+                c = c + (g * net.shift(op, op.b)).flatten(1).sum(1)
                 err = err + cost(g, self.size[op.out])
                 hold(x, net.back(op, g))
             elif op.kind == "relu":
@@ -408,7 +581,8 @@ class Bounds:
             elif op.kind == "add":
                 hold(x, g), hold(op.inputs[1], g)
             else:
-                hold(x, g.reshape(-1, *net.shapes[x]))
+                err = err + cost(g, self.size[op.out])              # an entry that is picked twice
+                hold(x, net.back(op, g))
         X, small = held[0].flatten(1), self.small
         size = X.abs() @ self.size[0].flatten() + R.abs() @ small.up[0].clamp_min(0) + c.abs()
         return Rows(X, R, c, 1.01 * err + 1e-100, 1.01 * size)
