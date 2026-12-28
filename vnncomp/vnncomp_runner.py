@@ -489,11 +489,14 @@ _PAIR_WAVE = 256
 # Splits over the graph of operations (`verify_regions`): the share of the time
 # left, up to the given number of inputs that change in one region. With few of
 # them halving always converges, and the reach methods gain little after it.
-_GRAPH_SHARE = ((8, 0.9), (50, 0.5))
+# With many of them the first bounds decide, or the splits of a few inputs.
+_GRAPH_SHARE = ((8, 0.9), (50, 0.5), (400, 0.2))
+# The conditions on the output of one region for these splits.
+_GRAPH_CHOICES = 1024
 # After this part of their time the splits stop if they would not end in time.
 _GRAPH_TRIAL = 0.25
-# Seconds on the processor before the splits go to a graphics card. Easy regions
-# are proved before the card has started.
+# Seconds on the processor before the long search, and before the splits go to a
+# graphics card. Easy regions are proved before the card has started.
 _GRAPH_EASY = 2.0
 # A chain has its own splits, with dense matrices. It goes over the graph only
 # if that has this many times fewer entries, or for many regions.
@@ -769,44 +772,49 @@ def _graph_of(model, raw_dims, pairs, input_type, chain):
     return net, share
 
 
-def _split_graph(net, open_pairs, input_type, seconds):
+def _split_graph(net, open_pairs, input_type, seconds, steps=("easy", "rest")):
     """Decide regions by splits of their boxes over the graph of operations.
-    Returns the numbers of the regions that are proved, a candidate for each
-    region that seems to hold a counterexample, and the number of parts."""
-    numbers, regions = [], []
+    `steps` are the first seconds on the processor, and all the time, which
+    goes to a graphics card if there is one. Returns the numbers of the regions
+    that are proved, a candidate for each region that seems to hold a
+    counterexample, and the number of parts."""
+    numbers, regions, began = [], [], time.time()
     for index, pair in open_pairs.items():
         groups = unsafe_groups(pair["prop"])
-        if math.prod(len(group) for group in groups) <= _SPLIT_CHOICES:
+        if math.prod(len(group) for group in groups) <= _GRAPH_CHOICES:
             numbers.append(index)
             regions.append(Region(*_proof_box(pair["lb"], pair["ub"], input_type), [
                 LinearSpec(np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen]))
                 for chosen in itertools.product(*groups)]))
-    if not regions:
-        return [], {}, 0
-    if not torch.cuda.is_available():
-        found = verify_regions(net, regions, seconds, trial=_GRAPH_TRIAL)
-    else:
-        began = time.time()
-        found = verify_regions(net, regions, min(_GRAPH_EASY, seconds))
-        left = [i for i, status in enumerate(found.status) if status not in (Status.SAT, Status.UNSAT)]
-        for device in ("cuda", "cpu"):
-            limit = seconds - (time.time() - began)
-            if not left or limit <= 0:
-                break
-            try:
-                rest = verify_regions(net.on(device), [regions[i] for i in left], limit, trial=_GRAPH_TRIAL)
-            except RuntimeError as e:       # as when the memory of the card is full
-                if device == "cpu":
-                    raise
-                logger.warning("the splits go on without the graphics card: %s", e)
-                continue
-            found.boxes += rest.boxes
-            for i, status, x in zip(left, rest.status, rest.points):
-                found.status[i], found.points[i] = status, x
+    card = torch.cuda.is_available()
+    runs = []                   # the device, or None for the network as it is, the most seconds, and the trial
+    if "easy" in steps and (card or "rest" not in steps):
+        runs.append((None, _GRAPH_EASY, None))
+    if "rest" in steps:
+        runs += [(device, seconds, _GRAPH_TRIAL) for device in (("cuda", "cpu") if card else (None,))]
+    proved, candidates, boxes, left = [], {}, 0, list(range(len(regions)))
+    for device, most, trial in runs:
+        limit = min(most, seconds - (time.time() - began))
+        if not left or (limit <= 0 and boxes):
             break
-    return ([index for index, status in zip(numbers, found.status) if status is Status.UNSAT],
-            {index: x for index, status, x in zip(numbers, found.status, found.points) if status is Status.SAT},
-            found.boxes)
+        try:
+            found = verify_regions(net if device is None else net.on(device), [regions[i] for i in left], limit,
+                                   trial=trial)
+        except RuntimeError as e:       # as when the memory of the card is full
+            if device != "cuda":
+                raise
+            logger.warning("the splits go on without the graphics card: %s", e)
+            continue
+        boxes += found.boxes
+        for i, status, x in zip(left, found.status, found.points):
+            if status is Status.UNSAT:
+                proved.append(numbers[i])
+            elif status is Status.SAT:
+                candidates[numbers[i]] = x
+        left = [i for i, status in zip(left, found.status) if status not in (Status.SAT, Status.UNSAT)]
+        if device == "cuda":
+            break
+    return proved, candidates, boxes
 
 
 def _split_phases(chain, lb, ub, groups, seconds):
@@ -927,15 +935,19 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     open_pairs = dict(enumerate(pairs))
     chain = linear_relu_chain(model, [max(d, 1) for d in raw_dims]) if pairs else None
 
-    def graph_stage():
+    graphs = []
+
+    def graph_stage(*steps):
         """The answer if the splits over the graph give one, else None."""
         began, name = time.time(), "graph splits"
         try:
-            graph = _graph_of(model, raw_dims, list(open_pairs.values()), input_type, chain)
-            if graph is None:
+            if not graphs:
+                graphs.append(None)
+                graphs[0] = _graph_of(model, raw_dims, list(open_pairs.values()), input_type, chain)
+            if graphs[0] is None:
                 return None
-            net, share = graph
-            proved, candidates, boxes = _split_graph(net, open_pairs, input_type, _share_of_time(share))
+            net, share = graphs[0]
+            proved, candidates, boxes = _split_graph(net, open_pairs, input_type, _share_of_time(share), *steps)
             for index, x in candidates.items():
                 pair = open_pairs[index]
                 checked = _replayed_witness(make_onnx_forward(onnx_path), prop, unsafe_groups(pair["prop"]),
@@ -946,6 +958,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
             for index in proved:
                 del open_pairs[index]
         except Exception as e:  # noqa: BLE001
+            graphs[0] = None
             logger.warning("error in the %s: %s", name, e)
             stages.append(_stage(name, "error", began, f"{type(e).__name__}: {e}"))
             return None
@@ -989,6 +1002,10 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         in_batches, answer = attack_stage(min(_ATTACK_SECONDS, _share_of_time(_ATTACK_SHARE)))
         if answer is not None:
             return answer
+    # A question that a few parts decide needs neither the long searches nor the engine.
+    if open_pairs and not many and (answer := graph_stage(("easy",))) is not None:
+        return answer
+    if open_pairs and card is not None:
         methods = cfg["reach_methods"]
         if in_batches and methods and methods[0][0] == "split":
             # The search from single points below can take most of the time. The engine comes before it, then a
@@ -1092,7 +1109,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         if outcome == "UNSAT":
             return _answer(RESULT_UNSAT, t0, stages)
 
-    if not many and (answer := graph_stage()) is not None:
+    if not many and (answer := graph_stage(("rest",))) is not None:
         return answer
 
     # Stage 2: splits of the input box and of ReLU phases, for a chain of

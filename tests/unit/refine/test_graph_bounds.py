@@ -5,6 +5,7 @@ with values of the network: many points of each box, its corners, and exact
 fractions where the rounding decides."""
 
 import itertools
+import math
 from fractions import Fraction
 
 import numpy as np
@@ -96,7 +97,23 @@ def images(net):
     return net.gemm(net("Relu", net("Flatten", down, axis=1)), 36, 2), 2
 
 
-BUILDERS = [dense, products, curves, images]
+def flows(net):
+    """Sines and cosines times products, as in the equations of a power grid, and products with constant vectors."""
+    v, w = net("Sigmoid", net.gemm("x", N, 4)), net.gemm("x", N, 4)
+    pairs = net("Mul", v, net("Relu", w))
+    real, imaginary = net("Mul", pairs, net("Cos", w)), net("Mul", pairs, net("Sin", w))
+    column = net("Transpose", net("Concat", real, imaginary, axis=1), perm=[1, 0])
+    first = net("Transpose", net("MatMul", net.normal(3, 8), column), perm=[1, 0])
+    row = net("Reshape", imaginary, net.constant([4], np.int64))
+    second = net("Reshape", net("MatMul", net("Reshape", real, net.constant([1, 2, 2], np.int64)), net.normal(2)),
+                 net.constant([1, 2], np.int64))
+    third = net("Reshape", net("Concat", net("MatMul", net.normal(2, 4), row), net("MatMul", row, net.normal(4, 1)),
+                               net("MatMul", net.normal(4), net("Reshape", real, net.constant([4, 1], np.int64))), axis=0),
+                net.constant([1, 4], np.int64))
+    return net("Concat", first, second, third, axis=1), 9
+
+
+BUILDERS = [dense, products, curves, images, flows]
 
 
 def lowered(tmp_path, build, seed):
@@ -159,7 +176,7 @@ def test_values_stay_inside_the_bounds(tmp_path, build, width, tighten):
                 assert (y.amin(0) - margin[i] < 0.05 + 0.005 * y.abs().amax(0)).all()
 
 
-@pytest.mark.parametrize("kind", ["relu", "square", "cube", "reciprocal", "sigmoid", "tanh"])
+@pytest.mark.parametrize("kind", ["relu", "square", "cube", "reciprocal", "sigmoid", "tanh", "sin", "cos", "floor"])
 def test_lines_hold_on_their_interval(kind):
     rng = np.random.default_rng(0)
     l = rng.normal(size=400) * 10.0 ** rng.integers(-3, 2, 400)
@@ -170,13 +187,56 @@ def test_lines_hold_on_their_interval(kind):
     slope, low, high = _lines(kind, lt, ut)
     near, far = _range(kind, lt, ut)
     f = {"relu": torch.relu, "square": torch.square, "cube": lambda x: x * x * x, "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid,
-         "tanh": torch.tanh}[kind]
+         "tanh": torch.tanh, "sin": torch.sin, "cos": torch.cos, "floor": torch.floor}[kind]
     for t in np.linspace(0, 1, 400):
         x = torch.clamp(lt + t * (ut - lt), lt, ut)
         y = f(x)
         assert (y >= near).all() and (y <= far).all()
         tiny = 1e-15 * (y.abs() + (slope * x).abs() + low.abs() + high.abs())        # the rounding of this check
         assert (y - slope * x >= low - tiny).all() and (y - slope * x <= high + tiny).all()
+
+
+@pytest.mark.parametrize("kind", ["sin", "cos"])
+def test_lines_of_a_wave_at_its_turns(kind):
+    """Against exact numbers, for intervals that end at, or hold, a point where the curve or its slope turns."""
+    import mpmath
+    f = getattr(mpmath, kind)
+    turns = [i * math.pi / 2 for i in range(-5, 6)]
+    l = np.array([t + a for t in turns for a in (-3.0, -1.0, -1e-3, -1e-9, 0.0) for _ in range(4)])
+    u = l + np.tile([1e-9, 1e-3, 1.0, 3.0], len(l) // 4)
+    slope, low, high = _lines(kind, torch.as_tensor(l), torch.as_tensor(u))
+    near, far = _range(kind, torch.as_tensor(l), torch.as_tensor(u))
+    with mpmath.workprec(120):
+        for i in range(len(l)):
+            a, b, s = (mpmath.mpf(float(v)) for v in (l[i], u[i], slope[i]))
+            points = [a + (b - a) * mpmath.mpf(j) / 37 for j in range(38)] + [
+                mpmath.pi / 2 * j for j in range(-12, 13) if a <= mpmath.pi / 2 * j <= b]
+            assert all(low[i].item() <= f(x) - s * x <= high[i].item() for x in points)
+            assert all(near[i].item() <= f(x) <= far[i].item() for x in points)
+
+
+@pytest.mark.parametrize("kind", ["sin", "cos"])
+def test_lines_of_a_wave_are_tight(kind):
+    """The distance of the two lines is at most that of a parabola with the largest curvature, plus 1 %."""
+    l = torch.linspace(-7, 7, 301, dtype=torch.float64)
+    for width in (1e-4, 1e-2, 0.3, 1.0):
+        slope, low, high = _lines(kind, l, l + width)
+        assert (high - low <= 1.01 * width ** 2 / 8 + 1e-12).all()
+        near, far = _range(kind, l, l + width)
+        assert (far - near <= width * (1 + width / 100) + 1e-12).all()
+
+
+@pytest.mark.parametrize("kind", ["sin", "cos"])
+def test_lines_of_a_wave_over_wide_and_open_intervals(kind):
+    l = torch.tensor([-1e300, -np.inf, -np.inf, 5.0, -1e9, 1e15], dtype=torch.float64)
+    u = torch.tensor([1e300, np.inf, 0.0, np.inf, 1e9, 1e15], dtype=torch.float64)
+    slope, low, high = _lines(kind, l, u)
+    near, far = _range(kind, l, u)
+    assert (near >= -1 - 1e-9).all() and (far <= 1 + 1e-9).all() and (near[:5] <= -1).all() and (far[:5] >= 1).all()
+    assert (slope[:5] == 0).all() and (low[:5] <= -1).all() and (high[:5] >= 1).all()
+    x = torch.tensor(1e15, dtype=torch.float64)
+    y = getattr(torch, kind)(x)
+    assert near[5] <= y <= far[5] and torch.isfinite(slope).all() and torch.isfinite(low).all()
 
 
 def test_least_quadratic_is_below_every_value():
@@ -195,6 +255,16 @@ def test_least_quadratic_is_below_every_value():
             if kind % 3 == 0:
                 assert low > -1e-6 * np.abs(Q).sum()
     assert better > 60
+
+
+def test_least_quadratic_does_not_count_rows_of_zeros():
+    rng = np.random.default_rng(1)
+    for k in (2, 3, 6):
+        Q = rng.normal(size=(20, k, k)) + np.eye(k)
+        wide = np.zeros((20, k + 5, k + 5))
+        wide[:, 2:2 + k, 2:2 + k] = Q
+        low, same = _least_quadratic(torch.as_tensor(Q)), _least_quadratic(torch.as_tensor(wide))
+        assert torch.allclose(low, same, rtol=1e-6, atol=1e-6) and (low < 0).any()
 
 
 def test_a_definite_form_loses_nothing_below(tmp_path):
@@ -408,6 +478,25 @@ def test_a_mean_of_rows_is_not_taken_for_a_move(tmp_path, monkeypatch):
     monkeypatch.setattr(kind, "forward", lambda self, x, *a: (x + x.flip(1)) / 2)      # rows 0 and 2 to row 1
     assert kind in module._MOVES
     assert lower_graph(model, (1, N)) is None
+
+
+def test_an_angle_reduced_by_whole_turns(tmp_path):
+    """x - 6.25 floor(x / 6.25) for angles on both sides of a jump, and away from it."""
+    net = Net(np.random.default_rng(0))
+    turn = net.constant(6.25)
+    out = net("Sub", "x", net("Mul", net("Floor", net("Div", "x", turn)), turn))
+    model = load_onnx(net.save(tmp_path / "n.onnx", out, N)).eval()
+    reasons = []
+    graph = lower_graph(model, (1, N), reasons)
+    assert graph is not None, reasons
+    middle = np.array([[0.0, 1.0, 6.25, -6.0, 20.0, 12.5]])
+    assert agrees(graph, model, (1, N), middle[0] - 0.7, middle[0] + 0.7)
+    batch = GraphBatch(graph, middle - 0.5, middle + 0.5)
+    lo, hi = batch.lo[-1][0], batch.hi[-1][0]
+    x = torch.as_tensor(middle - 0.5 + np.linspace(0, 1, 1001)[:, None])
+    y = graph(x)
+    assert (y >= lo).all() and (y <= hi).all()
+    assert ((hi - lo)[[1, 4]] < 1.001).all() and ((hi - lo)[[0, 2, 5]] > 6).all()
 
 
 def test_agrees_notices_another_network(tmp_path):

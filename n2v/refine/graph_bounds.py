@@ -27,10 +27,11 @@ gamma_k for more operations than the whole pass has (`GraphNet.terms`), times
 a safety factor. The forms put this error into r. The backward pass takes the
 coefficients it has computed as given, so an error in them counts once, times
 the size of the value they stand for. The lines of an operation are moved
-outward by more than their own rounding. Sigmoid and tanh are taken to be
-right to 2^-45.
+outward by more than their own rounding. Sigmoid, tanh, sine and cosine are
+taken to be right to 2^-45.
 """
 
+import math
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -41,7 +42,8 @@ from n2v.refine.graph import GraphNet
 from n2v.utils.ns_certificate import _SAFETY, _gamma
 
 _U = 2.0 ** -53
-_ELEMENTARY = 2.0 ** -44            # the error of sigmoid and tanh, with a reserve
+_ELEMENTARY = 2.0 ** -44            # the error of sigmoid, tanh, sine and cosine, with a reserve
+_WAVE = 6.0, 1e5                    # sines on wider intervals, or further out, are only known to be in [-1, 1]
 _ROWS = 64                          # backward passes for one operation on one box
 _JOINT = 12                         # changing inputs up to which the products are bounded jointly
 
@@ -57,6 +59,30 @@ def _middle(lo: torch.Tensor, hi: torch.Tensor) -> Tuple[torch.Tensor, torch.Ten
     """A centre and a radius that cover [lo, hi]."""
     m = lo + (hi - lo) / 2
     return m, torch.maximum(hi - m, m - lo) * (1 + 4 * _U)
+
+
+def _wave(kind: str, l: torch.Tensor, u: torch.Tensor, line: bool):
+    """(slope, low, high) as in `_lines` for a sine or cosine, with slope 0 unless `line`.
+
+    With t = arccos(slope), sin x - slope x turns down at t + 2 pi k and up at -t + 2 pi k, and a cosine a quarter
+    of a period earlier. An interval shorter than 2 pi holds at most one point of each kind, the one closest to its
+    middle. A point next to a turn is as good as the turn itself, up to the square of the distance. So the values at
+    the ends and at the closest turns, moved into the interval, give the bounds."""
+    f, shift = (torch.sin, 0.0) if kind == "sin" else (torch.cos, -math.pi / 2)
+    known = (u - l <= _WAVE[0]) & (torch.maximum(l.abs(), u.abs()) <= _WAVE[1])
+    l, u = torch.where(known, l, 0.0), torch.where(known, u, 0.0)
+    middle = l + (u - l) / 2
+    # The slope between the ends, without the difference of two close values.
+    slope = torch.cos(middle - shift) * torch.sinc((u - l) / (2 * math.pi)) if line else torch.zeros_like(l)
+    slope = torch.where(known, slope.clamp(-1.0, 1.0), 0.0)
+    t = torch.arccos(slope)
+    points = [l, u]
+    for turn in (t + shift, shift - t):
+        turn = turn + 2 * math.pi * torch.round((middle - turn) / (2 * math.pi))
+        points.append(torch.minimum(torch.maximum(turn, l), u))
+    x = torch.stack(points)
+    values, pad = f(x) - slope * x, _ELEMENTARY * (1 + slope.abs() * torch.maximum(l.abs(), u.abs()))
+    return slope, torch.where(known, values.amin(0), -1.0) - pad, torch.where(known, values.amax(0), 1.0) + pad
 
 
 def _lines(kind: str, l: torch.Tensor, u: torch.Tensor):
@@ -82,9 +108,13 @@ def _lines(kind: str, l: torch.Tensor, u: torch.Tensor):
         size = 1 / l + 1 / u + steep * u
         ends = torch.maximum(1 / l + steep * l, 1 / u + steep * u)
         return -steep, 2 * torch.sqrt(steep) - 16 * _U * size, ends + 16 * _U * size
+    if kind in ("sin", "cos"):
+        return _wave(kind, l, u, True)
+    if kind == "floor":                     # exact, but no line follows a jump
+        return torch.zeros_like(l), torch.floor(l), torch.floor(u)
     # The slope of a sigmoid or tanh is least at an end, and f(x) - s x with
     # s below it does not decrease.
-    low, high = (torch.sigmoid if kind == "sigmoid" else torch.tanh)(torch.stack([l, u]))
+    low, high = {"sigmoid": torch.sigmoid, "tanh": torch.tanh}[kind](torch.stack([l, u]))
     slopes = [y * (1 - y) if kind == "sigmoid" else (1 - y) * (1 + y) for y in (low, high)]
     slope = (torch.minimum(*slopes) * (1 - 1e-9) - 1e-13).clamp_min(0.0)
     pad = _ELEMENTARY * (1 + slope * torch.maximum(l.abs(), u.abs()))
@@ -104,7 +134,11 @@ def _range(kind: str, l: torch.Tensor, u: torch.Tensor):
         return low - 4 * _U * low.abs(), high + 4 * _U * high.abs()
     if kind == "reciprocal":
         return 1 / u * (1 - 4 * _U), 1 / l * (1 + 4 * _U)
-    low, high = (torch.sigmoid if kind == "sigmoid" else torch.tanh)(torch.stack([l, u]))
+    if kind in ("sin", "cos"):
+        return _wave(kind, l, u, False)[1:]
+    if kind == "floor":
+        return torch.floor(l), torch.floor(u)
+    low, high = {"sigmoid": torch.sigmoid, "tanh": torch.tanh}[kind](torch.stack([l, u]))
     return low - _ELEMENTARY, high + _ELEMENTARY
 
 
@@ -132,10 +166,9 @@ def _least_quadratic(Q: torch.Tensor) -> torch.Tensor:
 
     If Q - diag(d) is positive semidefinite, then e' Q e >= sum d_i e_i^2,
     which is at least the sum of the negative d_i. Two choices of d: from the
-    rows (Gershgorin), and the least eigenvalue for all i, with a reserve for
-    the error of its computation.
+    rows (Gershgorin), and the least eigenvalue for all i whose row is not 0,
+    with a reserve for the error of its computation.
     """
-    k = Q.shape[-1]
     S = (Q + Q.transpose(-1, -2)) / 2
     diagonal = S.diagonal(dim1=-2, dim2=-1)
     least = (diagonal - (S.abs().sum(-1) - diagonal.abs())).clamp_max(0.0).sum(-1)
@@ -144,7 +177,8 @@ def _least_quadratic(Q: torch.Tensor) -> torch.Tensor:
     if some.any():
         # Without a finite bound the rows decide.
         eigen = torch.nan_to_num(_least_eigenvalue(S[some]), nan=-np.inf, posinf=-np.inf)
-        least[some] = torch.maximum(least[some], k * eigen.clamp_max(0.0))
+        rows = (S[some] != 0).any(-1).sum(-1)
+        least[some] = torch.maximum(least[some], rows * eigen.clamp_max(0.0))
     return least
 
 

@@ -41,6 +41,7 @@ from onnx2torch.node_converters.neg import OnnxNeg
 from onnx2torch.node_converters.pow import OnnxPow
 from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes, OnnxReduceSumStaticAxes
 from onnx2torch.node_converters.resize import OnnxResize
+from onnx2torch.node_converters.roundings import OnnxRound
 from onnx2torch.node_converters.slice import OnnxSlice as ConverterSlice, OnnxSliceV9
 from onnx2torch.node_converters.split import OnnxSplit, OnnxSplit13
 from onnx2torch.node_converters.transpose import OnnxTranspose
@@ -223,8 +224,8 @@ class Convolution(_Movable):
 @dataclass
 class Op:
     """One operation. `kind` is "input", "affine" (the sum of maps of the
-    values `of`, plus b), "relu", "square", "cube", "reciprocal", "sigmoid", "tanh" or
-    "product" (entry by entry, of two values)."""
+    values `of`, plus b), "relu", "square", "cube", "reciprocal", "sigmoid", "tanh",
+    "sin", "cos", "floor" or "product" (entry by entry, of two values)."""
 
     kind: str
     width: int
@@ -282,7 +283,8 @@ def evaluate(op: Op, x: List[torch.Tensor], batch: int) -> torch.Tensor:
     if op.kind == "product":
         return x[0] * x[1]
     return {"relu": torch.relu, "square": torch.square, "cube": lambda v: v * v * v,
-            "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid, "tanh": torch.tanh}[op.kind](x[0])
+            "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid, "tanh": torch.tanh, "sin": torch.sin,
+            "cos": torch.cos, "floor": torch.floor}[op.kind](x[0])
 
 
 # ---------------------------------------------------------------------------
@@ -422,11 +424,17 @@ class _Reader:
         """The product of two tensors of which one is constant, as numpy's matmul."""
         if first.parts and second.parts:
             raise _Unsupported("a product of two matrices that depend on the input")
+        # A vector is a matrix with one row on the left, with one column on the right, and the result has no such axis.
+        if len(first.shape) == 1 or len(second.shape) == 1:
+            row, column = len(first.shape) == 1, len(second.shape) == 1
+            every = [np.arange(v.b.size) for v in (first, second)]
+            out = self.matrix_product(first.rows(every[0], (1, *first.shape) if row else first.shape),
+                                      second.rows(every[1], (*second.shape, 1) if column else second.shape))
+            shape = out.shape[:-2] + (() if row else out.shape[-2:-1]) + (() if column else out.shape[-1:])
+            return out.rows(np.arange(out.b.size), shape)
         turned = not first.parts and bool(second.parts)         # C X = (X' C')'
         if turned:
             first, second = self.transposed(second), self.transposed(first)
-        if len(second.shape) == 1:
-            raise _Unsupported("a product with a vector on the right")
         if len(second.shape) != 2 or first.shape[-1] != second.shape[0]:
             raise _Unsupported("a product with more than one constant matrix")
         q, r = second.shape
@@ -523,6 +531,10 @@ class _Reader:
             power = self.value[args[1]]
             if power.numel() == 1 and power.item() in (2, 3):
                 return self.nonlinear("square" if power.item() == 2 else "cube", self.get(args[0]))
+        if kind is OnnxRound and module.round_function is torch.floor:
+            return self.nonlinear("floor", self.get(args[0]))
+        if kind is OnnxFunction and module.function in (torch.sin, torch.cos):
+            return self.nonlinear("sin" if module.function is torch.sin else "cos", self.get(args[0]))
         for torch_kind, name in ((nn.ReLU, "relu"), (nn.Sigmoid, "sigmoid"), (nn.Tanh, "tanh")):
             if kind is torch_kind or (name == "tanh" and kind is OnnxFunction and module.function is torch.tanh):
                 x = self.get(args[0])

@@ -13,6 +13,7 @@ from onnx import helper
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..', 'vnncomp'))
 import vnncomp_runner as R  # noqa: E402
+from n2v.refine.graph import GraphNet  # noqa: E402
 from tests.cell_support import replay_onnx, save_onnx  # noqa: E402
 
 
@@ -51,10 +52,37 @@ def _least(i, n):
     return x * x - x
 
 
-def test_a_property_that_holds(net, tmp_path, only):
+def test_an_easy_property_is_proved_before_the_search(net, tmp_path, only, monkeypatch):
+    monkeypatch.setattr(R, "falsify", lambda *a, **k: pytest.fail("a search before the easy proof"))
     answer = R.verify_instance(net, _spec(tmp_path, "(assert (<= Y_0 -0.2501))"), "any")
     assert answer["result"] == "unsat"
-    assert [s["method"] for s in answer["stages"]] == ["falsify", "graph splits"]
+    assert [s["method"] for s in answer["stages"]] == ["graph splits"]
+
+
+@pytest.mark.parametrize("card", [False, True])
+def test_a_property_that_needs_more_time_is_proved_after_the_search(net, tmp_path, only, monkeypatch, card):
+    split, calls = R._split_graph, []
+
+    def recorded(net, pairs, kind, seconds, steps=("easy", "rest")):
+        calls.append((steps, seconds))
+        return ([], {}, 5) if steps == ("easy",) else split(net, pairs, kind, seconds, steps)
+    monkeypatch.setattr(R, "_split_graph", recorded)
+    monkeypatch.setattr(R, "_card_for_the_search", lambda: None)
+    devices = []
+    verify = R.verify_regions
+    monkeypatch.setattr(R, "verify_regions", lambda net, *a, **k: (devices.append(net.device), verify(net, *a, **k))[1])
+    monkeypatch.setattr(R.torch.cuda, "is_available", lambda: card)
+    monkeypatch.setattr(GraphNet, "on", lambda self, device: self)
+    answer = R.verify_instance(net, _spec(tmp_path, "(assert (<= Y_0 -0.2501))"), "any")
+    assert answer["result"] == "unsat"
+    assert [s["method"] for s in answer["stages"]] == ["graph splits", "falsify", "graph splits"]
+    assert [c[0] for c in calls] == [("easy",), ("rest",)] and len(devices) == 1
+
+
+def test_a_property_with_hundreds_of_alternatives(net, tmp_path, only):
+    alternatives = " ".join(f"(<= Y_0 {-0.26 - i / 1000})" for i in range(600))
+    answer = R.verify_instance(net, _spec(tmp_path, f"(assert (or {alternatives}))"), "any")
+    assert answer["result"] == "unsat" and answer["stages"][-1]["method"] == "graph splits"
 
 
 @pytest.mark.parametrize("threshold", [-0.2499, -0.1, 0.0])
