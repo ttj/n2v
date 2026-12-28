@@ -65,7 +65,15 @@ def test_the_answer_follows_the_largest_output(tmp_path, engine, shift, result):
     answer = R.verify_instance(_net(tmp_path / "n.onnx"), _spec(tmp_path / "s.vnnlib", [f"(>= Y_0 {top})"]), "any",
                                workers=1)
     assert answer["result"] == result
-    assert [s["method"] for s in answer["stages"]] == ["falsify", engine][:2 if result == "unsat" else 1]
+    # the forward passes come before the search, and the middle of a part of the box can be a counterexample
+    order = ["falsify", "split"][:2 if result == "unsat" else 1] if engine == "split" else ["forward"]
+    assert [s["method"] for s in answer["stages"]] == order
+
+
+def _outcome(answer, method):
+    """The outcome of the one stage with this method."""
+    outcome, = [s["outcome"] for s in answer["stages"] if s["method"] == method]
+    return outcome
 
 
 def test_an_and_of_two_outputs(tmp_path, engine):
@@ -99,13 +107,27 @@ def test_every_region_has_to_be_proved(tmp_path, engine, monkeypatch):
 def test_an_error_or_an_unknown_layer_is_no_proof(tmp_path, engine, monkeypatch):
     spec = _spec(tmp_path / "s.vnnlib", ["(>= Y_0 100.0)"])
     answer = R.verify_instance(_net(tmp_path / "t.onnx", "Tanh"), spec, "any", workers=1)
-    assert answer["result"] == R.RESULT_UNKNOWN and answer["stages"][-1]["outcome"] == "unsupported"
+    assert answer["result"] == R.RESULT_UNKNOWN and _outcome(answer, engine) == "unsupported"
 
     def fail(self, *args, **more):
         raise RuntimeError("no memory")
     monkeypatch.setattr(ENGINES[engine], "prove", fail)
     answer = R.verify_instance(_net(tmp_path / "n.onnx"), spec, "any", workers=1)
-    assert answer["result"] == R.RESULT_UNKNOWN and answer["stages"][-1]["outcome"] == "error"
+    assert answer["result"] == R.RESULT_UNKNOWN and _outcome(answer, engine) == "error"
+
+
+def test_a_point_that_the_file_does_not_confirm_is_no_counterexample(tmp_path, engine, monkeypatch):
+    """The engine says that the middle of the box is unsafe, but the outputs of the file are safe."""
+    if engine == "split":
+        pytest.skip("it gives no points")
+
+    def prove(self, lb, ub, *rows, **more):
+        self.witness = (np.ravel(lb) + np.ravel(ub)) / 2
+        return False
+    monkeypatch.setattr(ENGINES[engine], "prove", prove)
+    spec = _spec(tmp_path / "s.vnnlib", ["(>= Y_0 100.0)"])
+    answer = R.verify_instance(_net(tmp_path / "n.onnx"), spec, "any", workers=1)
+    assert answer["result"] == R.RESULT_UNKNOWN and [s["method"] for s in answer["stages"]] == ["forward", "falsify"]
 
 
 @pytest.mark.parametrize("category,method", [
