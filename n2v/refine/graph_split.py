@@ -38,7 +38,7 @@ _MIN_WIDTH = 1e-9
 _SHARES = (0.1, 0.3, 0.5, 0.7, 0.9)     # the weights of the first of two rows in a sum
 _FAVOUR = 4.0               # how much more time the favourite of the searches gets
 _EARLY = 0.1                # the first search is the favourite for this share of the time
-_HOPE = 2.0                 # a search may be expected to need this many times its limit
+_HOPE = 1.25                # go on while the closed share predicts an end within this many times the limit
 _PAD = 1e-12                # more than the relative rounding of the sums in _cut
 
 
