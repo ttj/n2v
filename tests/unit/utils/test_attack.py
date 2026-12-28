@@ -5,7 +5,8 @@ import pytest
 import torch
 
 from n2v.sets.halfspace import HalfSpace
-from n2v.utils.attack import _batched, _Unsafe, attack
+from n2v.utils import attack as module
+from n2v.utils.attack import _batched, _squares, _Unsafe, attack
 
 
 def _half(G, g):
@@ -192,3 +193,79 @@ def test_the_time_limit_holds():
     began = time.monotonic()
     _run(_network(), [(-np.ones(3), np.ones(3), [[_half([1, 0], [-1e6])]])], seconds=0.5)
     assert time.monotonic() - began < 3.0
+
+
+class _Steps(torch.nn.Module):
+    """Signs of random sums, so that all gradients are zero."""
+
+    def __init__(self, inputs, hidden=40):
+        super().__init__()
+        torch.manual_seed(2)
+        self.register_buffer("inner", torch.randn(hidden, inputs, dtype=torch.float64))
+        self.register_buffer("outer", torch.randn(1, hidden, dtype=torch.float64))
+
+    def forward(self, x):
+        return torch.sign(x.flatten(1) @ self.inner.T) @ self.outer.T
+
+
+def test_patches_need_no_gradients():
+    model, lb, ub = _Steps(30), -np.ones(30), np.ones(30)
+    regions = [(lb, ub, [[_half([1], [_least_output(model, lb, ub, 20_000) - 3.0])]])]
+    assert _run(model, regions, (30,), seconds=1.0, patches=0)[0] is None
+    assert _run(model, regions, (30,), patches=1)[0] is not None
+
+
+def test_patches_of_an_image():
+    model, lb, ub = _Steps(48), -np.ones(48), np.ones(48)
+    regions = [(lb, ub, [[_half([1], [_least_output(model, lb, ub, 20_000) - 3.0])]])]
+    assert _run(model, regions, (3, 4, 4), patches=1)[0] is not None
+
+
+@pytest.mark.parametrize("shape", [(12,), (3, 2, 2)])
+def test_patches_stay_in_the_box_and_leave_fixed_inputs(shape):
+    """Every point that the network sees, not only the one that is found."""
+    lb, ub = np.linspace(-1, 0.5, 12), np.linspace(-0.5, 2, 12)
+    ub[[0, 5, 11]] = lb[[0, 5, 11]]
+    seen, inner = [], _network(1, inputs=12)
+
+    class Watched(torch.nn.Module):
+        def forward(self, x):
+            seen.append(x.detach().flatten(1).clone())
+            return inner(x.flatten(1))
+
+        def parameters(self, recurse=True):
+            return inner.parameters(recurse)
+    module.copy.deepcopy, keep = (lambda m: m), module.copy.deepcopy
+    try:
+        _run(Watched(), [(lb, ub, [[_half([1, 0], [-1e6])]])], shape, seconds=0.5, patches=1)
+    finally:
+        module.copy.deepcopy = keep
+    points = torch.cat(seen).numpy()
+    assert len(points) > 1000 and (points >= lb).all() and (points <= ub).all()
+    assert (points.max(0) > points.min(0))[lb < ub].all()
+
+
+def test_both_kinds_of_rounds_use_all_their_step_sizes(monkeypatch):
+    """A patch round in every third turn must not always take the place of the same descent."""
+    numbers = {"_patch": [], "_descend": []}
+    for name in numbers:
+        monkeypatch.setattr(module, name, lambda *a, _name=name: numbers[_name].append(a[7]))
+    monkeypatch.setattr(module, "_ROUND", 0.0)
+    _run(_network(), [(-np.ones(3), np.ones(3), [[_half([1, 0], [-1e6])]])], seconds=0.2)
+    for name, seen in numbers.items():
+        assert seen[:20] == list(range(20)), name
+    assert abs(len(numbers["_descend"]) - 2 * len(numbers["_patch"])) <= 2
+
+
+def test_a_square_is_one_square_in_every_channel():
+    on = dict(device="cpu", dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    here, new = torch.zeros(40, 3 * 6 * 5, dtype=torch.bool), torch.full((40, 3 * 6 * 5), 0.5, dtype=torch.float64)
+    square = torch.arange(40) % 2 == 0
+    inside, level = _squares(here, new, square, 0.3, (3, 6, 5), on)
+    assert not inside[1::2].any() and (level[1::2] == 0.5).all()
+    for mask, values in zip(inside[::2].reshape(-1, 3, 6, 5), level[::2].reshape(-1, 3, 6, 5)):
+        rows, columns = mask[0].any(1).nonzero().ravel(), mask[0].any(0).nonzero().ravel()
+        assert len(rows) == len(columns) == 3 and rows[-1] - rows[0] == 2 and columns[-1] - columns[0] == 2
+        assert (mask == mask[0]).all() and mask[0].sum() == 9
+        assert all(len(v[m].unique()) == 1 and v[m][0] in (0, 1) for v, m in zip(values, mask))
+    assert len({tuple(m.tolist()) for m in inside[::2]}) > 3

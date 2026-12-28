@@ -2,7 +2,9 @@
 
 A graphics card runs a batch of hundreds of inputs in about the time of one.
 So the gradient descents of `n2v.utils.falsify`, one after the other, become
-one descent of a batch, over all regions of a question together.
+one descent of a batch, over all regions of a question together. The rounds
+of descents take turns with rounds of patches, which move random groups of
+inputs to the ends of the box and need no gradients.
 
 A point that is found only suggests a counterexample. The caller confirms it
 on the original network.
@@ -31,6 +33,11 @@ _CHOICES = 4096                         # the most choices of one half-space per
 # A descent starts with steps of this share of the box. The rounds take turns.
 _FIRST_STEPS = (0.1, 0.3, 0.03)
 _LAST_STEP = 1e-3
+# A chain of patches tries so many candidates at once. A candidate changes this share of the inputs, and later less.
+_CANDIDATES, _SHARE, _SHARE_FALLS = 64, 0.3, 0.97
+_PATCH_STEPS, _PATIENCE = 160, 20       # of one round of patches, and the most without an improvement
+_POINTS, _NEAR = 8, 1e-3                # the descents after it: so many points for each chain, so close to its best
+_FINE = 1e-1                            # and with steps of this size compared with other descents
 # How far inside the unsafe set the sum of the violated rows aims. The set can be thinner than the first value.
 _INSIDE = (1e-4, 1e-6)
 
@@ -92,8 +99,8 @@ def _batched(model, shape, points: torch.Tensor, reference: Callable) -> Optiona
 
 
 def attack(model, regions: Sequence[AttackRegion], shape, seconds: float, confirm: Callable, *, reference: Callable,
-           device="cuda", seed: int = 0) -> Tuple[Optional[Tuple[int, np.ndarray]], int]:
-    """Descend from many points of the regions towards their unsafe sets.
+           device="cuda", seed: int = 0, patches: int = 3) -> Tuple[Optional[Tuple[int, np.ndarray]], int]:
+    """Move from many points of the regions towards their unsafe sets.
 
     Args:
         model: The network. A copy of it moves to `device`.
@@ -106,6 +113,8 @@ def attack(model, regions: Sequence[AttackRegion], shape, seconds: float, confir
             to agree with it.
         device: Where the batch runs.
         seed: The seed of the starting points.
+        patches: Every so many rounds one is a round of patches, the last one
+            of them. 1 for patches in every round, 0 for none.
 
     Returns:
         (what `confirm` returned, the number of starts), with None when
@@ -130,7 +139,13 @@ def attack(model, regions: Sequence[AttackRegion], shape, seconds: float, confir
     while time.monotonic() < end:
         began = time.monotonic()
         try:
-            found = _descend(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end, confirm)
+            # Each kind of round counts for itself, so that both go through all their step sizes.
+            patched = round_ // patches if patches else 0
+            if patches and round_ % patches == patches - 1:
+                search, number = _patch, patched
+            else:
+                search, number = _descend, round_ - patched
+            found = search(call, unsafe, of_set, lo, hi, batch, starts, number, generator, end, confirm, tuple(shape))
         except torch.OutOfMemoryError:
             torch.cuda.empty_cache()
             if batch == 1:
@@ -146,27 +161,121 @@ def attack(model, regions: Sequence[AttackRegion], shape, seconds: float, confir
     return None, starts
 
 
-def _descend(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end, confirm):
-    """One descent of a batch. Returns what `confirm` found."""
+class _Confirm:
+    """Offers candidates to the original network. The margin that the next candidate of a region needs goes down when
+    the network refuses one, so that a region with many wrong candidates does not take all the time."""
+
+    def __init__(self, confirm, regions: int, like: torch.Tensor):
+        self.confirm, self.enough = confirm, torch.zeros(regions, dtype=like.dtype, device=like.device)
+
+    def __call__(self, x, margin, region):
+        """What the network says to the best three points with a margin of at most 0, or None."""
+        deep = torch.where(margin <= self.enough[region], margin, torch.inf)
+        for i in torch.argsort(deep)[:3].tolist():
+            k = int(region[i])
+            if deep[i] == torch.inf or margin[i] > self.enough[k]:
+                continue
+            answer = self.confirm(k, x[i].detach().cpu().numpy())
+            if answer is not None:
+                return answer
+            self.enough[k] = min(1.1 * float(margin[i]), -1e-7)
+        return None
+
+
+def _starts(low, high, round_, on):
+    """Points of the boxes, every second one a corner. In the first round every fourth one is the middle."""
+    where = torch.rand(low.shape, **on)
+    where[1::2] = where[1::2].round()
+    if round_ == 0:
+        where[::4] = 0.5
+    return torch.clamp(low + where * (high - low), low, high)
+
+
+def _patch(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end, confirm, shape):
+    """One round of patches (Andriushchenko et al., Square Attack, 2020), and a short descent from where it ends.
+
+    A chain keeps the best of its candidates. A candidate has new values in a
+    random share of the inputs, mostly ends of the box, and for images half
+    of the candidates have them in a square."""
     on = dict(device=lo.device, dtype=lo.dtype, generator=generator)
-    aim = torch.arange(starts, starts + batch, device=lo.device) % len(of_set)
+    each = min(_CANDIDATES, batch)
+    chains = batch // each
+    aim = torch.arange(starts, starts + chains, device=lo.device) % len(of_set)
+    low, high = lo[of_set[aim]], hi[of_set[aim]]
+    width, changes = high - low, high > low
+    x = _starts(low, high, round_, on)
+    # Half of the chains go for the worst row, the others for the sum of the violated ones.
+    total = torch.arange(chains, device=lo.device) % 2 == 1
+    offer = _Confirm(confirm, len(lo), x)
+    chain = torch.arange(chains, device=lo.device).repeat_interleave(each)
+    kind = torch.arange(len(chain), device=lo.device) % 4
+    best, last = torch.full((chains,), torch.inf, dtype=x.dtype, device=x.device), 0
+    with torch.no_grad():
+        for step in range(_PATCH_STEPS):
+            if time.monotonic() > end or step - last > _PATIENCE:
+                break
+            tried, allowed = x[chain], changes[chain]
+            if step:
+                share = _SHARE * _SHARE_FALLS ** step
+                order = torch.rand(tried.shape, **on)
+                here = (order < share) | (order == order.masked_fill(~allowed, 2.0).amin(1, keepdim=True))
+                new = torch.rand(tried.shape, **on)
+                new = torch.where(kind[:, None] == 3, new, new.round())
+                if len(shape) == 3:
+                    here, new = _squares(here, new, kind % 2 == 1, share, shape, on)
+                moved = torch.clamp(low[chain] + new * width[chain], low[chain], high[chain])
+                tried = torch.where(here & allowed, moved, tried)
+            excess = unsafe.excess(call(tried), aim[chain])
+            margin = excess.amax(2).amin(1)
+            answer = offer(tried, margin, of_set[aim[chain]])
+            if answer is not None:
+                return answer
+            goal = torch.where(total[chain], excess.clamp_min(0).sum(2).amin(1), margin)
+            least, number = torch.nan_to_num(goal, nan=torch.inf).reshape(chains, each).min(1)
+            better = least < best
+            if better.any():
+                last = step
+                pick = torch.arange(chains, device=lo.device) * each + number
+                x, best = torch.where(better[:, None], tried[pick], x), torch.where(better, least, best)
+    points = min(_POINTS, each)
+    near = torch.arange(chains, device=lo.device).repeat_interleave(points)
+    away = _NEAR * torch.randn((len(near), x.shape[1]), **on)
+    away[::points] = 0.0
+    x = torch.clamp(x[near] + away * width[near], low[near], high[near])
+    return _descend(call, unsafe, of_set, lo, hi, len(x), starts, round_, generator, end, confirm, shape,
+                    (x, aim[near]))
+
+
+def _squares(here, new, square, share, shape, on):
+    """For the candidates `square` a square of the image with one value in each channel."""
+    channels, height, width = shape
+    side = max(1, min(height, width, round((share * height * width) ** 0.5)))
+    top, left = ((torch.rand((len(here), 1, 1, 1), **on) * (size - side + 1)).long() for size in (height, width))
+    row, column = (torch.arange(size, device=here.device) for size in (height, width))
+    inside = ((row >= top) & (row < top + side)).transpose(2, 3) & (column >= left) & (column < left + side)
+    inside = inside.expand(-1, channels, -1, -1).flatten(1)
+    level = torch.rand((len(here), channels, 1, 1), **on).round().expand(-1, -1, height, width).flatten(1)
+    return torch.where(square[:, None], inside, here), torch.where(square[:, None], level, new)
+
+
+def _descend(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end, confirm, shape, points=None):
+    """One descent of a batch, from new points or from `points`, a pair (x, the set that each aims at). Returns what
+    `confirm` found."""
+    on = dict(device=lo.device, dtype=lo.dtype, generator=generator)
+    aim = torch.arange(starts, starts + batch, device=lo.device) % len(of_set) if points is None else points[1]
     region = of_set[aim]
     low, high = lo[region], hi[region]
     width = high - low
-    where = torch.rand(low.shape, **on)
-    corner = torch.arange(batch, device=lo.device) % 2 == 1
-    where[corner] = where[corner].round()
-    if round_ == 0:
-        where[::4] = 0.5
-    x = torch.clamp(low + where * width, low, high)
+    x = _starts(low, high, round_, on) if points is None else points[0]
     pull = torch.zeros_like(x)
-    # The margin that the next candidate of a region needs. It goes down when the original network refuses one, so
-    # that a region with many wrong candidates does not take all the time.
-    enough = torch.zeros(len(lo), dtype=x.dtype, device=x.device)
+    offer = _Confirm(confirm, len(lo), x)
     # Half of the starts go to the nearest set of a single region, the others to their own set.
     nearest = torch.arange(batch, device=lo.device) % 4 < 2
     together = torch.arange(batch, device=lo.device) % 8 < (6 if unsafe.g.shape[1] > 1 else 0)
     first, inside = _FIRST_STEPS[round_ % len(_FIRST_STEPS)], _INSIDE[round_ % len(_INSIDE)]
+    least = _LAST_STEP
+    if points is not None:
+        first, least = first * _FINE, least * _FINE
     for step in range(_STEPS + 1):
         if time.monotonic() > end:
             break
@@ -174,15 +283,9 @@ def _descend(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end
         excess = unsafe.excess(call(x), aim)
         margins = excess.amax(2)
         best, number = margins.detach().min(1)
-        deep = torch.where(best <= enough[region], best, torch.inf)
-        for i in torch.argsort(deep)[:3].tolist():
-            k = int(region[i])
-            if deep[i] == torch.inf or best[i] > enough[k]:
-                continue
-            answer = confirm(k, x[i].detach().cpu().numpy())
-            if answer is not None:
-                return answer
-            enough[k] = min(1.1 * float(best[i]), -1e-7)
+        answer = offer(x, best, region)
+        if answer is not None:
+            return answer
         if step == _STEPS:
             break
         # The way to a set of many rows is their sum. The worst row alone changes from step to step.
@@ -193,6 +296,6 @@ def _descend(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end
         with torch.no_grad():
             grad = torch.nan_to_num(grad)
             pull = 0.75 * pull + grad / grad.abs().sum(1, keepdim=True).clamp_min(torch.finfo(x.dtype).tiny)
-            size = first * (_LAST_STEP / first) ** (step / _STEPS)
+            size = first * (least / first) ** (step / _STEPS)
             x = torch.clamp(x.detach() - size * width * pull.sign(), low, high)
     return None
