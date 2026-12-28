@@ -93,6 +93,8 @@ def test_the_sets_are_not_larger_than_the_formula(seed):
     (("and", ("<=", number(1), Y0), (">", number(1), Y0)), 0),
     (("and", ("==", Y0, number(0)), ("!=", Y0, number(0))), 0),
     (("and", ("==", Y0, number(0)), ("!=", Y0, number(1))), 1),
+    (("and", ("<=", Y0, number(1)), ("!=", Y0, number(1))), 1),
+    (("and", (">=", Y0, number(1)), ("!=", Y0, number(1))), 1),
     (("and", ("==", Y0, number(0)), ("==", Y0, number(1))), 0),
     ((">", X0, number(1)), 0),                                          # the box ends there
     ((">", X0, number(0.5)), 1),

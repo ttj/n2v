@@ -45,6 +45,15 @@ def run(onnx_path, spec):
     return R.verify_instance(onnx_path, spec, "formula_demo", workers=1)
 
 
+@pytest.fixture
+def blind(monkeypatch):
+    """No search for counterexamples, and no reach method."""
+    from n2v.utils import verify_nonlinear
+    monkeypatch.setattr(verify_nonlinear, "falsify_nonlinear", lambda *a, **k: None)
+    monkeypatch.setattr(R, "get_config", lambda *a, **k: {"reach_methods": [], "n_rand": 1})
+    monkeypatch.setattr(R, "_FORMULA_SECONDS", 1.0)
+
+
 def test_a_property_that_needs_splits_is_proved(curved, tmp_path):
     """(y + 1/2)^2 >= x0^2 + x1^2 holds everywhere. The reach sets alone do not show it."""
     spec = write(tmp_path / "p.vnnlib", "(assert (<= (* (+ Y[0,0] 0.5) (+ Y[0,0] 0.5)) "
@@ -54,9 +63,7 @@ def test_a_property_that_needs_splits_is_proved(curved, tmp_path):
     assert [(s["method"], s["outcome"]) for s in res["stages"]] == [("falsify", "UNKNOWN"), ("formula splits", "UNSAT")]
 
 
-def test_a_counterexample_that_sampling_misses_is_found(curved, tmp_path, monkeypatch):
-    from n2v.utils import verify_nonlinear
-    monkeypatch.setattr(verify_nonlinear, "falsify_nonlinear", lambda *a, **k: None)
+def test_a_counterexample_that_sampling_misses_is_found(curved, tmp_path, blind):
     spec = write(tmp_path / "p.vnnlib", "(assert (>= (* Y[0,0] X[0,0] X[0,1]) 1.499))")      # at (1, 1) and (-1, -1)
     res = run(curved, spec)
     assert res["result"] == R.RESULT_SAT and res["counterexample"]
@@ -78,13 +85,32 @@ def test_a_contradiction_needs_no_network(curved, tmp_path):
     assert res["stages"][-1]["method"] == "formula splits"
 
 
-def test_what_a_run_in_32_bits_violates_is_not_proved(tmp_path):
+@pytest.fixture
+def limited(tmp_path):
     """relu(v) - relu(v - 100.1) is at most 100.1. In 32 bits it is above that for many inputs."""
     rng = np.random.default_rng(0)
     model = save(tmp_path / "n.onnx", [(rng.normal(size=(8, 2)) * 1000, np.zeros(8)),
                                        (np.tile(rng.random(8) + 0.1, (2, 1)), [0.0, -100.1]), ([[1.0, -1.0]], [0.0])])
-    spec = write(tmp_path / "p.vnnlib", f"(assert (> (* Y[0,0] Y[0,0]) (* {float(np.float32(100.1))!r} Y[0,0])))")
-    assert run(model, spec)["result"] == R.RESULT_SAT
+    limit = float(np.float32(100.1))
+    return model, write(tmp_path / "p.vnnlib", f"(assert (> (* Y[0,0] Y[0,0]) (* {limit!r} Y[0,0])))")
+
+
+def test_what_a_run_in_32_bits_violates_is_violated(limited):
+    assert run(*limited)["result"] == R.RESULT_SAT
+
+
+def test_what_a_run_in_32_bits_violates_is_not_proved(limited, blind):
+    res = run(*limited)
+    assert res["result"] == R.RESULT_UNKNOWN
+    assert [(s["method"], s["outcome"]) for s in res["stages"]] == [("falsify", "UNKNOWN"), ("formula splits", "UNKNOWN")]
+
+
+def test_a_property_that_nothing_refutes_is_not_proved(curved, tmp_path, blind):
+    """Without its "!=", the property holds everywhere, and that is no proof."""
+    spec = write(tmp_path / "p.vnnlib", "(assert (!= (* Y[0,0] Y[0,0]) X[0,0]))")
+    res = run(curved, spec)
+    assert res["result"] == R.RESULT_UNKNOWN
+    assert res["stages"][1]["outcome"] == "UNKNOWN" and "no comparison" in res["stages"][1]["note"]
 
 
 def test_another_network_in_the_place_of_the_graph_is_noticed(curved, tmp_path, monkeypatch):
