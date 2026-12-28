@@ -490,6 +490,7 @@ class Search:
     def __init__(self, model, device="cpu", fast=torch.float32, log=None):
         self.f, self.x = Bounds(ViTNet(model, device, fast)), Bounds(ViTNet(model, device), sure=True)
         self.log, self.parts = log or (lambda *_: None), 0
+        self.closed = None              # a list receives the splits [S, blocks, N, F] of the parts that were proved
 
     def prove(self, lb, ub, G, g, seconds=float("inf"), joint=60, wave=1024, steps=8, tries=64) -> bool:
         """True only when each row is proved by 64-bit bounds with their rounding terms. False means nothing.
@@ -625,6 +626,8 @@ class Search:
             if bool(stuck.any()):
                 if not all(alone(*(z[some] for z in (s, a, b))) for some in stuck.nonzero().flatten().split(64)):
                     return False
+                if self.closed is not None:
+                    self.closed.append(s[stuck].cpu())
                 open_ = tuple(torch.cat([old, z[~stuck]]) for old, z in zip(rest, (s, a, b, v)))
                 self.log("parts", self.parts, "open", len(open_[0]), "closed with lines of their own", int(stuck.sum()))
                 continue
@@ -643,6 +646,8 @@ class Search:
             with torch.no_grad():                             # only the 64-bit bound closes a part
                 for z in done.nonzero().flatten().split(1024):
                     done[z] = value(s[z], a[z], b[z], x, root) > 0
+            if self.closed is not None:
+                self.closed.append(s[done].cpu())
             self.parts += len(s)
             open_ = tuple(torch.cat([old, new[~done]]) for old, new in zip(rest, (s, a, b, v)))
             self.log("parts", self.parts, "open", len(open_[0]))

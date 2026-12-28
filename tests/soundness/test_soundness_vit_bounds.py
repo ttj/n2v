@@ -281,13 +281,66 @@ def test_splits_prove_what_the_root_does_not():
     model, lb, ub, net, row = _question("pgd_2_3_16", 0.02)
     seen = []
     search = vb.Search(model, log=lambda *a: seen.append(a))
-    value, _ = _attacked(net, row, lb, ub)
+    value, x_worst = _attacked(net, row, lb, ub)
     search.prove(lb, ub, row[None].numpy(), [value], seconds=0, joint=5)
     root = value + max(a[1] for a in seen if a[0] != "parts")
     assert value > root
     g = root + 0.03 * (value - root)
+    search.closed = []
     assert search.prove(lb, ub, row[None].numpy(), [g], seconds=60, joint=5, wave=32, steps=8, tries=8)
     assert search.parts > 0 and value > g
+    _is_a_partition(torch.cat(search.closed).flatten(1).double())
+    # every sampled point, and the attacked one, lies in a part that was proved
+    x = torch.cat([_points(lb, ub, 200), x_worst[None]])
+    y, seen = net.forward(x)
+    h = torch.stack([v["h"] for v in seen], 1).flatten(1)
+    closed = torch.cat(search.closed).flatten(1).double()
+    assert (y @ row > g).all()
+    assert torch.stack([((h * part) >= 0).all(1) for part in closed]).any(0).all()
+
+
+def _is_a_partition(closed):
+    """Any two parts have opposite signs at a ReLU and the shares 2^-splits add up to one: nothing is left out."""
+    opposite = (closed.clamp_min(0) @ (-closed).clamp_min(0).T)
+    apart = (opposite + opposite.T) > 0
+    assert (apart | torch.eye(len(closed), dtype=torch.bool)).all()
+    assert (0.5 ** closed.abs().sum(1)).sum() == 1
+
+
+def test_parts_that_are_left_out_are_noticed():
+    parts = torch.tensor([[1.0, 0, 0], [-1, 1, 0], [-1, -1, 0]])
+    _is_a_partition(parts)
+    for wrong in (parts[:2], torch.cat([parts, parts[:1]]), parts * torch.tensor([1.0, 0, 1])):
+        with pytest.raises(AssertionError):
+            _is_a_partition(wrong)
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_open_parts_are_never_dropped(monkeypatch, stuck):
+    """The search says proved only after it closed a partition of the box, also when parts get lines of their own."""
+    model, lb, ub, net, row = _question("pgd_2_3_16", 0.02)
+    search, true_outputs, calls = vb.Search(model), vb.Bounds.outputs, []
+
+    def outputs(self, st, G, P):
+        """The first four 64-bit passes over parts refuse every second part. With `stuck` no ReLU helps after them."""
+        low = true_outputs(self, st, G, P)
+        if st.cut is not None and self.sure:
+            calls.append(low.shape[1])
+            low = torch.full_like(low, 1e9)
+            if len(calls) <= 4:
+                low[:, ::2] = -1e9
+        elif st.cut is not None:
+            low = low * 0 + 1e9
+            if stuck and len(calls) >= 4 and self.watch is not None:
+                self.watch = {i: R * 0 for i, R in self.watch.items()}
+        elif st.cut is None:
+            low = low - 1e9
+        return low
+    monkeypatch.setattr(vb.Bounds, "outputs", outputs)
+    search.closed = []
+    assert search.prove(lb, ub, row[None].numpy(), [0.0], seconds=60, joint=0, wave=8, steps=1, tries=4)
+    assert len(calls) > 4
+    _is_a_partition(torch.cat(search.closed).flatten(1).double())
 
 
 def test_every_row_counts():
