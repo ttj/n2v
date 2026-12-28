@@ -15,6 +15,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 from n2v.nn import conv_bounds as cb
 from n2v.nn import split_search as sp
+from n2v.sets import HalfSpace
 
 F64 = torch.float64
 SHAPE, OUT = (2, 10, 10), 4
@@ -144,6 +145,33 @@ def test_a_network_with_other_outputs_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(cb.ConvNet, "forward", lambda self, x: {k: v + 1e-2 for k, v in forward(self, x).items()})
     with pytest.raises(NotImplementedError, match="other outputs"):
         cb.load_conv_onnx(path)
+
+
+def _pooled(nodes, weights):
+    """The second half becomes: no padding, average pooling 4 -> 2, then the linear layers."""
+    k = [n.op_type for n in nodes].index("Flatten")
+    weights["none"] = np.zeros(8, dtype=np.int64)
+    del nodes[k - 8:k]
+    nodes[k - 8].input[0] = "p"
+    nodes.insert(k - 8, helper.make_node("AveragePool", ["q"], ["p"], kernel_shape=[2, 2], strides=[2, 2]))
+    nodes.insert(k - 8, helper.make_node("Pad", ["s2", "none"], ["q"]))
+
+
+def _padded(nodes, weights):
+    _pooled(nodes, weights)
+    weights["none"][2] = 1
+
+
+def test_average_pooling(tmp_path):
+    """Pooling is a convolution, and padding by nothing is no layer. The loader compares both with the file."""
+    net = _net(tmp_path, 1, change=_pooled)
+    assert [op.kind for op in net.ops].count("conv") == 7
+    lb, ub = _box(1, 0.1)
+    st, x = cb.Search(net).layers(lb, ub, 3), _points(lb, ub, 300)
+    for k, v in net.forward(x).items():
+        assert (v >= st.lo[k] - 1e-13).all() and (v <= st.up[k] + 1e-13).all(), k
+    with pytest.raises(NotImplementedError):
+        _net(tmp_path, 2, change=_padded)
 
 
 def test_the_transposed_maps(tmp_path):
@@ -363,6 +391,48 @@ def test_every_row_counts(tmp_path):
         assert not cb.Search(net).prove(lb, ub, G, g, seconds=2, **HOW)
 
 
+def test_rows_of_one_case_count_together(tmp_path):
+    """The outputs reach y0 <= t and also y0 >= t + 0.1, but not both at once. As two cases both have to be empty."""
+    net, lb, ub, row, value, _ = _question(tmp_path, 1, 0.05)
+    top = -_attacked(net, len(net.shapes) - 1, -row, lb, ub)[0]
+    t = (value + top) / 2
+    G, g = torch.stack([row, -row]), [t, -t - 0.1]
+    assert top - value > 0.3
+    assert cb.Search(net).prove(lb, ub, G, g, cases=[7, 7], seconds=20, **HOW)
+    assert not cb.Search(net).prove(lb, ub, G, g, seconds=1, **HOW)
+    assert not cb.Search(net).prove(lb, ub, torch.cat([G, G[:1]]), [*g, t], cases=[0, 0, 1], seconds=1, **HOW)
+    for wrong in ([0], [0, 0, 0]):
+        with pytest.raises(ValueError):
+            cb.Search(net).prove(lb, ub, G, g, cases=wrong)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_a_case_that_is_reached_is_never_proved(tmp_path, seed):
+    """All rows of the case hold at one sampled point by a hair."""
+    net, (lb, ub) = _net(tmp_path, seed), _box(seed, 0.05)
+    y = net.forward(_points(lb, ub, 3))[len(net.shapes) - 1][1]
+    G = torch.randn(5, OUT, dtype=F64, generator=torch.Generator().manual_seed(seed))
+    g = G @ y + 1e-9
+    assert not cb.Search(net).prove(lb, ub, G, g, cases=[0] * 5, seconds=3, **HOW)
+    more = torch.cat([G, G[:1]]), [*g, -100]
+    assert not cb.Search(net).prove(lb, ub, *more, cases=[0] * 5 + [1], seconds=3, **HOW)
+
+
+def test_the_rows_of_a_property():
+    """A case per choice of one half-space from each group. Too many choices leave whole groups out."""
+    def half(*rows):
+        return HalfSpace(np.array(rows, dtype=float), np.arange(len(rows), dtype=float).reshape(-1, 1))
+    a, b, c = half([1, 0], [2, 0]), half([0, 1]), half([0, 3])
+    G, g, cases = cb.property_rows([a, b])                       # one group: an OR
+    assert cases.tolist() == [0, 0, 1] and G.tolist() == [[1, 0], [2, 0], [0, 1]] and g.tolist() == [0, 1, 0]
+    prop = [{"Hg": [b, c]}, {"Hg": [a]}]                         # an AND of two groups
+    G, g, cases = cb.property_rows(prop)
+    assert cases.tolist() == [0, 0, 0, 1, 1, 1]
+    assert G.tolist() == [[1, 0], [2, 0], [0, 1], [1, 0], [2, 0], [0, 3]]
+    G, g, cases = cb.property_rows([{"Hg": [b, c]}, {"Hg": [b, c, b]}], most=5)
+    assert G.tolist() == [[0, 1], [0, 3]] and cases.tolist() == [0, 1]
+
+
 def test_only_the_sure_bound_decides(tmp_path, monkeypatch):
     """A search that believes everything proved proves nothing: the 64-bit bounds close rows and parts."""
     net, lb, ub, row, value, _ = _question(tmp_path)
@@ -410,7 +480,8 @@ def test_open_parts_are_never_dropped(stuck):
             done = stuck and self.calls >= 6
             return torch.full((len(r),), -1.0), torch.where(s == 0, 0.0 if done else 1.0, 0.0)
     problem = Problem()
-    assert sp.split_search(problem, torch.arange(3), torch.zeros(3, 12), float("inf"), wave=4, steps=1, tries=3)
+    zero = torch.zeros(3, 12)
+    assert sp.split_search(problem, torch.arange(3), zero, zero, float("inf"), wave=4, steps=1, tries=3)
     rows, signs = (torch.cat(z) for z in zip(*problem.closed))
     assert problem.calls > 6 and len(rows) > 6
     for k in range(3):
@@ -429,4 +500,4 @@ def test_a_stuck_part_that_stays_open_is_no_proof():
 
         def gains(self, r, s, a, b):
             return torch.full((len(r),), -1.0), torch.zeros(s.shape)
-    assert not sp.split_search(Problem(), torch.arange(3), torch.zeros(3, 4), float("inf"))
+    assert not sp.split_search(Problem(), torch.arange(3), torch.zeros(3, 4), torch.zeros(3, 4), float("inf"))

@@ -382,44 +382,64 @@ def _open(lo, up):
 
 
 class Search(Parts):
-    """Proofs that every output y over a box has G y > g in all rows. ``net`` comes from ``load_conv_onnx``."""
+    """Proofs for the outputs y of a network over a box. ``net`` comes from ``load_conv_onnx``."""
 
     def __init__(self, net, device="cpu", log=None):
         self.net, self.log = net.to(device, torch.float64), log or (lambda *_: None)
 
-    def prove(self, lb, ub, G, g, seconds=float("inf"), steps=20, **how) -> bool:
-        """True only when each row is proved by 64-bit bounds with their rounding terms. False means nothing.
+    def prove(self, lb, ub, G, g, cases=None, seconds=float("inf"), steps=20, **how) -> bool:
+        """True only when 64-bit bounds with their rounding terms prove G y > g for the rows of G. False means nothing.
 
-        ``seconds`` limits the search, ``steps`` is the number of ascent steps for the bounds of the layers,
-        ``how`` goes to ``split_search``.
+        Every row has to hold. With ``cases``, a number for each row, one row of each case has to hold: the rows of
+        a case with G y <= g are then an unsafe set that the outputs do not reach. ``seconds`` limits the search,
+        ``steps`` is the number of ascent steps for the bounds of the layers, ``how`` goes to ``split_search``.
         """
         end, net, self.parts = time.monotonic() + seconds, self.net, 0
         real = dict(dtype=torch.float64, device=net.device)
         G, g = (torch.tensor(np.asarray(a, dtype=np.float64), **real) for a in (G, g))
-        G, self.g = G.reshape(-1, *net.shapes[-1]), g.reshape(-1)
+        G, g = G.reshape(-1, *net.shapes[-1]), g.reshape(-1)
+        cases = np.arange(len(g)) if cases is None else np.asarray(cases)
+        members = [np.flatnonzero(cases == k) for k in np.unique(cases)]
+        if len(G) != len(g) or len(cases) != len(g) or not len(g):
+            raise ValueError("the rows, their thresholds and their cases do not match")
+        self.member = torch.zeros(len(members), len(g), **real)     # which rows count together
+        for k, rows in enumerate(members):
+            self.member[k, torch.as_tensor(rows, device=net.device)] = 1
         with torch.no_grad():
             self.bounds = self.layers(lb, ub, steps)
-            self.goal = self.bounds.functions(len(net.shapes) - 1, G)
+            goal = self.bounds.functions(len(net.shapes) - 1, G)
+            self.goal = Rows(goal.X, goal.R, goal.c - g, goal.e, goal.size + g.abs())
         self.root = self.bounds.small
         self.quick, self.goal32 = self.root.to(torch.float32), self.goal.each(lambda z: z.float())
         self.log("open ReLUs", [j - i for i, j in self.root.spans])
-        rows, first = torch.arange(len(self.g), device=net.device), _slopes(self.quick, len(self.g))
-        none = torch.zeros_like(first, dtype=torch.int8)
+        rows, first = torch.arange(len(members), device=net.device), _slopes(self.quick, len(members))
+        zero, none = torch.zeros_like(first), torch.zeros_like(first, dtype=torch.int8)
+        if len(members) < len(g):                                   # the shares of the rows in each case
+            first = torch.cat([first, self.member.float()], 1)
         with torch.no_grad():
-            self.log("plain slopes", "worst", float(self.value(rows, none, first, torch.zeros_like(first)).min()))
-        a, b, v = improve(lambda *z: self.value(rows, *z), none, first, torch.zeros_like(first), 40)
+            self.log("plain slopes", "worst", float(self.value(rows, none, first, zero).min()))
+        a, b, v = improve(lambda *z: self.value(rows, *z), none, first, zero, 40)
         done = self.proved(rows, none, a, b, v)
         self.keep(rows[done], none[done])
         self.log("open rows", int((~done).sum()), "worst", float(v.min()))
-        return split_search(self, rows[~done], a[~done], end, log=self.log, **how)
+        return split_search(self, rows[~done], a[~done], b[~done], end, log=self.log, **how)
+
+    def _goal(self, goal, cases, a) -> Rows:
+        """The function that shows that one row of its case holds, for each part: a mean of the rows, with weights
+        from the last columns of ``a``. Where it is positive, one of the rows is."""
+        if len(self.member) == len(goal.c):
+            return goal.each(lambda z: z[self.member.argmax(1)[cases]])
+        w = a[:, -len(goal.c):] * self.member[cases].to(a.dtype)
+        w = w / w.sum(1, keepdim=True).clamp_min(1e-6)
+        X, R, c, e, size = w @ goal.X, w @ goal.R, w @ goal.c, w @ goal.e, w @ goal.size
+        return Rows(X, R, c, e + 8 * (len(goal.c) + 200) * _HALF * size, 1.01 * size)
 
     def value(self, rows, s, a, b, watch=None):
-        goal = self.goal32.each(lambda z: z[rows])
-        return self.quick.parts(s).low(goal, a, b, watch=watch) - self.g[rows].float()
+        return self.quick.parts(s).low(self._goal(self.goal32, rows, a), a, b, watch=watch)
 
     def sure(self, rows, s, a, b):
         a, b = a.detach().double().clamp(0, 1), b.detach().double().clamp_min(0)
-        return self.root.parts(s).low(self.goal.each(lambda z: z[rows]), a, b, sure=True) - self.g[rows]
+        return self.root.parts(s).low(self._goal(self.goal, rows, a), a, b, sure=True)
 
     def gains(self, rows, s, a, b):
         watch, part = [], self.quick.parts(s)
@@ -457,6 +477,24 @@ class Search(Parts):
             i, j = at[z[below]], at[z[~below] - len(at)]
             lo[i], up[j] = torch.fmax(lo[i], low[below]), torch.fmin(up[j], -low[~below])     # a NaN changes nothing
         bounds.settle(op, rows, at)
+
+
+def property_rows(prop, most=1000):
+    """The unsafe set of a property as (G, g, cases) for ``Search.prove``.
+
+    The set is an AND of groups, and a group is an OR of half-spaces with one or more rows. A case takes one
+    half-space of each group, and the set is empty when no case is reached. With more than ``most`` cases the
+    larger groups are left out, which makes the set larger.
+    """
+    from n2v.specs import unsafe_groups
+    choices = [()]
+    for group in sorted(unsafe_groups(prop), key=len):
+        if len(choices) > 1 and len(choices) * len(group) > most:
+            break
+        choices = [(*c, h) for c in choices for h in group]
+    G = [np.vstack([np.atleast_2d(h.G) for h in c]) for c in choices]
+    g = [np.concatenate([np.asarray(h.g).reshape(-1) for h in c]) for c in choices]
+    return np.vstack(G), np.concatenate(g), np.repeat(np.arange(len(G)), [len(x) for x in G])
 
 
 def _slopes(small, rows):

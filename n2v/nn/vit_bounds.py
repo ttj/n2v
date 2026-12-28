@@ -549,7 +549,7 @@ class Search:
         """One row, with ReLUs split into h >= 0 and h <= 0 until the 64-bit bounds prove every part."""
         problem = _Row(self, root, fast, G, g, P)
         rows = torch.zeros(1, dtype=torch.long, device=G.device)
-        proved = split_search(problem, rows, problem.slopes, end, log=self.log, **how)
+        proved = split_search(problem, rows, problem.slopes, torch.zeros_like(problem.slopes), end, log=self.log, **how)
         self.parts += problem.parts
         return proved
 

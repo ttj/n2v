@@ -836,17 +836,25 @@ def _open_pairs(prove, pairs, input_type):
 
 def _split_stage(onnx_path, pairs, input_type, options):
     """The proof attempt with bounds and splits of the ReLUs, on the network as the file holds it."""
-    from n2v.nn.conv_bounds import Search, load_conv_onnx
+    from n2v.nn.conv_bounds import Search, load_conv_onnx, property_rows
     began = time.time()
     try:
         search = _on_a_card(Search, load_conv_onnx(onnx_path))
     except NotImplementedError as e:
         logger.warning("the bounds with splits do not cover this network: %s", e)
         return _stage("split", "unsupported", began, str(e))
-    open_regions = _open_pairs(functools.partial(search.prove, **options), pairs, input_type)
-    if pairs and not open_regions:
-        return _stage("split", "UNSAT", began, f"every region proved ({len(pairs)})")
-    return _stage("split", "UNKNOWN", began, f"{open_regions} of {len(pairs)} regions not proved")
+    for index, pair in enumerate(pairs):
+        try:
+            proved = search.prove(*_proof_box(pair["lb"], pair["ub"], input_type),
+                                  *property_rows(pair["prop"]), **options)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("the proof stopped with an error: %s", e)
+            return _stage("split", "error", began, f"{type(e).__name__}: {e}")
+        if not proved:
+            return _stage("split", "UNKNOWN", began, f"region {index} of {len(pairs)} not proved")
+    if not pairs:
+        return _stage("split", "UNKNOWN", began, "the property has no region")
+    return _stage("split", "UNSAT", began, f"every region proved ({len(pairs)})")
 
 
 def verify_vit_instance(onnx_path, prop, input_shape, category, t0,

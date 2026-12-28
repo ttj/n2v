@@ -7,7 +7,7 @@ import torch
 
 
 def improve(value, s, a, b, steps, stop=1e-3, common=(), clamp=lambda: None):
-    """Adam ascent on the slopes ``a`` in [0, 1] and the multipliers ``b`` >= 0 of each part, and on ``common``
+    """Adam ascent on the numbers ``a`` in [0, 1] and the multipliers ``b`` >= 0 of each part, and on ``common``
     numbers of all parts, which ``clamp()`` puts back into their ranges. ``value(s, a, b)`` gives the margins.
     Returns the best a, b and margin of each part."""
     on, steps = (s != 0).to(a.dtype), steps if a.shape[1] else 0
@@ -32,7 +32,8 @@ def improve(value, s, a, b, steps, stop=1e-3, common=(), clamp=lambda: None):
 
 class Parts:
     """What ``split_search`` asks about the parts of a box. A part has a row of the property, the signs s [U] of
-    its splits (1 for h >= 0, -1 for h <= 0, 0 without a split), slopes a [U] in [0, 1] and multipliers b [U] >= 0."""
+    its splits (1 for h >= 0, -1 for h <= 0, 0 without a split), numbers a in [0, 1], first of all the slopes of the
+    ReLUs, and multipliers b [U] >= 0 of the splits."""
 
     fast_rows, sure_rows = 4096, 1024           # the most parts of one pass
     parts, closed = 0, None                     # how many the splits made; a list receives the proved ones
@@ -70,16 +71,15 @@ class Parts:
             self.closed.append((rows.cpu(), s.cpu()))
 
 
-def split_search(problem: Parts, rows, a, end, wave=256, steps=8, tries=64, log=lambda *_: None):
+def split_search(problem: Parts, rows, a, b, end, wave=256, steps=8, tries=64, log=lambda *_: None):
     """Close every one of ``rows`` by parts with ReLUs h >= 0 and h <= 0. True only when no part stays open.
 
-    ``a`` [R, U] holds the first slopes of the rows, ``end`` is the time to stop. A round takes up to ``wave``
+    ``a`` and ``b`` hold the first numbers of the rows, ``end`` is the time to stop. A round takes up to ``wave``
     parts, tries the ``tries`` most promising ReLUs of each, and gives the new parts ``steps`` ascent steps.
     """
     dev, never = a.device, -float("inf")
     signs = torch.tensor([1, -1], device=dev, dtype=torch.int8)
-    open_ = (rows, torch.zeros_like(a, dtype=torch.int8), a, torch.zeros_like(a),
-             a.new_full((len(a),), never))
+    open_ = (rows, torch.zeros_like(b, dtype=torch.int8), a, b, a.new_full((len(a),), never))
     turn = 0
     while len(open_[0]):
         if time.monotonic() > end:
