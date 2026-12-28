@@ -236,11 +236,84 @@ def test_the_rows_are_the_network(tmp_path, seed, radius):
     G = torch.randn(5, OUT, dtype=F64)
     (h, r), small, goal = _signs_at(net, st, x), st.small, st.functions(out, G)
     assert h.shape[1] == small.lo.shape[1] > 3
-    for rows, want in ((small.open, h), (goal, net.forward(x)[out] @ G.T)):
-        X, R = x.flatten(1) @ rows.X.T, r @ rows.R.T
+    assert [len(rows.c) for rows in small.open] == [j - i for i, j in small.spans]
+    layers = [(rows, h[:, i:j]) for rows, (i, j) in zip(small.open, small.spans)]
+    for rows, want in layers + [(goal, net.forward(x)[out] @ G.T)]:
+        X, R = x.flatten(1) @ rows.X.T, r[:, :rows.R.shape[1]] @ rows.R.T
         assert (X + R + rows.c - want).abs().max() < 1e-12
         assert ((X.abs() + R.abs() + rows.c.abs()) <= rows.size * 1.01 + 1e-12).all()
         assert (rows.e > 0).all() and (rows.e < 1e-7).all()
+
+
+def _local(nodes, weights):
+    """The last layers become one convolution, so that an output reads a window only."""
+    k = [n.op_type for n in nodes].index("Flatten")
+    del nodes[k:]
+    nodes.append(helper.make_node("Flatten", ["s2"], ["y"], axis=1))
+
+
+def test_only_what_the_property_reads(tmp_path):
+    """The outputs of a window read some ReLUs only. The others get no number, and reading them proves nothing."""
+    net, (lb, ub) = _net(tmp_path, 1, change=_local), _box(1, 0.2)
+    out = len(net.shapes) - 1
+    G = torch.zeros(2, *net.shapes[out], dtype=F64)
+    G[0, 0], G[1, 0] = 1, -1
+    need, x = net.reach(G), _points(lb, ub, 300)
+    v = net.forward(x[:1].requires_grad_(True))
+    for z in v.values():
+        z.requires_grad and z.retain_grad()
+    v[out][0, 0].backward()
+    x = x.detach()
+    for k, z in v.items():
+        assert z.grad is None or (k in need and not (z.grad.ne(0) & ~need[k]).any()), k
+    relus = [op.out for op in net.ops if op.kind == "relu"]
+    assert relus[-1] not in need                                    # nothing reads the last ones
+    assert 0 < need[relus[-2]].sum() < need[relus[-2]].numel()
+    st, full = cb.Search(net).layers(lb, ub, 3, G), cb.Search(net).layers(lb, ub, 3)
+    assert st.small.lo.shape[1] < full.small.lo.shape[1]
+    for k, z in net.forward(x).items():
+        assert (z >= st.lo[k] - 1e-13).all() and (z <= st.up[k] + 1e-13).all(), k
+    low = st.small.low(st.functions(out, G), sure=True)
+    assert torch.allclose(low, full.small.low(full.functions(out, G), sure=True), atol=1e-9)
+    assert (net.forward(x)[out] @ G.T >= low).all() and low.isfinite().all()
+    other = torch.eye(net.shapes[out][0], dtype=F64)
+    low = st.small.low(st.functions(out, other), sure=True)
+    assert (net.forward(x)[out] >= low).all() and (low == -float("inf")).any() and low.isfinite().any()
+
+
+@pytest.mark.parametrize("sure", [True, False])
+def test_the_part_that_some_rows_read(tmp_path, sure):
+    """Without the columns that no row reads the bounds stay the same, for any slopes."""
+    net, (lb, ub) = _net(tmp_path, 1), _box(1, 0.3)
+    st = cb.Search(net).layers(lb, ub, 3)
+    op = [op for op in net.ops if op.kind == "relu"][1]
+    before = cb.Bounds(net, lb, ub)
+    for o in net.ops[:net.ops.index(op)]:
+        before.push(o) if o.kind != "relu" else (
+            cb.Search(net)._tighten(before, o, 3), before.push(o))
+    small, x = before.small, op.inputs[0]
+    rows = before.rows(x, torch.tensor([0, 1, 4]))                  # entries at the upper edge of the image
+    near, less = small.around(rows)
+    assert 0 < near.lo.shape[1] < small.lo.shape[1] and len(near.lb) < len(small.lb)
+    assert (near.low(less, sure=sure) - small.low(rows, sure=sure)).abs().max() < 1e-9
+    values = net.forward(_points(lb, ub, 400))[x].flatten(1)[:, [0, 1, 4]]
+    for seed in range(3):
+        a = torch.rand(3, near.lo.shape[1], dtype=F64, generator=torch.Generator().manual_seed(seed))
+        assert (values >= near.low(less, a, sure=True)).all()
+    G = torch.randn(4, OUT, dtype=F64)
+    goal = st.functions(len(net.shapes) - 1, G)
+    near, less = st.small.around(goal)
+    assert (near.low(less, sure=sure) - st.small.low(goal, sure=sure)).abs().max() < 1e-9
+
+
+def test_neighbors_come_together():
+    """Every place once, and the first ones from one corner of the image."""
+    at = torch.randperm(4 * 20 * 30)[:1500].sort().values
+    order = cb._near(at, (4, 20, 30), 100)
+    assert order.sort().values.equal(at)
+    y, x = order[:80] // 30 % 20, order[:80] % 30
+    assert y.max() < 8 and x.max() < 12
+    assert cb._near(at[:50], (4, 20, 30), 100).equal(at[:50])
 
 
 @pytest.mark.parametrize("numbers", ["plain", "random", "zero", "one"])
@@ -328,7 +401,7 @@ def test_sure_bounds_are_below_the_exact_values(tmp_path):
 
 # ---- proofs ----
 
-HOW = dict(steps=5, wave=16, tries=8)
+HOW = dict(fit=5, steps=4, wave=16, tries=8)
 
 
 def _question(tmp_path, seed=2, radius=0.1):
@@ -343,7 +416,7 @@ def _question(tmp_path, seed=2, radius=0.1):
 def _root(net, lb, ub, row, value):
     """The bound of the root, from the log of a search without time for splits."""
     seen = []
-    cb.Search(net, log=lambda *a: seen.append(a)).prove(lb, ub, row[None], [value], seconds=0, steps=5)
+    cb.Search(net, log=lambda *a: seen.append(a)).prove(lb, ub, row[None], [value], seconds=0, fit=5)
     return value + [a for a in seen if a[0] == "open rows"][0][3]
 
 

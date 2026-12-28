@@ -15,7 +15,7 @@ Precision
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -85,6 +85,20 @@ class ConvNet:
             else:
                 v[op.out] = a.flatten(1)
         return v
+
+    def reach(self, G) -> Dict[int, torch.Tensor]:
+        """Which entries of each value G y can depend on. ``G`` [S, *output]."""
+        need = {len(self.shapes) - 1: (G != 0).any(0, keepdim=True)}
+        for op in reversed(self.ops):
+            z = need.get(op.out)
+            if z is None:
+                continue
+            if op.W is not None:                                    # counts, so nothing cancels or gets too small
+                z = self.back(replace(op, W=(op.W != 0).to(self.dtype)), z.to(self.dtype)) > 0
+            for x in op.inputs:
+                back = z.reshape(1, *self.shapes[x])
+                need[x] = need[x] | back if x in need else back
+        return need
 
 
 def load_conv_onnx(path) -> ConvNet:
@@ -205,10 +219,9 @@ class Rows:
                     *(torch.cat([z, z]) for z in (self.e, self.size)))
 
     @staticmethod
-    def join(parts, U) -> Rows:
-        """The rows of all ``parts``, with ``U`` columns for the ReLUs."""
-        X, R, c, e, size = zip(*((p.X, F.pad(p.R, (0, U - p.R.shape[1])), p.c, p.e, p.size) for p in parts))
-        return Rows(*map(torch.cat, (X, R, c, e, size)))
+    def join(parts) -> Rows:
+        """The rows of all ``parts``."""
+        return Rows(*map(torch.cat, zip(*((p.X, p.R, p.c, p.e, p.size) for p in parts))))
 
 
 @dataclass
@@ -216,7 +229,7 @@ class Small:
     """The network as far as the box leaves it open: the inputs of the open ReLUs as rows, and their bounds."""
     lb: torch.Tensor                            # [N]
     ub: torch.Tensor
-    open: Rows                                  # [U]
+    open: List[Rows]                            # for each layer, with a column for each open ReLU before it
     spans: List[Tuple[int, int]]                # the numbers of the open ReLUs of each layer
     lo: torch.Tensor                            # [1, U], or [S, U] for rows that have a part each
     up: torch.Tensor
@@ -224,13 +237,32 @@ class Small:
 
     def to(self, dtype) -> Small:
         lb, ub, lo, up = (z.to(dtype) for z in (self.lb, self.ub, self.lo, self.up))
-        return Small(lb, ub, self.open.each(lambda z: z.to(dtype)), self.spans, lo, up)
+        return Small(lb, ub, [rows.each(lambda z: z.to(dtype)) for rows in self.open], self.spans, lo, up)
 
     def parts(self, split) -> Small:
         """The same box for rows that have a part each. An empty part may get any bound."""
         lo = torch.where(split > 0, self.lo.clamp_min(0), self.lo)
         up = torch.where(split < 0, self.up.clamp_max(0), self.up)
         return Small(self.lb, self.ub, self.open, self.spans, lo, torch.maximum(lo, up), split.to(lo.dtype))
+
+    def around(self, rows: Rows):
+        """What ``rows`` depend on: the same bounds, and the rows, without the columns that are zero for all of
+        them. In the first layers of a network these are most columns."""
+        use = [rows.R[:, i:j].ne(0).any(0) for i, j in self.spans]
+        X = rows.X.ne(0).any(0)
+        for k in reversed(range(len(use))):
+            layer = self.open[k]
+            for m in range(k):
+                i, j = self.spans[m]
+                use[m] |= layer.R[:, i:j][use[k]].ne(0).any(0)
+            X |= layer.X[use[k]].ne(0).any(0)
+        use, X = [u.nonzero().flatten() for u in use], X.nonzero().flatten()
+        R = torch.cat([u + i for u, (i, _) in zip(use, self.spans)]) if use else X[:0]
+        ends = np.cumsum([0] + [len(u) for u in use]).tolist()
+        layers = [Rows(z.X[u][:, X], z.R[u][:, R[:n]], z.c[u], z.e[u], z.size[u])
+                  for z, u, n in zip(self.open, use, ends)]
+        small = Small(self.lb[X], self.ub[X], layers, list(zip(ends, ends[1:])), self.lo[:, R], self.up[:, R])
+        return small, Rows(rows.X[:, X], rows.R[:, R], rows.c, rows.e, rows.size)
 
     def low(self, rows: Rows, slopes=None, beta=None, sure=False, watch=None):
         """Lower bounds [S] of ``rows`` over the box. With ``sure`` they hold in spite of the rounding.
@@ -240,17 +272,17 @@ class Small:
         """
         if sure and rows.X.dtype != torch.float64:
             raise ValueError("a sure bound needs 64-bit numbers")
-        open_, c, width = self.open, rows.c, rows.R.shape[1]
+        X, c, width = rows.X, rows.c, rows.R.shape[1]
         K = 8 * (len(self.lb) + width + 200) * _HALF
         m = torch.maximum(self.lo.abs(), self.up.abs())
         err = rows.e + K * rows.size if sure else None
-        done = []                               # the coefficients of the ReLU inputs, from the last layer on
-        for i, j in reversed(self.spans):
+        done = []                               # the layers so far, from the last on, and their coefficients
+        for (i, j), layer in zip(reversed(self.spans), reversed(self.open)):
             if i >= width or i == j:
                 continue
             r = rows.R[:, i:j]
-            for (k, n), g in done:
-                r = r + g @ open_.R[k:n, i:j]
+            for later, g in done:
+                r = r + g @ later.R[:, i:j]
             low, s, t = relu_lines(self.lo[:, i:j], self.up[:, i:j], None if slopes is None else slopes[:, i:j])
             pos, neg = r.clamp_min(0), r.clamp_max(0)
             g, c = pos * low + neg * s, c + (neg * t).sum(1)
@@ -258,16 +290,14 @@ class Small:
                 g = g - beta[:, i:j] * self.split[:, i:j]
             if sure:
                 err = err + K * ((r.abs() * m[:, i:j]).sum(1) + (neg.abs() * t).sum(1))
-                err = err + g.abs() @ (open_.e + K * open_.size)[i:j]
+                err = err + g.abs() @ (layer.e + K * layer.size)
                 if beta is not None:
                     err = err + K * (beta[:, i:j] * m[:, i:j]).sum(1)
             if watch is not None:
                 watch.append(r)
-            done.append(((i, j), g))
-        X = rows.X
-        if done:
-            g = torch.cat([g for _, g in reversed(done)], 1)
-            X, c = X + g @ open_.X[:width], c + g @ open_.c[:width]
+            done.append((layer, g))
+        for layer, g in done:
+            X, c = X + g @ layer.X, c + g @ layer.c
         total = c + X.clamp_min(0) @ self.lb + X.clamp_max(0) @ self.ub
         if not sure:
             return total
@@ -280,15 +310,14 @@ class Bounds:
 
     ``lo``, ``up`` and ``size`` hold interval bounds per value, and what bounds the absolute values that it is
     computed from. ``on`` is 1 for the ReLUs with an input >= 0, and ``read`` holds the places of the open ones.
+    ``unread`` is 1 for open ReLUs without a number. A function that needs one of them gets an infinite error.
     """
 
     def __init__(self, net: ConvNet, lb, ub, memory=2 ** 30):
         self.net = net
         self.lo, self.up, self.size = {0: lb}, {0: ub}, {0: torch.maximum(lb.abs(), ub.abs())}
-        self.on, self.read, self.span = {}, {}, {}
-        none = lb.new_zeros(0)
-        self.small = Small(lb.flatten(), ub.flatten(), Rows(lb.new_zeros(0, lb.numel()), lb.new_zeros(0, 0),
-                                                            none, none, none), [], none[None], none[None])
+        self.on, self.read, self.unread, self.span = {}, {}, {}, {}
+        self.small = Small(lb.flatten(), ub.flatten(), [], [], lb.new_zeros(1, 0), lb.new_zeros(1, 0))
         entries = max(int(np.prod(s)) for s in net.shapes)
         fans = max(max(op.W[0].numel(), op.W[:, 0].numel()) for op in net.ops if op.W is not None)
         self.K = 8 * (entries + fans + len(net.ops) + 200) * _HALF
@@ -317,13 +346,16 @@ class Bounds:
 
     def rows(self, value, at) -> Rows:
         """The entries ``at`` of a value as functions of the input and the open ReLUs."""
-        shape, small = self.net.shapes[value], self.small
-        pieces = [small.open.each(lambda z: z[:0])]
-        for z in at.split(self.chunk) if len(at) else ():
+        shape, pieces = self.net.shapes[value], []
+        for z in at.split(self.chunk):
             L = torch.zeros(len(z), int(np.prod(shape)), dtype=torch.float64, device=at.device)
             L[torch.arange(len(z), device=at.device), z] = 1
             pieces.append(self.functions(value, L.reshape(-1, *shape)))
-        return Rows.join(pieces, small.lo.shape[1])
+        return Rows.join(pieces)
+
+    def no_rows(self) -> Rows:
+        lo = self.small.lo
+        return Rows(lo.new_zeros(0, len(self.small.lb)), lo.new_zeros(0, lo.shape[1]), *lo.new_zeros(3, 0))
 
     def functions(self, value, L) -> Rows:
         """L y for the value y as functions of the input and the open ReLUs. ``L`` [S, *shape]."""
@@ -353,6 +385,7 @@ class Bounds:
             elif op.kind == "relu":
                 g = g.flatten(1)
                 R[:, slice(*self.span[op.out])] = g[:, self.read[op.out]]
+                err = torch.where(((g != 0) & self.unread[op.out]).any(1), float("inf"), err)
                 hold(x, (g * self.on[op.out]).reshape(-1, *net.shapes[x]))
             elif op.kind == "add":
                 hold(x, g), hold(op.inputs[1], g)
@@ -363,17 +396,26 @@ class Bounds:
         return Rows(X, R, c, 1.01 * err + 1e-100, 1.01 * size)
 
     def settle(self, op, rows, at):
-        """Number the ReLUs of the layer ``op`` whose sign is open. ``rows`` are the inputs at the places ``at``."""
+        """Number the ReLUs ``at`` of the layer ``op``. ``rows`` are their inputs, and the sign of these is open."""
         x, old = op.inputs[0], self.small
         lo, up = self.lo[x].flatten(), self.up[x].flatten()
-        self.on[op.out] = (lo >= 0).to(lo.dtype)
-        left = _open(lo[at], up[at])
-        self.read[op.out], rows = at[left], rows.each(lambda z: z[left])
+        self.on[op.out], self.read[op.out] = (lo >= 0).to(lo.dtype), at
+        self.unread[op.out] = _open(lo, up)
+        self.unread[op.out][at] = False
         U = old.lo.shape[1]
-        self.span[op.out] = U, U + len(rows.c)
-        lo, up = (torch.cat([z, new[None, at[left]]], 1) for z, new in ((old.lo, lo), (old.up, up)))
-        self.small = Small(old.lb, old.ub, Rows.join([old.open, rows], lo.shape[1]),
-                           old.spans + [self.span[op.out]], lo, up)
+        self.span[op.out] = U, U + len(at)
+        lo, up = (torch.cat([z, new[None, at]], 1) for z, new in ((old.lo, lo), (old.up, up)))
+        self.small = Small(old.lb, old.ub, old.open + [rows], old.spans + [self.span[op.out]], lo, up)
+
+
+def _near(at, shape, n):
+    """The places ``at`` of a value in an order in which ``n`` neighbors share a small window of the image."""
+    if len(shape) != 3 or len(at) <= n:
+        return at
+    C, H, W = shape
+    side = max(1, round((n * H * W / len(at)) ** 0.5))
+    y, x = at // W % H // side, at % W // side
+    return at[(y * W + x).argsort(stable=True)]
 
 
 def _open(lo, up):
@@ -387,12 +429,12 @@ class Search(Parts):
     def __init__(self, net, device="cpu", log=None):
         self.net, self.log = net.to(device, torch.float64), log or (lambda *_: None)
 
-    def prove(self, lb, ub, G, g, cases=None, seconds=float("inf"), steps=20, **how) -> bool:
+    def prove(self, lb, ub, G, g, cases=None, seconds=float("inf"), fit=20, **how) -> bool:
         """True only when 64-bit bounds with their rounding terms prove G y > g for the rows of G. False means nothing.
 
         Every row has to hold. With ``cases``, a number for each row, one row of each case has to hold: the rows of
         a case with G y <= g are then an unsafe set that the outputs do not reach. ``seconds`` limits the search,
-        ``steps`` is the number of ascent steps for the bounds of the layers, ``how`` goes to ``split_search``.
+        ``fit`` is the number of ascent steps for the bounds of the layers, ``how`` goes to ``split_search``.
         """
         end, net, self.parts = time.monotonic() + seconds, self.net, 0
         real = dict(dtype=torch.float64, device=net.device)
@@ -406,7 +448,7 @@ class Search(Parts):
         for k, rows in enumerate(members):
             self.member[k, torch.as_tensor(rows, device=net.device)] = 1
         with torch.no_grad():
-            self.bounds = self.layers(lb, ub, steps)
+            self.bounds = self.layers(lb, ub, fit, G)
             goal = self.bounds.functions(len(net.shapes) - 1, G)
             self.goal = Rows(goal.X, goal.R, goal.c - g, goal.e, goal.size + g.abs())
         self.root = self.bounds.small
@@ -414,15 +456,23 @@ class Search(Parts):
         self.log("open ReLUs", [j - i for i, j in self.root.spans])
         rows, first = torch.arange(len(members), device=net.device), _slopes(self.quick, len(members))
         zero, none = torch.zeros_like(first), torch.zeros_like(first, dtype=torch.int8)
-        if len(members) < len(g):                                   # the shares of the rows in each case
-            first = torch.cat([first, self.member.float()], 1)
         with torch.no_grad():
+            if len(members) < len(g):                               # the shares of the rows: first the best one alone
+                first = torch.cat([first, self._best_row().float()], 1)
             self.log("plain slopes", "worst", float(self.value(rows, none, first, zero).min()))
         a, b, v = improve(lambda *z: self.value(rows, *z), none, first, zero, 40)
         done = self.proved(rows, none, a, b, v)
         self.keep(rows[done], none[done])
         self.log("open rows", int((~done).sum()), "worst", float(v.min()))
         return split_search(self, rows[~done], a[~done], b[~done], end, log=self.log, **how)
+
+    def _best_row(self):
+        """[cases, rows] 1 for the row of each case with the largest margin."""
+        case, low = self.member.argmax(0), []
+        for z in torch.arange(len(case), device=case.device).split(self.sure_rows):
+            low.append(self.quick.low(self.goal32.each(lambda y: y[z])))
+        low = torch.where(self.member > 0, torch.cat(low), -float("inf"))
+        return F.one_hot(low.argmax(1), len(case))
 
     def _goal(self, goal, cases, a) -> Rows:
         """The function that shows that one row of its case holds, for each part: a mean of the rows, with weights
@@ -447,36 +497,40 @@ class Search(Parts):
         r = torch.cat(watch[::-1], 1) if watch else lo
         return now, torch.where((lo < 0) & (up > 0), -r.abs() * lo * up / (up - lo).clamp_min(1e-20), 0.0)
 
-    def layers(self, lb, ub, steps) -> Bounds:
-        """The bounds of all layers: intervals first, then better ones for the ReLUs that they leave open."""
+    def layers(self, lb, ub, fit, G=None) -> Bounds:
+        """The bounds of all layers: intervals first, then better ones for the ReLUs that they leave open. With ``G``
+        only the ReLUs that G y depends on get better bounds and a number."""
         net = self.net
         lb, ub = (torch.tensor(np.asarray(a, dtype=np.float64), device=net.device).reshape(1, *net.shapes[0])
                   for a in (lb, ub))
-        bounds = Bounds(net, lb, ub)
+        bounds, needed = Bounds(net, lb, ub), None if G is None else net.reach(G)
         for op in net.ops:
-            if op.kind == "relu":
-                self._tighten(bounds, op, steps)
+            if op.kind == "relu" and (needed is None or op.out in needed):
+                self._tighten(bounds, op, fit, needed and needed[op.out])
+            elif op.kind == "relu":
+                bounds.settle(op, bounds.no_rows(), torch.zeros(0, dtype=torch.long, device=net.device))
             bounds.push(op)
         return bounds
 
-    def _tighten(self, bounds, op, steps):
+    def _tighten(self, bounds, op, fit, needed=None):
         """Better bounds for the inputs of the ReLU layer ``op`` whose sign the intervals leave open."""
-        x = op.inputs[0]
+        x, small, kept = op.inputs[0], bounds.small, []
         lo, up = (z[x].reshape(-1) for z in (bounds.lo, bounds.up))
-        at = _open(lo, up).nonzero().flatten()
-        rows = bounds.rows(x, at)
-        both, small = rows.both(), bounds.small
-        quick, both32 = small.to(torch.float32), both.each(lambda z: z.float())
-        for z in torch.arange(len(both.c), device=lo.device).split(self.sure_rows):
-            a = _slopes(quick, len(z))
+        at = _open(lo, up) if needed is None else _open(lo, up) & needed.reshape(-1)
+        at, n = at.nonzero().flatten(), self.sure_rows // 2
+        for z in _near(at, bounds.net.shapes[x], n).split(n):
+            rows = bounds.rows(x, z)
+            near, both = small.around(rows.both())
+            quick, both32 = near.to(torch.float32), both.each(lambda y: y.float())
+            a = _slopes(quick, 2 * len(z))
             with torch.enable_grad():
-                mine = both32.each(lambda y: y[z])
-                a, _, _ = improve(lambda s, a, b: quick.low(mine, a), a, a, torch.zeros_like(a), steps, stop=0.0)
-            low = small.low(both.each(lambda y: y[z]), a.double().clamp(0, 1), sure=True)
-            below = z < len(at)
-            i, j = at[z[below]], at[z[~below] - len(at)]
-            lo[i], up[j] = torch.fmax(lo[i], low[below]), torch.fmin(up[j], -low[~below])     # a NaN changes nothing
-        bounds.settle(op, rows, at)
+                a, _, _ = improve(lambda s, a, b: quick.low(both32, a), a, a, torch.zeros_like(a), fit, stop=0.0)
+            low, high = near.low(both, a.double().clamp(0, 1), sure=True).chunk(2)
+            lo[z], up[z] = torch.fmax(lo[z], low), torch.fmin(up[z], -high)                 # a NaN changes nothing
+            left = _open(lo[z], up[z])
+            kept.append((rows.each(lambda y: y[left]), z[left]))
+        rows, places = zip((bounds.no_rows(), at[:0]), *kept)
+        bounds.settle(op, Rows.join(rows), torch.cat(places))
 
 
 def property_rows(prop, most=1000):
