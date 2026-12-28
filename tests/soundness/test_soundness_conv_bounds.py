@@ -676,7 +676,7 @@ def test_a_network_without_open_relus(tmp_path, kind):
                               [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
                               [numpy_helper.from_array(W, "W")])
     onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 12)], ir_version=7), tmp_path / "n.onnx")
-    lb, ub, G = np.array([3.0, 1.0]), np.array([3.5, 1.2]), np.eye(2)[:1]          # both inputs of the ReLUs are positive
+    lb, ub, G = np.array([3.0, 1.0]), np.array([3.5, 1.2]), np.eye(2)[:1]    # both inputs of the ReLUs are positive
     least = min(float((W @ (W @ x))[0]) for x in np.stack(np.meshgrid(*zip(lb, ub)), -1).reshape(-1, 2))
     net = cb.load_conv_onnx(str(tmp_path / "n.onnx"))
     assert cb.Search(net).prove(lb, ub, G, [least - 1e-6], seconds=20)
