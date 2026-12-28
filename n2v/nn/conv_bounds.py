@@ -33,7 +33,7 @@ from n2v.nn.vit_crown import _require_same_outputs
 @dataclass
 class Op:
     """One layer: value ``out`` from the values ``inputs``. ``size`` holds the absolute values behind b."""
-    kind: str                                   # conv, deconv, linear, scale, pick, view, relu, add
+    kind: str                                   # conv, deconv, linear, scale, pick, view, relu, add, maxpool
     out: int
     inputs: Tuple[int, ...]
     W: Optional[torch.Tensor] = None            # conv [out, in, k, k], deconv [in, out, k, k], linear [out, in],
@@ -43,6 +43,8 @@ class Op:
     stride: Tuple[int, int] = (1, 1)
     pad: Tuple[int, int] = (0, 0)
     at: Optional[torch.Tensor] = None           # pick: entry i of the output is 0 or entry at[i] - 1 of the input
+    kernel: Tuple[int, int] = (1, 1)            # maxpool: the size of its windows
+    exact: bool = False                         # W and b are numbers of the file, not rounded results
 
 
 class ConvNet:
@@ -107,6 +109,8 @@ class ConvNet:
                 v[op.out] = a.clamp_min(0)
             elif op.kind == "add":
                 v[op.out] = a + v[op.inputs[1]]
+            elif op.kind == "maxpool":
+                v[op.out] = F.max_pool2d(a, op.kernel, op.stride)
             else:
                 v[op.out] = self.map(op, a, None)
         return v
@@ -316,7 +320,17 @@ class _Loader:
                 if "output_shape" in at or any(m >= s for m, s in zip(more, stride)):
                     self.refuse("a given output shape is not covered")
             self.set(self.add("conv" if kind == "Conv" else "deconv", [k], (1, channels, *size), W=W, b=b, size=b.abs(),
-                              stride=stride, pad=pad))
+                              stride=stride, pad=pad, exact=True))
+        elif kind == "MaxPool":
+            (stride, pad), size = self.windows(at, full), tuple(at["kernel_shape"])
+            if any(pad) or at.get("ceil_mode", 0) or at.get("storage_order", 0) or len(node.output) != 1:
+                self.refuse("padding, rounding up and positions are not covered")
+            out = ((n - m) // s + 1 for n, m, s in zip(full[2:], size, stride))
+            self.set(self.add("maxpool", [k], (1, full[1], *out), kernel=size, stride=stride))
+        elif kind == "Dropout":
+            if len(node.output) != 1 or (len(inputs) > 2 and inputs[2] and np.any(self.const.get(inputs[2], True))):
+                self.refuse("only covered without training")
+            self.set((k, full))
         elif kind == "AveragePool":
             (stride, pad), size = self.windows(at, full), at["kernel_shape"]
             if any(pad) or at.get("ceil_mode", 0):
@@ -336,7 +350,8 @@ class _Loader:
             b = torch.zeros(len(W), dtype=torch.float64)
             if len(inputs) > 2 and inputs[2]:
                 b = b + self.real(inputs[2]).reshape(-1) * at.get("beta", 1.0)
-            self.set(self.add("linear", [k], (*full[:-1], len(W)), W=W, b=b, size=b.abs()))
+            self.set(self.add("linear", [k], (*full[:-1], len(W)), W=W, b=b, size=b.abs(),
+                              exact=at.get("alpha", 1.0) == 1.0 and at.get("beta", 1.0) == 1.0))
         else:
             self.refuse("not covered")
 
@@ -358,6 +373,7 @@ class _Loader:
         channels = [1, -1, 1, 1] if op.kind == "deconv" else [-1] + [1] * (op.W.dim() - 1)
         op.W = op.W * scale.reshape(channels)
         op.b, op.size = (op.b - mean) * scale + shift, (op.size + mean.abs()) * scale.abs() + shift.abs()
+        op.exact = False
         self.set((k, full))
 
 
@@ -624,6 +640,8 @@ class Search(Parts):
     spare = 1000                                # how many bounds may stay that no open part has
 
     def __init__(self, net, device="cpu", log=None):
+        if any(op.kind == "maxpool" for op in net.ops):
+            raise NotImplementedError("a maximum is only covered by forward_bounds")
         self.net, self.log = net.to(device, torch.float64), log or (lambda *_: None)
 
     def prove(self, lb, ub, G, g, cases=None, seconds=float("inf"), fit=20, rounds=1, again=(256, 10, 8), wave=32,
