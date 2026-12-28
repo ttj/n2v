@@ -78,6 +78,7 @@ from n2v.utils.verify_specification import verify_specification  # noqa: E402
 from n2v.utils.model_loader import load_onnx  # noqa: E402
 from n2v.utils.onnx_validate import check_witness, make_onnx_forward  # noqa: E402
 from n2v.utils.dequantized import without_rounding  # noqa: E402
+from n2v.utils.eight_bit import EightBitNetwork  # noqa: E402
 from n2v.utils.whole_inputs import reads_only_whole_part, whole_values  # noqa: E402
 from n2v.refine import LinearSpec, Status, verify_refine_input_crown, verify_refine_phases  # noqa: E402
 from n2v.nn.relational import coupling_holds  # noqa: E402
@@ -581,6 +582,13 @@ def _whole_cases(model, onnx_path, raw_dims, input_type, prop, pairs):
 # the points it starts from.
 _SLOPE_SHARE, _SLOPE_STEPS, _SLOPE_STARTS = 0.5, 30, 50
 
+# `_search_in_eight_bits`: its share of the time, the steps from each start,
+# the steps between two looks at the tensors that have no model, and the first
+# step as a share of the box. The slope of a run that is in the unsafe set
+# already counts with the last number.
+_EIGHT_BIT_SHARE, _EIGHT_BIT_STEPS, _EIGHT_BIT_FRESH, _EIGHT_BIT_FIRST = 0.7, 40, 8, 0.25
+_EIGHT_BIT_INSIDE = 0.2
+
 
 class _SmoothSign(torch.autograd.Function):
     """The sign with the slope of a smooth step that is as wide as the numbers
@@ -635,11 +643,20 @@ def _search_with_slopes(onnx_path, prop, pairs):
     each point, in ONNX Runtime. The outputs of a quantized network can depend
     on the processor (`make_onnx_forward`), so there the point also has to be a
     counterexample without the optimization of the graph."""
+    quantized, card = "QuantizeLinear" in _operators(onnx_path), _card_for_the_search()
+    if quantized and card is not None:
+        try:
+            checked = _search_in_eight_bits(onnx_path, prop, pairs, card)
+        except (ValueError, RuntimeError) as e:
+            checked = None
+            logger.warning("no search with the sums of the 8-bit kernels: %s", e)
+        if checked is not None:
+            return checked
     left = signal.getitimer(signal.ITIMER_REAL)[0] if hasattr(signal, "getitimer") else 0.0
     end = time.monotonic() + (_SLOPE_SHARE * left if left > 0.0 else 60.0)
     forward = make_onnx_forward(onnx_path)
     shapes = forward.input_shapes
-    plain = make_onnx_forward(onnx_path, optimized=False) if "QuantizeLinear" in _operators(onnx_path) else None
+    plain = make_onnx_forward(onnx_path, optimized=False) if quantized else None
     ends = np.cumsum([0] + [math.prod(shape) for shape in shapes])
     declared = prop.get("input_tensors")
     if len(shapes) > 1 and [tuple(t["shape"]) for t in declared or []] != shapes:
@@ -670,6 +687,68 @@ def _search_with_slopes(onnx_path, prop, pairs):
             # The first step from the middle ends in a corner of the box.
             width = 0.5 if start == step == 0 else 0.4 * 0.9 ** step
             x = np.clip(x - width * (ub - lb) * np.sign(slope.numpy()), lb, ub)
+    return None
+
+
+def _outside(outputs, groups):
+    """How far flat outputs are from a region's unsafe set, as a tensor, at most 0 inside."""
+    outputs = outputs.reshape(-1).double()
+    return torch.stack([torch.stack([
+        (torch.tensor(part.G, device=outputs.device) @ outputs
+         - torch.tensor(part.g, device=outputs.device).reshape(-1)).max() for part in group]).min()
+        for group in groups]).max()
+
+
+def _search_in_eight_bits(onnx_path, prop, pairs, device):
+    """A counterexample (x, y) of a quantized network, or None.
+
+    The 8-bit kernels of ONNX Runtime clip sums on many processors, and then
+    the outputs have little to do with those node by node. A counterexample
+    has to hold in both runs. So the steps follow two models at once, one with
+    the clipped sums (`EightBitNetwork`) and one without any rounding. The one
+    that is not in the unsafe set yet counts more."""
+    left = signal.getitimer(signal.ITIMER_REAL)[0] if hasattr(signal, "getitimer") else 0.0
+    end = time.monotonic() + (_EIGHT_BIT_SHARE * left if left > 0.0 else 60.0)
+    runs = [make_onnx_forward(onnx_path), make_onnx_forward(onnx_path, optimized=False)]
+    shapes = runs[0].input_shapes
+    parts = [slice(b - math.prod(s), b) for s, b in zip(shapes, np.cumsum([math.prod(s) for s in shapes]))]
+    if len(shapes) > 1 and [tuple(t["shape"]) for t in prop.get("input_tensors") or []] != shapes:
+        return None
+    if any(np.size(pair["lb"]) != parts[-1].stop for pair in pairs):
+        return None
+    clipped, smooth = EightBitNetwork(onnx_path, device), _gradient_model(onnx_path, False).to(device)
+    rng = np.random.default_rng(0)
+    for start, pair in itertools.product(range(_SLOPE_STARTS), pairs):
+        groups, lb, ub = unsafe_groups(pair["prop"]), np.ravel(pair["lb"]), np.ravel(pair["ub"])
+        low, high = (torch.as_tensor(v.astype(np.float32), device=device) for v in (lb, ub))
+        x = (lb + ub) / 2 if start == 0 else lb + (ub - lb) * rng.random(lb.size)
+        x = torch.minimum(torch.maximum(torch.as_tensor(x.astype(np.float32), device=device), low), high)
+        pull = torch.zeros_like(x)
+        for step in range(_EIGHT_BIT_STEPS):
+            if time.monotonic() > end:
+                return None
+            if step % _EIGHT_BIT_FRESH == 0:
+                values = x.cpu().numpy()
+                given = clipped.measure([values[part].reshape(s) for part, s in zip(parts, shapes)])
+            x.requires_grad_(True)
+            tensors = [x[part].reshape(s) for part, s in zip(parts, shapes)]
+            y = smooth(*tensors)
+            y = torch.cat([part.reshape(-1) for part in (y if isinstance(y, (tuple, list)) else [y])])
+            outside = [_outside(clipped(tensors, given), groups), _outside(y, groups)]
+            slopes = [torch.autograd.grad(value, x)[0] for value in outside]
+            x = x.detach()
+            if max(outside) <= 0:
+                point = x.cpu().numpy().astype(np.float64)
+                checked = [_replayed_witness(run, prop, groups, point, lb, ub) for run in runs]
+                if all(found is not None for found in checked):
+                    return checked[0]
+            for value, slope in zip(outside, slopes):
+                weight = 1.0 if value > 0 else _EIGHT_BIT_INSIDE
+                for part in parts:
+                    pull[part] += weight * slope[part] / slope[part].abs().mean().clamp_min(1e-30)
+            width = _EIGHT_BIT_FIRST if step < 3 else 0.5 * _EIGHT_BIT_FIRST * 0.97 ** step
+            x = torch.minimum(torch.maximum(x - width * (high - low) * pull.sign(), low), high)
+            pull *= 0.75
     return None
 
 
