@@ -1,0 +1,378 @@
+"""Bounds and splits over operation graphs (n2v.refine.graph, graph_bounds, graph_split).
+
+A bound that is too tight is the error that matters, so the tests compare
+with values of the network: many points of each box, its corners, and exact
+fractions where the rounding decides."""
+
+import itertools
+from fractions import Fraction
+
+import numpy as np
+import onnx
+import pytest
+import torch
+from onnx import TensorProto, helper, numpy_helper
+
+from n2v.refine.graph import GraphNet, Matrix, Op, agrees, lower_graph
+from n2v.refine.graph_bounds import GraphBatch, _lines, _range
+from n2v.refine.graph_split import Region, verify_regions
+from n2v.refine.types import LinearSpec, Status
+from n2v.utils.model_loader import load_onnx
+
+N = 6           # inputs of the random networks
+
+
+class Net:
+    """Writes an ONNX file node by node."""
+
+    def __init__(self, rng, inputs=N):
+        self.rng, self.nodes, self.constants, self.inputs = rng, [], [], inputs
+
+    def constant(self, value, kind=np.float32):
+        name = f"c{len(self.constants)}"
+        self.constants.append(numpy_helper.from_array(np.asarray(value, dtype=kind), name))
+        return name
+
+    def __call__(self, kind, *inputs, outputs=1, **options):
+        names = [f"v{len(self.nodes)}_{i}" for i in range(outputs)]
+        self.nodes.append(helper.make_node(kind, list(inputs), names, **options))
+        return names[0] if outputs == 1 else names
+
+    def normal(self, *shape, scale=1.0):
+        return self.constant(self.rng.normal(size=shape) * scale)
+
+    def gemm(self, x, a, b):
+        return self("Gemm", x, self.normal(a, b, scale=1.5 / np.sqrt(a)), self.normal(b, scale=0.3), transB=0)
+
+    def save(self, path, out, width):
+        graph = helper.make_graph(self.nodes, "g", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, self.inputs])],
+                                  [helper.make_tensor_value_info(out, TensorProto.FLOAT, [1, width])], self.constants)
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8), str(path))
+        return str(path)
+
+
+def dense(net):
+    """ReLU layers with a residual sum, a slice and a concatenation."""
+    a = net("Relu", net.gemm("x", N, 8))
+    b = net("Relu", net("Add", net.gemm(a, 8, 8), net.gemm("x", N, 8)))
+    part = net("Slice", "x", *(net.constant([i], np.int64) for i in (1, 4, 1)))
+    joined = net("Concat", b, net("Neg", part), axis=1)
+    return net.gemm(joined, 11, 3), 3
+
+
+def products(net):
+    """Products, squares, a division and sums, as in a Lyapunov condition."""
+    a = net("Sub", net("Relu", net.gemm("x", N, 4)), net("Relu", net("MatMul", net.normal(4), net.normal(4, 4))))
+    P = net("Add", net("MatMul", net.normal(4, 4), net.normal(4, 4)), net.normal(4, 4))     # a computed matrix
+    form = net("ReduceSum", net("Mul", a, net("MatMul", a, P)), net.constant([1], np.int64), keepdims=1)
+    square = net("Pow", net.gemm("x", N, 4), net.constant(2.0))
+    same = net("Mul", a, a)
+    under = net("Add", net("ReduceSum", square, net.constant([1], np.int64), keepdims=1), net.constant([1.5]))
+    ratio = net("Div", net("Sub", same, square), under)
+    halves = net("Div", net("Gather", "x", net.constant([3, 0], np.int64), axis=1), net.constant(3.0))
+    return net("Concat", form, ratio, halves, axis=1), 7
+
+
+def curves(net):
+    """Sigmoid and tanh between linear layers, a split and a transposition."""
+    a = net("Sigmoid", net.gemm("x", N, 6))
+    first, second = net("Split", net("Reshape", a, net.constant([1, 2, 3], np.int64)), net.constant([1, 1], np.int64),
+                        outputs=2, axis=1)
+    b = net("Tanh", net("Add", first, net("Mul", second, net.constant(-1.7))))
+    turned = net("Transpose", net("Reshape", net.gemm("x", N, 6), net.constant([1, 3, 2], np.int64)), perm=[0, 2, 1])
+    c = net("Reshape", net("Sub", net("MatMul", turned, net.normal(3, 3)), b), net.constant([1, 6], np.int64))
+    return net.gemm(net("Relu", c), 6, 2), 2
+
+
+def images(net):
+    """Convolutions, transposed ones, and normalizations."""
+    x = net("Reshape", net.gemm("x", N, 18), net.constant([1, 2, 3, 3], np.int64))
+    up = net("ConvTranspose", x, net.normal(2, 3, 3, 3, scale=0.4), net.normal(3), strides=[2, 2], pads=[1, 1, 1, 1],
+             output_padding=[1, 1])
+    scale = [net.constant(np.abs(net.rng.normal(size=3)) + 0.5) for _ in range(2)]
+    up = net("BatchNormalization", up, scale[0], net.normal(3), net.normal(3), scale[1])
+    down = net("Conv", net("Relu", up), net.normal(4, 3, 3, 3, scale=0.4), net.normal(4), strides=[2, 2], pads=[1, 1, 1, 1])
+    return net.gemm(net("Relu", net("Flatten", down, axis=1)), 36, 2), 2
+
+
+BUILDERS = [dense, products, curves, images]
+
+
+def lowered(tmp_path, build, seed):
+    net = Net(np.random.default_rng(seed))
+    path = net.save(tmp_path / "net.onnx", *build(net))
+    model, reasons = load_onnx(path).eval(), []
+    graph = lower_graph(model, (1, N), reasons)
+    assert graph is not None, reasons
+    return graph, model
+
+
+def boxes(rng, count, width):
+    centre, half = rng.normal(size=(count, N)), rng.random((count, N)) * width
+    half[:, 2] = 0.0                            # one input does not change
+    return centre - half, centre + half
+
+
+def points(rng, lb, ub, count):
+    corners = np.array(list(itertools.product([0.0, 1.0], repeat=len(lb))))
+    t = np.vstack([corners, rng.random((count, len(lb)))])
+    return np.clip(lb + t * (ub - lb), lb, ub)
+
+
+@pytest.mark.parametrize("build", BUILDERS)
+@pytest.mark.parametrize("seed", range(3))
+def test_the_operations_are_the_network(tmp_path, build, seed):
+    graph, model = lowered(tmp_path, build, seed)
+    x = torch.as_tensor(np.random.default_rng(seed).normal(size=(20, N)))
+    double = model.double()
+    theirs = torch.cat([double(row[None]).reshape(1, -1) for row in x])
+    assert torch.allclose(graph(x), theirs, rtol=1e-5, atol=1e-5)      # OnnxCast and constants are float32 there
+
+
+@pytest.mark.parametrize("tighten", [False, True])
+@pytest.mark.parametrize("width", [1.0, 0.1, 1e-3])
+@pytest.mark.parametrize("build", BUILDERS)
+def test_values_stay_inside_the_bounds(tmp_path, build, width, tighten):
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        graph, _ = lowered(tmp_path, build, seed)
+        lb, ub = boxes(rng, 5, width)
+        batch = GraphBatch(graph, lb, ub, tighten=tighten)
+        m = graph.outputs
+        rows = torch.as_tensor(np.vstack([np.eye(m), -np.eye(m), rng.normal(size=(4, m))])).expand(5, -1, -1)
+        g = torch.as_tensor(rng.normal(size=(5, rows.shape[1])))
+        margin, C = batch.outputs(rows, g)
+        assert torch.isfinite(margin).all()
+        for i in range(5):
+            x = torch.as_tensor(points(rng, lb[i], ub[i], 10_000))
+            values = graph.values(x)
+            for j, v in enumerate(values):
+                assert (v >= batch.lo[j][i]).all() and (v <= batch.hi[j][i]).all(), (j, graph.ops[j].kind)
+            y = values[-1] @ rows[i].T - g[i]
+            assert (y >= margin[i]).all()
+            if width == 1e-3:                       # and they are close to the values
+                assert (y.amin(0) - margin[i] < 0.05).all()
+
+
+@pytest.mark.parametrize("kind", ["relu", "square", "reciprocal", "sigmoid", "tanh"])
+def test_lines_hold_on_their_interval(kind):
+    rng = np.random.default_rng(0)
+    l = rng.normal(size=400) * 10.0 ** rng.integers(-3, 2, 400)
+    u = l + rng.random(400) * 10.0 ** rng.integers(-6, 2, 400)
+    if kind == "reciprocal":
+        l, u = np.abs(l) + 1e-3, np.abs(l) + 1e-3 + (u - l)
+    lt, ut = torch.as_tensor(l), torch.as_tensor(u)
+    slope, low, high = _lines(kind, lt, ut)
+    near, far = _range(kind, lt, ut)
+    f = {"relu": torch.relu, "square": torch.square, "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid,
+         "tanh": torch.tanh}[kind]
+    for t in np.linspace(0, 1, 400):
+        x = torch.clamp(lt + t * (ut - lt), lt, ut)
+        y = f(x)
+        assert (y >= near).all() and (y <= far).all()
+        tiny = 1e-15 * (y.abs() + (slope * x).abs() + low.abs() + high.abs())        # the rounding of this check
+        assert (y - slope * x >= low - tiny).all() and (y - slope * x <= high + tiny).all()
+
+
+def exact(op_values, op):
+    """An operation in exact arithmetic, for lists of fractions."""
+    if op.kind == "affine":
+        out = [Fraction(float(b)) for b in op.b]
+        for linear, x in zip(op.maps, op_values):
+            W = linear.W if linear.dense else linear.W.to_dense()
+            out = [o + sum(Fraction(float(w)) * v for w, v in zip(row, x) if w != 0) for o, row in zip(out, W)]
+        return out
+    if op.kind == "relu":
+        return [max(v, Fraction(0)) for v in op_values[0]]
+    if op.kind == "square":
+        return [v * v for v in op_values[0]]
+    if op.kind == "reciprocal":
+        return [1 / v for v in op_values[0]]
+    return [a * b for a, b in zip(*op_values)]
+
+
+def rational(rng):
+    """A network of affine maps, a product, a square, a reciprocal and a ReLU with exact entries."""
+    import scipy.sparse as sp
+
+    def affine(of, columns, rows):
+        maps = tuple(Matrix(W, abs(W)) for W in (sp.csr_matrix(rng.normal(size=(rows, c)) * 1.1) for c in columns))
+        b = torch.as_tensor(rng.normal(size=rows))
+        return Op("affine", rows, of, maps, b, b.abs())
+    ops = [Op("input", 3), affine((0,), [3], 4), Op("relu", 4, (1,)), affine((0, 2), [3, 4], 4), Op("product", 4, (2, 3)),
+           Op("square", 4, (3,)), affine((4, 5), [4, 4], 4)]
+    shifted = affine((5,), [4], 4)
+    shifted.maps = tuple(Matrix(abs(sp.csr_matrix(m.W.numpy())), abs(sp.csr_matrix(m.W.numpy()))) for m in shifted.maps)
+    shifted.b = shifted.b_size = shifted.b.abs() + 0.5
+    ops += [shifted, Op("reciprocal", 4, (7,)), affine((6, 8), [4, 4], 3)]
+    return GraphNet(ops)
+
+
+@pytest.mark.parametrize("tighten", [False, True])
+def test_exact_values_of_points_stay_inside(tighten):
+    """On a box of one point the lines are exact, so only the rounding terms
+    keep the exact values inside."""
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        net = rational(rng)
+        x = rng.normal(size=(1, 3)) * 10.0 ** rng.integers(-2, 3)
+        batch = GraphBatch(net, x, x, vary=np.arange(3), tighten=tighten)
+        values = [[Fraction(float(v)) for v in x[0]]]
+        for op in net.ops[1:]:
+            values.append(exact([values[j] for j in op.of], op))
+        for j, v in enumerate(values):
+            assert all(Fraction(float(a)) <= e <= Fraction(float(b)) for a, e, b in zip(batch.lo[j][0], v, batch.hi[j][0]))
+        rows = torch.as_tensor(np.vstack([np.eye(3), -np.eye(3)]))[None]
+        margin, _ = batch.outputs(rows, torch.zeros((1, 6), dtype=torch.float64))
+        for low, e in zip(margin[0].tolist(), values[-1] + [-v for v in values[-1]]):
+            assert Fraction(low) <= e and float(e - Fraction(low)) < 1e-6 * (1 + abs(float(e))) * 1e3
+
+
+def test_error_of_every_step_is_counted():
+    """The slack is at least the error that each kind of step can make."""
+    rng = np.random.default_rng(1)
+    net = rational(rng)
+    x = rng.normal(size=(1, 3))
+    batch = GraphBatch(net, x, x, vary=np.arange(3))
+    for j in range(1, len(net.ops)):
+        assert (batch.hi[j] - batch.lo[j] >= 2.0 ** -52 * batch.size[j]).all(), net.ops[j].kind
+    low, _ = batch.outputs(torch.eye(3, dtype=torch.float64)[None], torch.zeros((1, 3), dtype=torch.float64))
+    assert (net(torch.as_tensor(x)) - low >= 2.0 ** -50 * batch.size[-1]).all()
+
+
+def test_a_reciprocal_of_an_interval_with_zero_proves_nothing(tmp_path):
+    net = Net(np.random.default_rng(0))
+    out = net("Div", net.gemm("x", N, 2), net("Gather", "x", net.constant([0], np.int64), axis=1))
+    graph = lower_graph(load_onnx(net.save(tmp_path / "n.onnx", out, 2)).eval(), (1, N))
+    lb, ub = -np.ones((2, N)), np.ones((2, N))
+    lb[1] = 0.5
+    margin, _ = GraphBatch(graph, lb, ub).outputs(torch.zeros((2, 1, 2), dtype=torch.float64), -torch.ones((2, 1), dtype=torch.float64))
+    assert not margin[0] > 0 and margin[1] > 0
+
+
+def test_unknown_parts_are_refused(tmp_path):
+    for build in (lambda net: (net("Erf", net.gemm("x", N, 2)), 2), lambda net: (net("Softmax", net.gemm("x", N, 2)), 2),
+                  lambda net: (net("MatMul", net("Reshape", net.gemm("x", N, 4), net.constant([1, 2, 2], np.int64)),
+                                   net("Reshape", net.gemm("x", N, 4), net.constant([1, 2, 2], np.int64))), 4)):
+        net, reasons = Net(np.random.default_rng(0)), []
+        path = net.save(tmp_path / "n.onnx", *build(net))
+        assert lower_graph(load_onnx(path).eval(), (1, N), reasons) is None and len(reasons) == 1
+
+
+def test_agrees_notices_another_network(tmp_path):
+    graph, model = lowered(tmp_path, dense, 0)
+    assert agrees(graph, model, (1, N), np.zeros(N), np.ones(N))
+    other, _ = lowered(tmp_path, dense, 1)
+    assert not agrees(other, model, (1, N), np.zeros(N), np.ones(N))
+
+
+# ---- splits ----
+
+
+def least(graph, row, lb, ub, rng, count=20_000):
+    """The least sampled value of a row, with a few steps toward it."""
+    x = points(rng, lb, ub, count)
+    y = graph(torch.as_tensor(x)).numpy() @ row
+    best, value = x[y.argmin()], y.min()
+    for scale in (0.1, 0.03, 0.01, 0.003, 0.001):
+        near = np.clip(best + scale * (ub - lb) * rng.uniform(-1, 1, (4000, len(lb))), lb, ub)
+        y = graph(torch.as_tensor(near)).numpy() @ row
+        if y.min() < value:
+            best, value = near[y.argmin()], y.min()
+    return value
+
+
+@pytest.mark.parametrize("build", BUILDERS)
+def test_false_properties_are_never_proved_and_clear_ones_are(tmp_path, build):
+    """The unsafe set starts just above, or far below, the least sampled value."""
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        graph, _ = lowered(tmp_path, build, seed)
+        lb, ub = boxes(rng, 6, 0.2)
+        rows, regions = rng.normal(size=(6, graph.outputs)), []
+        values = [least(graph, row, l, u, rng) for row, l, u in zip(rows, lb, ub)]
+        for shift in (1e-9, -0.3):
+            regions += [Region(l, u, [LinearSpec(row[None], np.array([v + shift * (1 + abs(v))]))])
+                        for l, u, row, v in zip(lb, ub, rows, values)]
+        found = verify_regions(graph, regions, 60.0, max_boxes=6000)
+        assert all(status is not Status.UNSAT for status in found.status[:6])
+        assert sum(status is Status.UNSAT for status in found.status[6:]) >= 4
+        assert all(status is not Status.SAT for status in found.status[6:])
+        for region, status, x in zip(regions, found.status, found.points):
+            if status is Status.SAT:
+                y = graph(torch.as_tensor(x)[None]).numpy()[0]
+                assert (region.lb <= x).all() and (x <= region.ub).all()
+                assert any((s.G @ y <= s.g).all() for s in region.specs)
+
+
+def test_each_region_keeps_its_own_unsafe_sets(tmp_path):
+    """Regions with different numbers of sets and rows in one search. A set
+    needs all of its rows, a region all of its sets refuted."""
+    rng = np.random.default_rng(5)
+    graph, _ = lowered(tmp_path, dense, 5)
+    lb, ub = boxes(rng, 1, 0.1)
+    x = points(rng, lb[0], ub[0], 5000)
+    y = graph(torch.as_tensor(x)).numpy()
+    e, top, bottom = np.eye(3), y.max(0) + 0.5, y.min(0) - 0.5
+    never, always = (e[0], bottom[0]), (e[1], top[1])           # y0 <= bottom, y1 <= top
+    def spec(*rows):
+        return LinearSpec(np.array([r for r, _ in rows]), np.array([b for _, b in rows]))
+    cases = [([spec(never)], True), ([spec(always, never)], True), ([spec(always)], False),
+             ([spec(never), spec(always)], False), ([spec(never), spec(always, never), spec(never, never)], True),
+             ([spec(always, always)], False)]
+    regions = [Region(lb[0], ub[0], specs) for specs, _ in cases]
+    for tighten in ((False,), (True,), (False, True)):
+        found = verify_regions(graph, regions, 30.0, tighten=tighten, max_boxes=5000)
+        assert [s is Status.UNSAT for s in found.status] == [safe for _, safe in cases]
+        assert [s is Status.SAT for s in found.status] == [not safe for _, safe in cases]
+
+
+def test_the_parts_of_a_split_cover_the_box(tmp_path, monkeypatch):
+    """Every point of a region lies in a part that was refuted."""
+    import n2v.refine.graph_split as module
+    rng, closed = np.random.default_rng(2), []
+    graph, _ = lowered(tmp_path, products, 2)
+    lb, ub = boxes(rng, 3, 0.8)
+    rows = rng.normal(size=(3, graph.outputs))
+    values = [least(graph, row, l, u, rng) for row, l, u in zip(rows, lb, ub)]
+    regions = [Region(l, u, [LinearSpec(row[None], np.array([v - 0.15 * (1 + abs(v))]))]) for l, u, row, v in zip(lb, ub, rows, values)]
+
+    class Seen(GraphBatch):
+        def __init__(self, net, low, high, *rest):
+            super().__init__(net, low, high, *rest)
+            self.ends = low, high
+
+        def outputs(self, G, g, losses=None):
+            margin, C = super().outputs(G, g, losses)
+            for i in np.flatnonzero((margin > 0).all(1).numpy()):
+                closed.append((self.ends[0][i], self.ends[1][i], G[i].numpy()))
+            return margin, C
+    monkeypatch.setattr(module, "GraphBatch", Seen)
+    found = verify_regions(graph, regions, 120.0, tighten=(False,))
+    assert found.status == [Status.UNSAT] * 3 and len(closed) > 30
+    for l, u, region in zip(lb, ub, regions):
+        mine = [(a, b) for a, b, G in closed if np.array_equal(G, region.specs[0].G)]
+        low, high = np.array([a for a, _ in mine]), np.array([b for _, b in mine])
+        x = points(rng, l, u, 3000)
+        assert all(((low <= p) & (p <= high)).all(1).any() for p in x)
+
+
+def test_a_box_that_cannot_be_halved_is_no_proof(tmp_path):
+    """The threshold is not reached, but it lies within the rounding slack."""
+    graph, _ = lowered(tmp_path, dense, 0)
+    x = np.full(N, 0.3)
+    for half in (0.0, 1e-13):
+        lb, ub = x - half, x + half
+        corners = np.array(list(itertools.product(*zip(lb, ub))))
+        least = graph(torch.as_tensor(corners)).numpy()[:, 0].min()
+        for shift, status in ((2e-15, Status.UNKNOWN), (1e-6, Status.UNSAT)):
+            region = Region(lb, ub, [LinearSpec(np.eye(3)[:1], np.array([least - shift]))])
+            assert verify_regions(graph, [region], 10.0).status == [status]
+
+
+def test_a_time_limit_of_zero_and_open_ends_prove_nothing(tmp_path):
+    graph, _ = lowered(tmp_path, dense, 0)
+    spec = [LinearSpec(np.eye(3)[:1], np.array([-1e9]))]
+    assert verify_regions(graph, [Region(np.zeros(N), np.ones(N), spec)], 0.0).status == [Status.UNKNOWN]
+    assert verify_regions(graph, [Region(np.zeros(N), np.full(N, np.inf), spec)], 5.0).status == [Status.UNKNOWN]
+    assert verify_regions(graph, [Region(np.zeros(N), np.ones(N), spec)], 5.0, sweep_only=True).status == [Status.UNSAT]

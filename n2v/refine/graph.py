@@ -1,0 +1,600 @@
+"""
+A loaded ONNX network as a short list of operations on flat vectors.
+
+`linear_relu_chain` reads a network that is a chain of Linear and ReLU
+layers. This module reads networks with branches: sums, products, slices,
+concatenations, convolutions, and constants that the file computes from other
+constants. `lower_graph` returns the operations, or None for a network with
+anything else in it. `n2v.refine.graph_bounds` bounds them over boxes.
+
+Everything linear between two nonlinear operations is multiplied out to one
+matrix, so few operations are left. The entries of such a matrix, and the
+constants of the file that are computed, are rounded. Each comes with a
+magnitude M and a count k: the exact entry differs from the float64 one by at
+most gamma_k M (Higham). The bounds count that error with the rounding of
+their own.
+
+The network stands for the function of its parameters over the real numbers,
+as in `n2v.refine.chain`. A cast to another floating type changes nothing.
+"""
+
+import operator
+import warnings
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import scipy.sparse as sp
+import torch
+import torch.fx as fx
+import torch.nn as nn
+import torch.nn.functional as F
+from onnx2torch.node_converters.binary_math_operations import OnnxBinaryMathOperation, _onnx_div
+from onnx2torch.node_converters.cast import OnnxCast
+from onnx2torch.node_converters.concat import OnnxConcat
+from onnx2torch.node_converters.functions import OnnxFunction
+from onnx2torch.node_converters.gather import OnnxGather
+from onnx2torch.node_converters.matmul import OnnxMatMul
+from onnx2torch.node_converters.neg import OnnxNeg
+from onnx2torch.node_converters.pow import OnnxPow
+from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes, OnnxReduceSumStaticAxes
+from onnx2torch.node_converters.resize import OnnxResize
+from onnx2torch.node_converters.slice import OnnxSlice as ConverterSlice, OnnxSliceV9
+from onnx2torch.node_converters.split import OnnxSplit, OnnxSplit13
+from onnx2torch.node_converters.transpose import OnnxTranspose
+
+from n2v.refine.chain import _SAME_ENTRIES, _Values
+from n2v.utils.onnx_modules import OnnxSlice
+
+# Each entry of the result is an entry of the first argument.
+_MOVES = _SAME_ENTRIES + (OnnxSlice, ConverterSlice, OnnxSliceV9, OnnxGather, OnnxTranspose, OnnxSplit, OnnxSplit13)
+
+# A matrix with more nonzero entries than this is not multiplied out.
+_MAX_ENTRIES = 3_000_000
+# A matrix is kept dense from this share of nonzero entries on.
+_DENSE = 0.15
+
+
+class _Unsupported(Exception):
+    """The network has a part that the bounds do not know."""
+
+
+# ---------------------------------------------------------------------------
+# Linear maps
+# ---------------------------------------------------------------------------
+
+
+class Matrix:
+    """x -> W x for rows of x, with the magnitudes of the entries of W."""
+
+    def __init__(self, W: sp.csr_matrix, M: sp.csr_matrix):
+        self.rows, self.columns = W.shape
+        W, M = W.tocsr(), M.tocsr()
+        W.sum_duplicates()
+        M.sum_duplicates()
+        self.terms = int(max(_most(W), _most(W.tocsc()), _most(M), _most(M.tocsc()), 1))
+        dense = max(W.nnz, M.nnz) > _DENSE * self.rows * self.columns or self.rows * self.columns <= 4096
+        self.entries = self.rows * self.columns if dense else 2 * W.nnz
+        self.dense = dense
+        if dense:
+            self.W, self.M = torch.as_tensor(W.toarray()), torch.as_tensor(M.toarray())
+            self.same = False
+        else:
+            self.W, self.M = _csr(W), _csr(M)
+            self.WT = _csr(W.T.tocsr())
+
+    def forward(self, x):
+        return x @ self.W.T if self.dense else (self.W @ x.T).T
+
+    def size(self, x):
+        """M x for x >= 0."""
+        return x @ self.M.T if self.dense else (self.M @ x.T).T
+
+    def adjoint(self, rows):
+        """L W for rows L."""
+        return rows @ self.W if self.dense else (self.WT @ rows.T).T
+
+
+def _most(W) -> int:
+    return int(np.diff(W.indptr).max()) if W.shape[0 if W.format == "csr" else 1] else 0
+
+
+def _csr(W) -> torch.Tensor:
+    index, columns = (torch.as_tensor(part.astype(np.int64)) for part in (W.indptr, W.indices))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")             # torch calls its sparse matrices a beta feature
+        return torch.sparse_csr_tensor(index, columns, torch.as_tensor(np.array(W.data, dtype=np.float64)),
+                                       size=W.shape, check_invariants=True)
+
+
+class LastAxis:
+    """x -> x C on the last axis of a tensor (..., q), for an exact (q, r) matrix C of the file."""
+
+    def __init__(self, C: np.ndarray, blocks: int):
+        self.C, self.M = torch.as_tensor(C), torch.as_tensor(np.abs(C))
+        self.q, self.r = C.shape
+        self.rows, self.columns = blocks * self.r, blocks * self.q
+        self.terms, self.entries = max(C.shape), blocks * C.size
+
+    def _on_blocks(self, x, matrix):
+        return (x.reshape(-1, matrix.shape[0]) @ matrix).reshape(len(x), -1)
+
+    def forward(self, x):
+        return self._on_blocks(x, self.C)
+
+    def size(self, x):
+        return self._on_blocks(x, self.M)
+
+    def adjoint(self, rows):
+        return self._on_blocks(rows, self.C.T)
+
+
+class Convolution:
+    """A convolution, or a transposed one, without its bias."""
+
+    def __init__(self, module, before: Tuple[int, ...], after: Tuple[int, ...]):
+        self.apply, self.back = {nn.Conv1d: (F.conv1d, F.conv_transpose1d), nn.Conv2d: (F.conv2d, F.conv_transpose2d),
+                                 nn.ConvTranspose1d: (F.conv_transpose1d, F.conv1d),
+                                 nn.ConvTranspose2d: (F.conv_transpose2d, F.conv2d)}[type(module)]
+        if module.padding_mode != "zeros" or isinstance(module.padding, str):
+            raise _Unsupported("a convolution with another padding")
+        self.turned = isinstance(module, (nn.ConvTranspose1d, nn.ConvTranspose2d))
+        self.weight = module.weight.detach().double()
+        self.before, self.after = tuple(before[1:]), tuple(after[1:])
+        self.options = dict(stride=module.stride, padding=module.padding, dilation=module.dilation, groups=module.groups)
+        # The size that the transposed one of the two leaves open.
+        large, small = (self.after, self.before) if self.turned else (self.before, self.after)
+        self.extra = tuple(n - ((m - 1) * s - 2 * p + d * (k - 1) + 1) for n, m, s, p, d, k in zip(
+            large[1:], small[1:], module.stride, module.padding, module.dilation, module.kernel_size))
+        self.rows, self.columns = int(np.prod(self.after)), int(np.prod(self.before))
+        self.terms = int(np.prod(module.kernel_size)) * max(module.in_channels, module.out_channels)
+        self.entries = int(np.prod(module.kernel_size)) * module.in_channels * self.rows // module.groups
+
+    def _forward(self, x, weight):
+        extra = dict(output_padding=self.extra) if self.turned else {}
+        return self.apply(x.reshape(-1, *self.before), weight, **self.options, **extra).reshape(len(x), -1)
+
+    def forward(self, x):
+        return self._forward(x, self.weight)
+
+    def size(self, x):
+        return self._forward(x, self.weight.abs())
+
+    def adjoint(self, rows):
+        extra = {} if self.turned else dict(output_padding=self.extra)
+        return self.back(rows.reshape(-1, *self.after), self.weight, **self.options, **extra).reshape(len(rows), -1)
+
+
+# ---------------------------------------------------------------------------
+# Operations
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Op:
+    """One operation. `kind` is "input", "affine" (the sum of maps of the
+    values `of`, plus b), "relu", "square", "reciprocal", "sigmoid", "tanh" or
+    "product" (entry by entry, of two values)."""
+
+    kind: str
+    width: int
+    of: Tuple[int, ...] = ()
+    maps: Tuple[Any, ...] = ()
+    b: Optional[torch.Tensor] = None
+    b_size: Optional[torch.Tensor] = None
+    k: int = 0                      # the count of roundings behind the entries of the maps and of b
+
+
+class GraphNet(nn.Module):
+    """The operations of a network. As a module it maps flat inputs (B, n) to
+    flat outputs in float64."""
+
+    def __init__(self, ops: List[Op]):
+        super().__init__()
+        self.ops = ops
+        self.inputs, self.outputs = ops[0].width, ops[-1].width
+        self.kinds = {op.kind for op in ops}
+        # The largest number of rounded operations behind a computed number.
+        # A sum over all operations is far more than any path has.
+        self.terms = 2 * self.inputs + sum(
+            op.k + op.width + sum(m.terms + m.columns for m in op.maps) + 16 for op in ops)
+        self.anchor = nn.Parameter(torch.zeros(1, dtype=torch.float64), requires_grad=False)
+
+    def values(self, x: torch.Tensor) -> List[torch.Tensor]:
+        """The values of all operations at the points x (B, n)."""
+        out: List[torch.Tensor] = []
+        for op in self.ops:
+            out.append(x if op.kind == "input" else evaluate(op, [out[j] for j in op.of], len(x)))
+        return out
+
+    def forward(self, x):
+        return self.values(x.reshape(len(x), -1).double())[-1]
+
+
+def evaluate(op: Op, x: List[torch.Tensor], batch: int) -> torch.Tensor:
+    if op.kind == "affine":
+        y = op.b.expand(batch, -1)
+        for linear, value in zip(op.maps, x):
+            y = y + linear.forward(value)
+        return y
+    if op.kind == "product":
+        return x[0] * x[1]
+    return {"relu": torch.relu, "square": torch.square, "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid,
+            "tanh": torch.tanh}[op.kind](x[0])
+
+
+# ---------------------------------------------------------------------------
+# Reading the graph
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Linear:
+    """A value of the graph: the sum of matrices times values of operations,
+    plus b, for the entries of a tensor in row-major order."""
+
+    shape: Tuple[int, ...]
+    parts: Dict[int, Tuple[sp.csr_matrix, sp.csr_matrix]]
+    b: np.ndarray
+    b_size: np.ndarray
+    k: int = 0
+
+    def rows(self, index: np.ndarray, shape) -> "_Linear":
+        """The entries with these numbers, as a tensor of another shape."""
+        index = np.asarray(index).reshape(-1)
+        same = index.size == self.b.size and np.array_equal(index, np.arange(index.size))
+        parts = self.parts if same else {j: (W[index], M[index]) for j, (W, M) in self.parts.items()}
+        return _Linear(tuple(shape), dict(parts), self.b[index], self.b_size[index], self.k)
+
+    def broadcast(self, shape) -> "_Linear":
+        index = np.broadcast_to(np.arange(self.b.size).reshape(self.shape), shape)
+        return self.rows(index, shape)
+
+    def times(self, T: sp.csr_matrix, size: sp.csr_matrix, shape, k: int) -> "_Linear":
+        """T times this value. `size` and k are the magnitudes and the count of T."""
+        terms = _most(T.tocsr())
+        return _Linear(tuple(shape), {j: ((T @ W).tocsr(), (size @ M).tocsr()) for j, (W, M) in self.parts.items()},
+                       T @ self.b, size @ self.b_size, self.k + k + terms + 1)
+
+    def scaled(self, factor: np.ndarray, size: np.ndarray, k: int) -> "_Linear":
+        """The entries times factors."""
+        D, E = sp.diags(factor).tocsr(), sp.diags(size).tocsr()
+        return _Linear(self.shape, {j: ((D @ W).tocsr(), (E @ M).tocsr()) for j, (W, M) in self.parts.items()},
+                       factor * self.b, size * self.b_size, self.k + k + 1)
+
+
+def _constant(value) -> _Linear:
+    value = np.asarray(value.detach().cpu().numpy() if torch.is_tensor(value) else value, dtype=np.float64)
+    if not np.isfinite(value).all():
+        raise _Unsupported("a constant that is not finite")
+    return _Linear(value.shape, {}, value.reshape(-1), np.abs(value).reshape(-1))
+
+
+class _Reader:
+    """Goes through the nodes of a graph and writes the operations."""
+
+    def __init__(self, model: fx.GraphModule, value: Dict[fx.Node, Any], x: fx.Node):
+        self.model, self.value = model, value
+        shape = tuple(value[x].shape)
+        n = int(np.prod(shape))
+        self.ops = [Op("input", n)]
+        one = sp.identity(n, format="csr")
+        self.of: Dict[fx.Node, Any] = {x: _Linear(shape, {0: (one, one)}, np.zeros(n), np.zeros(n))}
+        self.known: Dict[tuple, int] = {}           # nonlinear operations that exist already
+
+    # ---- values and operations ----
+
+    def add(self, op: Op, shape) -> _Linear:
+        """Append an operation. Its value, as a tensor of the given shape."""
+        self.ops.append(op)
+        one = sp.identity(op.width, format="csr")
+        return _Linear(tuple(shape), {len(self.ops) - 1: (one, one)}, np.zeros(op.width), np.zeros(op.width))
+
+    def operation(self, v: _Linear) -> int:
+        """The number of the operation whose value is v."""
+        if len(v.parts) == 1 and v.k == 0 and not v.b.any():
+            (j, (W, _)), = v.parts.items()
+            if W.shape[0] == W.shape[1] and W.nnz == W.shape[0] and (W != sp.identity(W.shape[0], format="csr")).nnz == 0:
+                return j
+        order = sorted(v.parts)
+        key = ("affine", v.k, v.b.tobytes(), *(part for j in order for W, M in [v.parts[j]] for part in (
+            j, W.indptr.tobytes(), W.indices.tobytes(), W.data.tobytes(), M.data.tobytes()))) if v.b.size <= 4096 else None
+        if key is not None and key in self.known:
+            return self.known[key]
+        self.add(Op("affine", v.b.size, tuple(order), tuple(Matrix(*v.parts[j]) for j in order),
+                    torch.as_tensor(np.array(v.b)), torch.as_tensor(np.array(v.b_size)), v.k), v.shape)
+        if key is not None:
+            self.known[key] = len(self.ops) - 1
+        return len(self.ops) - 1
+
+    def nonlinear(self, kind: str, *values: _Linear) -> _Linear:
+        of = tuple(self.operation(v) for v in values)
+        if kind == "product" and of[0] == of[1]:
+            kind, of = "square", of[:1]
+        if (kind, of) not in self.known:
+            self.add(Op(kind, values[0].b.size, of), values[0].shape)
+            self.known[kind, of] = len(self.ops) - 1
+        j = self.known[kind, of]
+        one = sp.identity(self.ops[j].width, format="csr")
+        return _Linear(values[0].shape, {j: (one, one)}, np.zeros(one.shape[0]), np.zeros(one.shape[0]))
+
+    def get(self, node: Any) -> _Linear:
+        """The value of an argument: a node, or a number."""
+        if not isinstance(node, fx.Node):
+            return _constant(node)
+        if self.of.get(node) is None:
+            raise _Unsupported(f"the constant {node}")
+        return self.of[node]
+
+    # ---- the kinds of nodes ----
+
+    def sum(self, first: _Linear, second: _Linear, sign: float) -> _Linear:
+        shape = np.broadcast_shapes(first.shape, second.shape)
+        first, second = first.broadcast(shape), second.broadcast(shape)
+        parts = dict(first.parts)
+        for j, (W, M) in second.parts.items():
+            old = parts.get(j)
+            parts[j] = (sign * W, M) if old is None else ((old[0] + sign * W).tocsr(), (old[1] + M).tocsr())
+        return _Linear(shape, parts, first.b + sign * second.b, first.b_size + second.b_size, max(first.k, second.k) + 1)
+
+    def product(self, first: _Linear, second: _Linear) -> _Linear:
+        shape = np.broadcast_shapes(first.shape, second.shape)
+        first, second = first.broadcast(shape), second.broadcast(shape)
+        if first.parts and second.parts:
+            return self.nonlinear("product", first, second)
+        if not second.parts:
+            first, second = second, first
+        return second.scaled(first.b, first.b_size, first.k)
+
+    def quotient(self, first: _Linear, second: _Linear) -> _Linear:
+        if second.parts:
+            return self.product(first, self.nonlinear("reciprocal", second))
+        shape = np.broadcast_shapes(first.shape, second.shape)
+        first, second = first.broadcast(shape), second.broadcast(shape)
+        if second.k or not second.b.all():
+            raise _Unsupported("a division by a computed constant or by 0")
+        inverse = 1.0 / second.b
+        return first.scaled(inverse, np.abs(inverse), 1)
+
+    def matrix_product(self, first: _Linear, second: _Linear) -> _Linear:
+        """The product of two tensors of which one is constant, as numpy's matmul."""
+        if first.parts and second.parts:
+            raise _Unsupported("a product of two matrices that depend on the input")
+        turned = not first.parts and bool(second.parts)         # C X = (X' C')'
+        if turned:
+            first, second = self.transposed(second), self.transposed(first)
+        if len(second.shape) == 1:
+            raise _Unsupported("a product with a vector on the right")
+        if len(second.shape) != 2 or first.shape[-1] != second.shape[0]:
+            raise _Unsupported("a product with more than one constant matrix")
+        q, r = second.shape
+        out = self.last_axis(first, second.b.reshape(q, r), second.b_size.reshape(q, r), second.k)
+        return self.transposed(out) if turned else out
+
+    @staticmethod
+    def transposed(v: _Linear) -> _Linear:
+        if len(v.shape) < 2:
+            return v
+        index = np.swapaxes(np.arange(v.b.size).reshape(v.shape), -1, -2)
+        return v.rows(index, index.shape)
+
+    def last_axis(self, x: _Linear, C: np.ndarray, size: np.ndarray, k: int) -> _Linear:
+        """x C for a tensor x (..., q)."""
+        blocks, shape = x.b.size // C.shape[0], (*x.shape[:-1], C.shape[1])
+        if x.parts and blocks * np.count_nonzero(size) > _MAX_ENTRIES:
+            if k:
+                raise _Unsupported("a large computed matrix")
+            linear = LastAxis(np.array(C), blocks)
+            zero = torch.zeros(linear.rows, dtype=torch.float64)
+            return self.add(Op("affine", linear.rows, (self.operation(x),), (linear,), zero, zero), shape)
+        one = sp.identity(blocks, format="csr")
+        return x.times(sp.kron(one, sp.csr_matrix(C.T), format="csr"), sp.kron(one, sp.csr_matrix(size.T), format="csr"),
+                       shape, k)
+
+    def reduce_sum(self, x: _Linear, axes, keep: bool) -> _Linear:
+        axes = tuple(range(len(x.shape))) if axes is None else tuple(int(a) % len(x.shape) for a in np.ravel(axes))
+        kept = tuple(1 if a in axes else n for a, n in enumerate(x.shape))
+        goes = np.broadcast_to(np.arange(int(np.prod(kept))).reshape(kept), x.shape).reshape(-1)
+        T = sp.csr_matrix((np.ones(goes.size), (goes, np.arange(goes.size))), shape=(int(np.prod(kept)), goes.size))
+        return x.times(T, T, kept if keep else tuple(n for a, n in enumerate(x.shape) if a not in axes), 0)
+
+    def normalization(self, module, x: _Linear) -> _Linear:
+        if module.training or module.running_var is None:
+            raise _Unsupported("a normalization by the batch")
+        mean, var, weight, bias = (other if p is None else p.detach().double().numpy() for p, other in (
+            (module.running_mean, None), (module.running_var, None), (module.weight, np.ones(module.num_features)),
+            (module.bias, np.zeros(module.num_features))))
+        scale = weight / np.sqrt(var + module.eps)              # three roundings, counted twice
+        shape = (1, mean.size, *[1] * (len(x.shape) - 2))
+        factor = _Linear(shape, {}, scale, np.abs(scale), 6)
+        shift = _Linear(shape, {}, bias - mean * scale, np.abs(bias) + np.abs(mean * scale), 9)
+        return self.sum(self.product(x, factor), shift, 1.0)
+
+    def convolution(self, module, x: _Linear, after) -> _Linear:
+        if len(x.shape) != len(module.kernel_size) + 2 or x.shape[0] != 1 or not x.parts:
+            raise _Unsupported("a convolution of several samples or of a constant")
+        linear = Convolution(module, x.shape, after)
+        b = torch.zeros(after[1], dtype=torch.float64) if module.bias is None else module.bias.detach().double()
+        b = b.reshape(-1, *[1] * len(module.kernel_size)).expand(after[1:]).reshape(-1).clone()
+        return self.add(Op("affine", linear.rows, (self.operation(x),), (linear,), b, b.abs()), after)
+
+    def call(self, node: fx.Node) -> Any:
+        """The value of a node, or a tuple of values."""
+        module, args = self.model.get_submodule(node.target), node.args
+        if node.kwargs:
+            raise _Unsupported("arguments by name")
+        kind = type(module)
+        if kind in _MOVES or (kind is nn.Dropout and not module.training) or kind is OnnxResize:
+            return self.move(module, node)
+        if kind is OnnxCast:
+            if not module.torch_dtype.is_floating_point:
+                raise _Unsupported("a cast to whole numbers")
+            return self.get(args[0])
+        if kind is OnnxNeg:
+            return self.get(args[0]).scaled(*(np.full(self.get(args[0]).b.size, s) for s in (-1.0, 1.0)), -1)
+        if kind is OnnxConcat:
+            parts = [self.get(a) for a in args]
+            return self.concatenation(parts, module.axis)
+        if kind is OnnxBinaryMathOperation and module.broadcast is None:
+            first, second = map(self.get, args)
+            step = module.math_op_function
+            if step in (torch.add, torch.sub):
+                return self.sum(first, second, 1.0 if step is torch.add else -1.0)
+            if step is torch.mul:
+                return self.product(first, second)
+            if step is _onnx_div:
+                return self.quotient(first, second)
+        if kind is OnnxMatMul:
+            return self.matrix_product(*map(self.get, args))
+        if kind is nn.Linear:
+            weight = module.weight.detach().double().numpy()
+            out = self.last_axis(self.get(args[0]), weight.T, np.abs(weight.T), 0)
+            return out if module.bias is None else self.sum(out, _constant(module.bias), 1.0)
+        if kind in (nn.Conv1d, nn.Conv2d, nn.ConvTranspose1d, nn.ConvTranspose2d):
+            return self.convolution(module, self.get(args[0]), tuple(self.value[node].shape))
+        if kind in (nn.BatchNorm1d, nn.BatchNorm2d):
+            return self.normalization(module, self.get(args[0]))
+        if kind is OnnxReduceSumStaticAxes or (kind is OnnxReduceStaticAxes and module.operation_type == "ReduceSum"):
+            axes, keep = (getattr(module, name, getattr(module, "_" + name, None)) for name in ("axes", "keepdims"))
+            return self.reduce_sum(self.get(args[0]), axes, bool(keep))
+        if kind is OnnxPow and module.broadcast is None and not self.depends(args[1]):
+            if self.value[args[1]].numel() == 1 and self.value[args[1]].item() == 2:
+                return self.nonlinear("square", self.get(args[0]))
+        for torch_kind, name in ((nn.ReLU, "relu"), (nn.Sigmoid, "sigmoid"), (nn.Tanh, "tanh")):
+            if kind is torch_kind or (name == "tanh" and kind is OnnxFunction and module.function is torch.tanh):
+                x = self.get(args[0])
+                if name == "relu" and not x.parts:              # changes no value by more than its error
+                    return _Linear(x.shape, {}, np.maximum(x.b, 0.0), x.b_size, x.k)
+                return self.nonlinear(name, x)
+        raise _Unsupported(f"the module {kind.__name__}")
+
+    def move(self, module, node: fx.Node) -> Any:
+        """A module that only moves entries is applied to their numbers."""
+        x = self.get(node.args[0])
+        if any(isinstance(a, fx.Node) and self.depends(a) for a in node.args[1:]):
+            raise _Unsupported("positions that depend on the input")
+        numbers = torch.arange(x.b.size, dtype=torch.float64).reshape(x.shape)
+        with torch.no_grad():
+            out = module(numbers, *(self.value[a] if isinstance(a, fx.Node) else a for a in node.args[1:]))
+
+        def read(index):
+            index = index.numpy()
+            if (index != np.round(index)).any() or (index.size and (index.min() < 0 or index.max() >= x.b.size)):
+                raise _Unsupported("a module that calculates")
+            return x.rows(index.astype(np.int64), index.shape)
+        return tuple(map(read, out)) if isinstance(out, (tuple, list)) else read(out)
+
+    def concatenation(self, parts: List[_Linear], axis: int) -> _Linear:
+        starts = np.cumsum([0] + [p.b.size for p in parts])
+        index = np.concatenate([start + np.arange(p.b.size).reshape(p.shape) for start, p in zip(starts, parts)], axis)
+        columns = {j: W.shape[1] for p in parts for j, (W, _) in p.parts.items()}
+        stacked = {j: tuple(sp.vstack([p.parts[j][side] if j in p.parts else sp.csr_matrix((p.b.size, width))
+                                       for p in parts], format="csr") for side in (0, 1)) for j, width in columns.items()}
+        whole = _Linear((int(starts[-1]),), stacked, np.concatenate([p.b for p in parts]),
+                        np.concatenate([p.b_size for p in parts]), max(p.k for p in parts))
+        return whole.rows(index, index.shape)
+
+    def depends(self, node: fx.Node) -> bool:
+        v = self.of.get(node)
+        return any(part.parts for part in (v if isinstance(v, tuple) else (v,)) if part is not None)
+
+    def read(self, node: fx.Node) -> None:
+        """Set the value of a node. A constant that cannot be read, such as
+        the numbers of a shape, stops the reader only where it is used."""
+        inputs = [a for a in node.all_input_nodes]
+        try:
+            if node.op == "get_attr" or (node.op == "call_module" and not inputs):
+                value = self.value[node]
+                self.of[node] = _constant(value) if torch.is_tensor(value) and value.is_floating_point() else None
+            elif node.op == "call_module":
+                self.of[node] = self.call(node)
+            elif node.op == "call_function" and node.target is operator.getitem and isinstance(node.args[1], int):
+                self.of[node] = self.of[node.args[0]][node.args[1]]
+            else:
+                raise _Unsupported(f"the node {node}")
+        except _Unsupported:
+            if any(self.depends(a) for a in inputs):
+                raise
+            self.of[node] = None
+
+
+def lower_graph(model: nn.Module, input_shape, reasons: Optional[list] = None) -> Optional[GraphNet]:
+    """The network as a `GraphNet`, or None when it has a part that is not
+    known here. `reasons` receives the first such part.
+
+    Args:
+        model: The module load_onnx returns, in eval mode. Not changed.
+        input_shape: The shape of the input tensor, with its batch axis.
+    """
+    def refuse(reason):
+        if reasons is not None:
+            reasons.append(str(reason))
+
+    if not isinstance(model, fx.GraphModule):
+        return refuse("no graph")
+    nodes = list(model.graph.nodes)
+    inputs = [n for n in nodes if n.op == "placeholder"]
+    if len(inputs) != 1 or any(n.op == "call_method" for n in nodes):
+        return refuse("several inputs or a call of a method")
+    kinds = {p.dtype for p in model.state_dict().values() if p.is_floating_point()}
+    dtype = kinds.pop() if len(kinds) == 1 else torch.float32
+    run = _Values(model)
+    try:
+        with torch.no_grad():
+            run.run(torch.zeros(tuple(input_shape), dtype=dtype))
+        reader = _Reader(model, run.of, inputs[0])
+        for n in nodes:
+            if n.op == "output":
+                if not isinstance(n.args[0], fx.Node):
+                    return refuse("several outputs")
+                end = reader.get(n.args[0])
+                if not end.parts:
+                    return refuse("the output is constant")
+                reader.add(Op("affine", end.b.size, tuple(sorted(end.parts)),
+                              tuple(Matrix(*end.parts[j]) for j in sorted(end.parts)), torch.as_tensor(np.array(end.b)),
+                              torch.as_tensor(np.array(end.b_size)), end.k), end.shape)
+            elif n is not inputs[0]:
+                reader.read(n)
+    except _Unsupported as reason:
+        return refuse(reason)
+    except (RuntimeError, TypeError, ValueError, IndexError, NotImplementedError) as error:
+        return refuse(f"{type(error).__name__}: {error}")
+    return GraphNet(_without_unused(reader.ops)).eval()
+
+
+def _without_unused(ops: List[Op]) -> List[Op]:
+    """The operations that the last one needs, and the input."""
+    needed = {0, len(ops) - 1}
+    for j in range(len(ops) - 1, 0, -1):
+        if j in needed:
+            needed.update(ops[j].of)
+    number = {j: i for i, j in enumerate(sorted(needed))}
+    kept = [ops[j] for j in sorted(needed)]
+    for op in kept:
+        op.of = tuple(number[j] for j in op.of)
+    return kept
+
+
+def agrees(net: GraphNet, model: nn.Module, input_shape, lb, ub, points: int = 8, tolerance: float = 1e-4) -> bool:
+    """Whether the operations give the outputs of the loaded model at random
+    points of a box. This checks how the graph was read, up to the float32
+    rounding of the model."""
+    rng = np.random.default_rng(0)
+    lb, ub = (np.asarray(end, dtype=np.float64).reshape(-1) for end in (lb, ub))
+    kinds = {p.dtype for p in model.state_dict().values() if p.is_floating_point()}
+    dtype = kinds.pop() if len(kinds) == 1 else torch.float32
+    x = np.vstack([(lb + ub) / 2, lb + (ub - lb) * rng.random((points - 1, lb.size))]).astype(np.float32)
+    with torch.no_grad():
+        mine = net(torch.as_tensor(x))
+        sizes = net_sizes(net, torch.as_tensor(x).double())
+        for row, y, size in zip(x, mine, sizes):
+            theirs = model(torch.as_tensor(row).reshape(tuple(input_shape)).to(dtype)).reshape(-1).double()
+            if theirs.shape != y.shape or not bool(((theirs - y).abs() <= tolerance * (1.0 + size)).all()):
+                return False
+    return True
+
+
+def net_sizes(net: GraphNet, x: torch.Tensor) -> torch.Tensor:
+    """The largest absolute value that goes into each output at x (B, n)."""
+    values, end = net.values(x), net.ops[-1]
+    return end.b_size + sum(linear.size(values[j].abs()) for linear, j in zip(end.maps, end.of))
