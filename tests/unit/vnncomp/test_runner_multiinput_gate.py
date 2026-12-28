@@ -1,9 +1,10 @@
-"""The runner gates multimodal / multi-input specs (>1 declared input tensor,
-e.g. smart_turn's X1 + X2) to a sound ``unknown`` from the spec header, BEFORE
-loading the model: sound reach over the concatenated joint input is intractable
-(a ~1.27M-dim dense generator OOMs at 11.7 TiB). This pins the gate, that it is
-precise (single-input specs are NOT gated), and that it fires without touching
-the (124 MB) model. Mirrors NNV's header-level multimodal gate.
+"""The runner never proves a property of a network with several input tensors
+(>1 declared input tensor, e.g. smart_turn's X1 + X2): sound reach over the
+concatenated joint input is intractable (a ~1.27M-dim dense generator OOMs at
+11.7 TiB). It searches a counterexample (test_runner_joint_inputs.py) and says
+``unknown`` otherwise. This pins the gate, that it is precise (single-input
+specs are NOT gated), and that it does not load a model without a region to
+search.
 """
 
 import os

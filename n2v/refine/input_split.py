@@ -75,7 +75,8 @@ class _Tree:
         self.slivers = False                # a box was too thin to halve
         # One chunk per wave avoids a tuple object per box at a million boxes:
         # LB (K, n), UB (K, n), depth (K,) and the regions that are still
-        # open on the box (K, regions).
+        # open on the box (K, regions). The boxes of `bounds` have their
+        # state as a fifth part, all but the first box.
         self._chunks = [(lb[None, :], ub[None, :], np.zeros(1, dtype=np.int64), np.ones((1, regions), dtype=bool))]
 
     def take(self, count: int) -> Tuple[np.ndarray, ...]:
@@ -93,8 +94,9 @@ class _Tree:
         return tuple(np.concatenate(part) for part in zip(*parts))
 
     def halve(self, lb: np.ndarray, ub: np.ndarray, depth: np.ndarray, regions: np.ndarray, smear: np.ndarray,
-              min_width: float) -> None:
-        """Halve every given box along the input that the rule picks."""
+              min_width: float, state: Optional[np.ndarray] = None) -> None:
+        """Halve every given box along the input that the rule picks. Both
+        halves get the state of the box."""
         width = ub - lb
         eligible = width > min_width
         splittable = eligible.any(axis=1)
@@ -109,7 +111,8 @@ class _Tree:
         left, right = ub.copy(), lb.copy()
         left[rows, d] = right[rows, d] = mid
         self._chunks.append((np.concatenate([lb, right]), np.concatenate([left, ub]),
-                             np.concatenate([depth, depth]), np.concatenate([regions, regions])))
+                             np.concatenate([depth, depth]), np.concatenate([regions, regions]),
+                             *([] if state is None else [np.tile(state[splittable], (2, 1))])))
         self.pending += 2 * d.size
 
 
@@ -125,6 +128,7 @@ def verify_refine_input_crown(
     wave: int = 1024,
     device: str = "cpu",
     row_rule: str = "argmax",
+    bounds=None,
 ) -> RefineResult:
     """Input-space BaB with batched-CROWN bounds — the cheap-bounds-in-bulk
     recipe the low-input-dimension regime rewards (what alpha-beta-CROWN runs
@@ -178,6 +182,13 @@ def verify_refine_input_crown(
     box, so a counterexample that exists only at a corner jointly minimizing
     several spec rows (e.g. ``G = -I`` with the unsafe region at one corner)
     can stay UNKNOWN.
+
+    ``bounds`` makes the bounds of a wave: called with the lower and the upper
+    ends ``(B, n)`` of the boxes and with a state, it returns an object with
+    the ``margin_report`` of ``CrownBatch``, which it replaces, and with its
+    own ``state``, an array with one row per box. The parts of a box get the
+    row of their box, and the first box None. Its bounds must hold for
+    ``model``, rounding included; every prune rests on them.
 
     ``time_budget`` is checked per wave: wall clock can overshoot by at most
     one wave's processing (~fraction of a second at default sizes);
@@ -251,7 +262,9 @@ def verify_refine_input_crown(
     # of the two needs more than ten times the boxes of the other. After
     # _ONE_TREE boxes a second tree starts, and the two take turns. Each tree
     # covers the whole input box, so the first one without open boxes decides.
-    trees = [_Tree(_split_dimension, lb0, ub0, len(specs))]
+    # `bounds` of the caller come with a smear of their own, which goes first.
+    first, second = (_split_dimension, _largest_effect) if bounds is None else (_largest_effect, _split_dimension)
+    trees = [_Tree(first, lb0, ub0, len(specs))]
     nodes = max_depth = turn = 0
     start = time.perf_counter()
 
@@ -263,16 +276,16 @@ def verify_refine_input_crown(
                 or (time_budget is not None and time.perf_counter() - start > time_budget)):
             return RefineResult(Status.UNKNOWN, nodes, max_depth)
         if turn == 0 and len(trees) == 1 and nodes >= _ONE_TREE:
-            trees.append(_Tree(_largest_effect, lb0, ub0, len(specs)))
+            trees.append(_Tree(second, lb0, ub0, len(specs)))
             turn = 1
         elif turn:
             turn += 1
         tree = trees[turn % len(trees)]
-        LB, UB, DEPTH, OPEN = tree.take(min(wave, tree.pending, node_budget - nodes))
+        LB, UB, DEPTH, OPEN, *STATE = tree.take(min(wave, tree.pending, node_budget - nodes))
         nodes += DEPTH.size
         max_depth = max(max_depth, int(DEPTH.max()))
 
-        cb = CrownBatch(prepared, LB, UB, device=device)
+        cb = CrownBatch(prepared, LB, UB, device=device) if bounds is None else bounds(LB, UB, *(STATE or [None]))
         kw = dict(spec_of_row=of_row, open_specs=OPEN) if several else {}
         margin_lo, vertices, smear = cb.margin_report(G, g, row_rule=row_rule, **kw)
         # a region is refuted where one of its rows is violated everywhere
@@ -301,4 +314,5 @@ def verify_refine_input_crown(
                     return RefineResult(Status.SAT, nodes, max_depth,
                                         counterexample_x=x)
 
-            tree.halve(LB[undecided], UB[undecided], DEPTH[undecided], OPEN[undecided], smear[undecided], min_width)
+            tree.halve(LB[undecided], UB[undecided], DEPTH[undecided], OPEN[undecided], smear[undecided], min_width,
+                       None if bounds is None else cb.state[undecided])
