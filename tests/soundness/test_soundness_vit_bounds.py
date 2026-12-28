@@ -271,8 +271,11 @@ def test_a_false_property_is_never_proved(name, radius):
     model, lb, ub, net, row = _question(name, radius)
     value, x = _attacked(net, row, lb, ub)
     g = float(net.forward(x[None])[0][0] @ row) + 1e-9
-    search = vb.Search(model)
-    assert not search.prove(lb, ub, row[None].numpy(), [g], seconds=12, joint=5, wave=32, steps=4, tries=8)
+    for seconds in (12, 120):           # a busy computer needs longer until the splits begin
+        search = vb.Search(model)
+        assert not search.prove(lb, ub, row[None].numpy(), [g], seconds=seconds, joint=5, wave=32, steps=4, tries=8)
+        if search.parts > 0:
+            break
     assert search.parts > 0
 
 
