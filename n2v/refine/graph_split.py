@@ -11,8 +11,15 @@ of it over the whole part. A part that is not safe is halved.
 Two searches take turns. The first bounds with the forms and one backward
 pass, the second bounds the arguments of undecided operations by backward
 passes too. Each covers every region by itself, so either may close a region.
+
+The backward pass gives for each row r of an unsafe set a linear function
+L_r(x) <= G_r y(x) - g_r on the box. An unsafe input has L_r(x) <= 0 for all
+rows of one set, and so also for every sum of them with weights >= 0. `_cut`
+uses both facts: such a sum that is positive on the whole box refutes the
+set, and a box shrinks to the part where the sums allow unsafe inputs.
 """
 
+import itertools
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
@@ -22,11 +29,13 @@ import torch
 
 from n2v.refine.graph import GraphNet
 from n2v.refine.graph_bounds import GraphBatch
-from n2v.refine.input_split import _largest_effect, _split_dimension, _Tree
+from n2v.refine.input_split import _largest_effect, _Tree
 from n2v.refine.types import LinearSpec, Status
 
 _BYTES = 200_000_000        # for the numbers of one wave
 _MIN_WIDTH = 1e-9
+_SHARES = (0.1, 0.3, 0.5, 0.7, 0.9)     # the weights of the first of two rows in a sum
+_PAD = 1e-12                # more than the relative rounding of the sums in _cut
 
 
 @dataclass
@@ -71,6 +80,81 @@ class _Rows:
             self.used[p, :len(of)] = True
             for s, numbers in enumerate(of):
                 self.member[p, s, numbers] = True
+        sums = {(p, s): _sums(sorted(set(numbers)), R) for p, (_, of) in enumerate(found) for s, numbers in enumerate(of)}
+        most = max(map(len, sums.values()))
+        self.sums = torch.zeros((len(regions), S, most, R), dtype=torch.float64)    # weights of the rows, >= 0
+        for (p, s), weights in sums.items():
+            self.sums[p, s] = torch.as_tensor(weights[np.arange(most) % len(weights)])
+
+    def needed(self, region: np.ndarray, sets: torch.Tensor):
+        """G, g and member for boxes of the given regions, with only as many
+        rows as the open sets of a box have, and the numbers of these rows."""
+        member = self.member[region]
+        need = (member & sets[:, :, None]).any(1)
+        count = max(1, int(need.sum(1).max()))
+        first = torch.sort(need.to(torch.uint8), dim=1, descending=True, stable=True).indices[:, :count]
+        at = torch.as_tensor(region)[:, None]
+        # A closed set can lose rows here. It is never looked at again.
+        return self.G[at, first], self.g[at, first], member.gather(2, first[:, None].expand(-1, member.shape[1], -1)), first
+
+
+def _sums(rows: List[int], R: int) -> np.ndarray:
+    """The weights of the rows of one unsafe set in the sums to try: each row
+    alone, two rows (for at most 6 rows), and all."""
+    one = np.eye(R)
+    pairs = [share * one[a] + (1 - share) * one[b] for a, b in itertools.combinations(rows, 2) for share in _SHARES]
+    every = [one[rows].mean(0)] if len(rows) > 2 else []
+    return np.array([one[r] for r in rows] + (pairs if len(rows) <= 6 else []) + every)
+
+
+def _cut(margin, C, weights, box, boxes: int, rounds: int = 3):
+    """Refute sets by sums of their rows, and shrink the boxes.
+
+    On box b and for a set with number i, the function of row r is
+    margin[i, r] + (what C[i, r] adds from the end where it is least), with
+    the coefficients C (N, R, k) for the inputs scaled to [0, 1].
+
+    Args:
+        margin: The least value of each row's function on the box, (N, R).
+        C: Its coefficients, (N, R, k).
+        weights: The sums to try, (N, Q, R), with no negative entry.
+        box: For each set the number of its box, (N,).
+        boxes: The number of boxes.
+
+    Returns:
+        Which sets are refuted (N,), the weights (N, R) of the best sum of
+        each, and for each box the ends (boxes, k) of the part of it, from 0
+        to 1, that holds every point which is unsafe for a set that is not
+        refuted.
+    """
+    size = margin.abs() + C.abs().sum(-1)
+    known = torch.isfinite(size)
+    margin, C, size = (torch.where(known.reshape(*known.shape, *[1] * (x.dim() - 2)), x, other) for x, other in (
+        (margin, -1.0), (C, 0.0), (size, 1.0)))
+    weights = weights / (size + 1e-300)[:, None]
+    least = margin + C.clamp_max(0.0).neg().sum(-1) - _PAD * size                    # at the corner 0
+    A, at_zero = weights @ C, (weights @ least[..., None]).squeeze(-1)
+    pad = _PAD * (weights @ size[..., None]).squeeze(-1)
+    lo, hi = torch.zeros_like(C[:, 0]), torch.ones_like(C[:, 0])
+    refuted = torch.zeros(len(C), dtype=torch.bool)
+    first = None
+    for _ in range(rounds):
+        low = at_zero + torch.minimum(A * lo[:, None], A * hi[:, None]).sum(-1) - pad
+        first = low if first is None else first
+        refuted |= (low > 0).any(1)
+        # From its least end the sum may grow by -low.
+        room = low.clamp_max(0.0).neg()[..., None] / A.abs() * (1 + _PAD) + _PAD
+        room = torch.where(A == 0, np.inf, room)
+        hi, lo = (torch.minimum(hi, torch.where(A > 0, lo[:, None] + room, np.inf).amin(1)),
+                  torch.maximum(lo, torch.where(A < 0, hi[:, None] - room, -np.inf).amax(1)))
+        refuted |= (lo > hi).any(1)
+        lo, hi = torch.where(refuted[:, None], 0.0, lo), torch.where(refuted[:, None], 1.0, hi)
+    best = weights[torch.arange(len(C)), first.argmax(1)]
+    out = torch.full((2, boxes, C.shape[-1]), np.inf, dtype=torch.float64)
+    index = box[~refuted][:, None].expand(-1, C.shape[-1])
+    out[0].scatter_reduce_(0, index, lo[~refuted], "amin")
+    out[1].scatter_reduce_(0, index, -hi[~refuted], "amin")
+    return refuted, best, out[0], -out[1]
 
 
 class _Search(_Tree):
@@ -82,6 +166,13 @@ class _Search(_Tree):
         self.count = np.zeros(regions, dtype=np.int64)          # open parts of each region
         self.stuck = np.zeros(regions, dtype=bool)              # regions with a part too thin to halve
         self.wave, self.seconds = 1, 0.0
+
+    def keep(self, lb, ub, depth, sets, owner) -> None:
+        """Add boxes as they are."""
+        if len(lb):
+            self._chunks.append((lb, ub, depth, sets, owner))
+            self.pending += len(lb)
+            np.add.at(self.count, owner[:, 0], 1)
 
 
 def wave_size(net: GraphNet, inputs: int, rows: int) -> int:
@@ -128,45 +219,62 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         low, high = LB[o], UB[o]
         low[:, vary], high[:, vary] = lb, ub
         batch, losses = GraphBatch(net, low, high, vary, search.tighten), {}
-        G, g = rows.G[o], rows.g[o]
+        left = torch.as_tensor(sets)
+        G, g, member, chosen = rows.needed(o, left)
         margin, C = batch.outputs(G, g, losses)
-        member, was_open = rows.member[o], torch.as_tensor(sets)
-        best = torch.where(member, margin[:, None], -np.inf).amax(-1)       # the best row of each set
-        left = was_open & ~(best > 0)
+        left = left & ~(torch.where(member, margin[:, None], -np.inf).amax(-1) > 0)
+        box, number = torch.nonzero(left).unbind(1)
         boxes += len(o)
-        not_safe = left.any(1)
-        some = torch.nonzero(not_safe).flatten()
-        if not len(some):
-            return not_safe.numpy()
-        # The row that decides on the split: the best one of the set that is furthest from being refuted.
-        hard = torch.where(left, best, np.inf).argmin(1)
-        at = torch.arange(len(o))
-        row = torch.where(member[at, hard], margin, -np.inf).argmax(1)
-        effect = batch.effects(C, losses, row)[some].numpy()
-        # A point where the linear function is least, and the middle of the box.
-        parts = some.numpy()
-        corner = np.where(C[at, row].numpy() >= 0, low, high)[parts]
-        for x in (corner, (low + (high - low) / 2)[parts]):
+        if not len(box):
+            return left.any(1).numpy()
+        width = torch.as_tensor(ub - lb)
+        sums = rows.sums[torch.as_tensor(o)[box], number]
+        sums = sums.gather(2, chosen[box][:, None].expand(-1, sums.shape[1], -1))
+        refuted, best, start, stop = _cut(margin[box], C[box][:, :, vary] * width[box][:, None], sums, box, len(o))
+        left[box[refuted], number[refuted]] = False
+        not_safe = left.any(1).numpy()
+        parts = np.flatnonzero(not_safe)
+        if not len(parts):
+            return not_safe
+        # The best sum for the first set that is left decides where to halve.
+        weights = torch.zeros((len(o), margin.shape[1]), dtype=torch.float64)
+        first = torch.as_tensor(np.unique(box[~refuted].numpy(), return_index=True)[1])
+        weights[parts] = best[~refuted][first]
+        effect = batch.effects(C, losses, weights)[parts].numpy()
+        width, start, stop = (x.numpy()[parts] for x in (width, start, stop))
+        error = 4 * 2.0 ** -53 * (np.abs(lb[parts]) + width)
+        new_lb = np.maximum(lb[parts], lb[parts] + width * start - error)
+        new_ub = np.minimum(ub[parts], lb[parts] + width * stop + error)
+        effect = effect * np.divide(new_ub - new_lb, width, out=np.zeros_like(width), where=width > 0)
+        # A point where the sum is least, and the middle of what is left.
+        slope = (weights[:, None] @ C)[parts, 0][:, vary].numpy()
+        for x_vary in (np.where(slope >= 0, new_lb, new_ub), new_lb + (new_ub - new_lb) / 2):
+            x = low[parts]
+            x[:, vary] = x_vary
             y = net(torch.as_tensor(x))
-            unsafe = (torch.einsum("brm,bm->br", G[some], y) <= g[some])
-            hit = ((unsafe[:, None] | ~member[some]).all(-1) & torch.as_tensor(rows.used[o])[some]).any(-1)
+            unsafe = torch.einsum("brm,bm->br", G[parts], y) <= g[parts]
+            # A set that was refuted on the box has no unsafe output in it.
+            hit = ((unsafe[:, None] | ~member[parts]).all(-1) & left[parts]).any(-1)
             for i in torch.nonzero(hit).flatten().tolist():
                 p = int(o[parts[i]])
                 if is_open[p]:
                     is_open[p], status[p], points[p] = False, Status.SAT, x[i].copy()
-        some, effect = parts[is_open[o[parts]]], effect[is_open[o[parts]]]
-        if sweep_only or not len(some):
-            return not_safe.numpy()
-        width = ub[some] - lb[some]
-        thin = ~(width > _MIN_WIDTH).any(1)
-        search.stuck[o[some[thin]]] = True
-        some, effect = some[~thin], effect[~thin]
-        if len(some):
+        keep = is_open[o[parts]]
+        if sweep_only or not keep.any():
+            return not_safe
+        parts, effect, new_lb, new_ub = parts[keep], effect[keep], new_lb[keep], new_ub[keep]
+        thin = ~(new_ub - new_lb > _MIN_WIDTH).any(1)
+        # What is left of a box can be thin. It is bounded once more, as a whole.
+        again = thin & (width[keep] > _MIN_WIDTH).any(1)
+        search.stuck[o[parts[thin & ~again]]] = True
+        search.keep(new_lb[again], new_ub[again], depth[parts[again]], left.numpy()[parts[again]], owner[parts[again]])
+        parts, effect, new_lb, new_ub = parts[~thin], effect[~thin], new_lb[~thin], new_ub[~thin]
+        if len(parts):
             before = search.pending
-            search.halve(lb[some], ub[some], depth[some], left.numpy()[some], np.nan_to_num(effect), _MIN_WIDTH, owner[some])
-            assert search.pending == before + 2 * len(some)
-            np.add.at(search.count, o[some], 2)
-        return not_safe.numpy()
+            search.halve(new_lb, new_ub, depth[parts], left.numpy()[parts], np.nan_to_num(effect), _MIN_WIDTH, owner[parts])
+            assert search.pending == before + 2 * len(parts)
+            np.add.at(search.count, o[parts], 2)
+        return not_safe
 
     def timed(search, *chunk):
         start = time.monotonic()

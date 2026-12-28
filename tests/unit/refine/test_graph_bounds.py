@@ -14,8 +14,8 @@ import torch
 from onnx import TensorProto, helper, numpy_helper
 
 from n2v.refine.graph import GraphNet, Matrix, Op, agrees, lower_graph
-from n2v.refine.graph_bounds import GraphBatch, _lines, _range
-from n2v.refine.graph_split import Region, verify_regions
+from n2v.refine.graph_bounds import GraphBatch, _least_quadratic, _lines, _range
+from n2v.refine.graph_split import Region, _cut, _sums, verify_regions
 from n2v.refine.types import LinearSpec, Status
 from n2v.utils.model_loader import load_onnx
 
@@ -69,8 +69,9 @@ def products(net):
     same = net("Mul", a, a)
     under = net("Add", net("ReduceSum", square, net.constant([1], np.int64), keepdims=1), net.constant([1.5]))
     ratio = net("Div", net("Sub", same, square), under)
+    cube = net("Pow", net("Sub", square, same), net.constant(3.0))
     halves = net("Div", net("Gather", "x", net.constant([3, 0], np.int64), axis=1), net.constant(3.0))
-    return net("Concat", form, ratio, halves, axis=1), 7
+    return net("Concat", form, ratio, halves, cube, axis=1), 11
 
 
 def curves(net):
@@ -151,10 +152,10 @@ def test_values_stay_inside_the_bounds(tmp_path, build, width, tighten):
             y = values[-1] @ rows[i].T - g[i]
             assert (y >= margin[i]).all()
             if width == 1e-3:                       # and they are close to the values
-                assert (y.amin(0) - margin[i] < 0.05).all()
+                assert (y.amin(0) - margin[i] < 0.05 + 0.005 * y.abs().amax(0)).all()
 
 
-@pytest.mark.parametrize("kind", ["relu", "square", "reciprocal", "sigmoid", "tanh"])
+@pytest.mark.parametrize("kind", ["relu", "square", "cube", "reciprocal", "sigmoid", "tanh"])
 def test_lines_hold_on_their_interval(kind):
     rng = np.random.default_rng(0)
     l = rng.normal(size=400) * 10.0 ** rng.integers(-3, 2, 400)
@@ -164,7 +165,7 @@ def test_lines_hold_on_their_interval(kind):
     lt, ut = torch.as_tensor(l), torch.as_tensor(u)
     slope, low, high = _lines(kind, lt, ut)
     near, far = _range(kind, lt, ut)
-    f = {"relu": torch.relu, "square": torch.square, "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid,
+    f = {"relu": torch.relu, "square": torch.square, "cube": lambda x: x * x * x, "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid,
          "tanh": torch.tanh}[kind]
     for t in np.linspace(0, 1, 400):
         x = torch.clamp(lt + t * (ut - lt), lt, ut)
@@ -172,6 +173,40 @@ def test_lines_hold_on_their_interval(kind):
         assert (y >= near).all() and (y <= far).all()
         tiny = 1e-15 * (y.abs() + (slope * x).abs() + low.abs() + high.abs())        # the rounding of this check
         assert (y - slope * x >= low - tiny).all() and (y - slope * x <= high + tiny).all()
+
+
+def test_least_quadratic_is_below_every_value():
+    rng, better = np.random.default_rng(0), 0
+    for k in (1, 2, 3, 6):
+        e = np.vstack([np.array(list(itertools.product([-1.0, 0.0, 1.0], repeat=k))), rng.uniform(-1, 1, (3000, k))])
+        for kind in range(60):
+            Q = rng.normal(size=(k, k)) * 10.0 ** rng.integers(-3, 3)
+            if kind % 3 == 0:
+                Q = Q @ Q.T                                     # semidefinite, and turned into a matrix that is not symmetric
+                Q = Q + np.triu(Q, 1) - np.tril(Q, -1)
+            low = float(_least_quadratic(torch.as_tensor(Q)))
+            values = np.einsum("ni,ij,nj->n", e, Q, e)
+            assert low <= values.min() + 1e-13 * np.abs(Q).sum()
+            better += low > -0.5 * np.abs(Q).sum()
+            if kind % 3 == 0:
+                assert low > -1e-6 * np.abs(Q).sum()
+    assert better > 60
+
+
+def test_a_definite_form_loses_nothing_below(tmp_path):
+    """x' P x with products of two affine maps: the bound from below is the
+    tangent plane at the centre, the bound from above is not."""
+    net, rng = Net(np.random.default_rng(3)), np.random.default_rng(3)
+    root = rng.normal(size=(N, N))
+    form = net("ReduceSum", net("Mul", "x", net("MatMul", "x", net.constant(root @ root.T))), net.constant([1], np.int64), keepdims=1)
+    graph = lower_graph(load_onnx(net.save(tmp_path / "n.onnx", form, 1)).eval(), (1, N))
+    centre = rng.normal(size=(1, N))
+    batch = GraphBatch(graph, centre - 0.5, centre + 0.5)
+    rows = torch.tensor([[[1.0], [-1.0]]], dtype=torch.float64)
+    margin, C = batch.outputs(rows, torch.zeros((1, 2), dtype=torch.float64))
+    P = (root @ root.T).astype(np.float32).astype(np.float64)
+    tangent = float((centre @ P @ centre.T).item() - 0.5 * np.abs((P + P.T) @ centre[0]).sum())
+    assert abs(margin[0, 0].item() - tangent) < 1e-5 * (1 + abs(tangent))
 
 
 def exact(op_values, op):
@@ -186,6 +221,8 @@ def exact(op_values, op):
         return [max(v, Fraction(0)) for v in op_values[0]]
     if op.kind == "square":
         return [v * v for v in op_values[0]]
+    if op.kind == "cube":
+        return [v ** 3 for v in op_values[0]]
     if op.kind == "reciprocal":
         return [1 / v for v in op_values[0]]
     return [a * b for a, b in zip(*op_values)]
@@ -204,7 +241,7 @@ def rational(rng):
     shifted = affine((5,), [4], 4)
     shifted.maps = tuple(Matrix(abs(sp.csr_matrix(m.W.numpy())), abs(sp.csr_matrix(m.W.numpy()))) for m in shifted.maps)
     shifted.b = shifted.b_size = shifted.b.abs() + 0.5
-    ops += [shifted, Op("reciprocal", 4, (7,)), affine((6, 8), [4, 4], 3)]
+    ops += [shifted, Op("reciprocal", 4, (7,)), Op("cube", 4, (3,)), affine((6, 8, 9), [4, 4, 4], 3)]
     return GraphNet(ops)
 
 
@@ -327,34 +364,131 @@ def test_each_region_keeps_its_own_unsafe_sets(tmp_path):
         assert [s is Status.SAT for s in found.status] == [not safe for _, safe in cases]
 
 
-def test_the_parts_of_a_split_cover_the_box(tmp_path, monkeypatch):
-    """Every point of a region lies in a part that was refuted."""
+def rare(values, count):
+    """Thresholds for all columns that exactly `count` of the rows satisfy together."""
+    middle, spread = values.mean(0), values.std(0)
+    return middle + spread * np.sort(((values - middle) / spread).max(1))[count - 1] + 1e-12
+
+
+def test_cut_keeps_every_unsafe_point():
+    """Sets of random linear functions on [0, 1]^k: no point where all rows of
+    a set are at most 0 is lost, and a refuted set has none."""
+    rng, lost_volume, refuted_sets = np.random.default_rng(0), 0, 0
+    for _ in range(300):
+        k, R, boxes = int(rng.integers(1, 5)), int(rng.integers(1, 5)), 3
+        box = np.sort(rng.integers(0, boxes, 5))
+        C = rng.normal(size=(5, R, k)) * 10.0 ** rng.integers(-3, 3, size=(5, R, 1))
+        C[rng.random(C.shape) < 0.2] = 0.0
+        # The least value on the box: mostly below 0, as for a set that no row refutes.
+        margin = -np.abs(C).sum(-1) * rng.random((5, R)) ** 2
+        weights = _sums(list(range(R)), R)
+        refuted, best, lo, hi = _cut(torch.as_tensor(margin), torch.as_tensor(C), torch.as_tensor(weights).expand(5, -1, -1),
+                                     torch.as_tensor(box), boxes)
+        assert (best >= 0).all()
+        z = np.vstack([np.array(list(itertools.product([0.0, 1.0], repeat=k))), rng.random((4000, k))])
+        for i in range(5):
+            at_zero = margin[i] - np.minimum(C[i], 0).sum(-1)
+            unsafe = z[(z @ C[i].T + at_zero <= 0).all(1)]
+            if refuted[i]:
+                refuted_sets += 1
+                assert not len(unsafe)
+            else:
+                assert (unsafe >= lo[box[i]].numpy()).all() and (unsafe <= hi[box[i]].numpy()).all()
+                lost_volume += float((hi - lo)[box[i]].prod()) < 0.9
+    assert refuted_sets > 50 and lost_volume > 200           # it does something
+
+
+def test_cut_is_exact_at_its_edge():
+    """x <= 1/3 as one row, and x >= 1/3 with x <= 1/3 as two: the point stays."""
+    third = 1.0 / 3.0
+    C, margin = torch.tensor([[[3.0], [-3.0]]]).double(), torch.tensor([[-1.0, -2.0]]).double()
+    refuted, _, lo, hi = _cut(margin, C, torch.as_tensor(_sums([0, 1], 2))[None], torch.tensor([0]), 1)
+    assert not refuted[0] and lo[0, 0] <= third <= hi[0, 0] and hi[0, 0] - lo[0, 0] < 1e-9
+    margin[0, 1] += 1e-9                                        # x >= 1/3 + 1e-9 / 3
+    assert _cut(margin, C, torch.as_tensor(_sums([0, 1], 2))[None], torch.tensor([0]), 1)[0][0]
+
+
+def test_cut_ignores_rows_without_a_bound():
+    C, margin = torch.ones((2, 1, 2), dtype=torch.float64), torch.tensor([[-np.inf], [np.nan]])
+    C[1] = np.nan
+    refuted, _, lo, hi = _cut(margin.double(), C, torch.ones((2, 1, 1), dtype=torch.float64), torch.tensor([0, 1]), 2)
+    assert not refuted.any() and (lo == 0).all() and (hi == 1).all()
+
+
+@pytest.mark.parametrize("build,seed", [(products, 2), (dense, 1), (curves, 3)])
+def test_what_a_search_drops_is_safe(tmp_path, monkeypatch, build, seed):
+    """The final parts, those refuted or cut away, hold no unsafe point: with
+    several rows in a set and thresholds that some points nearly reach."""
     import n2v.refine.graph_split as module
-    rng, closed = np.random.default_rng(2), []
-    graph, _ = lowered(tmp_path, products, 2)
-    lb, ub = boxes(rng, 3, 0.8)
+    rng, seen = np.random.default_rng(seed), []
+    graph, _ = lowered(tmp_path, build, seed)
+    lb, ub = boxes(rng, 1, 0.8)
+    x = points(rng, lb[0], ub[0], 40_000)
+    y = graph(torch.as_tensor(x)).numpy()
     rows = rng.normal(size=(3, graph.outputs))
-    values = [least(graph, row, l, u, rng) for row, l, u in zip(rows, lb, ub)]
-    regions = [Region(l, u, [LinearSpec(row[None], np.array([v - 0.15 * (1 + abs(v))]))]) for l, u, row, v in zip(lb, ub, rows, values)]
+    values = y @ rows.T
+    g = rare(values, 40)                        # a set with three rows that few of the points satisfy
+    unsafe = x[(values <= g).all(1)]
+    assert len(unsafe) >= 40
+    region = Region(lb[0], ub[0], [LinearSpec(rows, g)])
 
-    class Seen(GraphBatch):
-        def __init__(self, net, low, high, *rest):
-            super().__init__(net, low, high, *rest)
-            self.ends = low, high
+    class Blind(torch.nn.Module):
+        """The network, with a value for the candidates that is never unsafe."""
+        def __init__(self):
+            super().__init__()
+            self.ops, self.inputs, self.outputs, self.terms = graph.ops, graph.inputs, graph.outputs, graph.terms
 
-        def outputs(self, G, g, losses=None):
-            margin, C = super().outputs(G, g, losses)
-            for i in np.flatnonzero((margin > 0).all(1).numpy()):
-                closed.append((self.ends[0][i], self.ends[1][i], G[i].numpy()))
-            return margin, C
-    monkeypatch.setattr(module, "GraphBatch", Seen)
-    found = verify_regions(graph, regions, 120.0, tighten=(False,))
-    assert found.status == [Status.UNSAT] * 3 and len(closed) > 30
-    for l, u, region in zip(lb, ub, regions):
-        mine = [(a, b) for a, b, G in closed if np.array_equal(G, region.specs[0].G)]
-        low, high = np.array([a for a, _ in mine]), np.array([b for _, b in mine])
-        x = points(rng, l, u, 3000)
-        assert all(((low <= p) & (p <= high)).all(1).any() for p in x)
+        def forward(self, x):
+            return torch.full((len(x), graph.outputs), np.nan, dtype=torch.float64)
+
+    class Seen(module._Search):
+        def halve(self, low, high, *rest):
+            seen.append((low, high))
+            super().halve(low, high, *rest)
+    monkeypatch.setattr(module, "_Search", Seen)
+    for tighten in (False, True):
+        seen.clear()
+        found = verify_regions(Blind(), [region], 60.0, tighten=(tighten,), max_boxes=3000)
+        assert found.status == [Status.UNKNOWN] and len(seen) > 5
+        vary = ub[0] > lb[0]
+        # In every wave each unsafe point is in a part that goes on, down to the deepest wave of its parts.
+        for p in unsafe[:, vary]:
+            inside = [((low <= p) & (p <= high)).all(1) for low, high in seen]
+            smallest = min((high - low)[i].prod(1).min() for i, (low, high) in zip(inside, seen) if i.any())
+            assert inside[0].any() and smallest < 0.2 * (ub - lb)[0][vary].prod()
+    # The same search is a proof when no point can be unsafe.
+    region = Region(lb[0], ub[0], [LinearSpec(rows, values.min(0) - 0.5 * values.std(0))])
+    assert verify_regions(graph, [region], 60.0).status == [Status.UNSAT]
+
+
+def test_the_open_parts_cover_every_unsafe_point(tmp_path, monkeypatch):
+    """Stop a search at any time: an unsafe point lies in an open part."""
+    import n2v.refine.graph_split as module
+    made = []
+
+    class Kept(module._Search):
+        def __init__(self, *args):
+            super().__init__(*args)
+            made.append(self)
+    monkeypatch.setattr(module, "_Search", Kept)
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        graph, _ = lowered(tmp_path, BUILDERS[seed % 3], seed)
+        lb, ub = boxes(rng, 1, 0.6)
+        x = points(rng, lb[0], ub[0], 30_000)
+        values = graph(torch.as_tensor(x)).numpy() @ (rows := rng.normal(size=(2, graph.outputs))).T
+        g = rare(values, 100)
+        unsafe = x[(values <= g).all(1)][:, ub[0] > lb[0]]
+        assert len(unsafe) >= 100
+        real = module.GraphNet.forward
+        monkeypatch.setattr(module.GraphNet, "forward", lambda self, x: torch.full((len(x), self.outputs), np.nan, dtype=torch.float64))
+        for limit in (1, 20, 300, 2000):
+            made.clear()
+            found = verify_regions(graph, [Region(lb[0], ub[0], [LinearSpec(rows, g)])], 60.0, tighten=(False,), max_boxes=limit)
+            assert found.status == [Status.UNKNOWN]
+            low, high = (np.concatenate([chunk[side] for chunk in made[0]._chunks]) for side in (0, 1))
+            assert all(((low <= p) & (p <= high)).all(1).any() for p in unsafe), (seed, limit)
+        monkeypatch.setattr(module.GraphNet, "forward", real)
 
 
 def test_a_box_that_cannot_be_halved_is_no_proof(tmp_path):

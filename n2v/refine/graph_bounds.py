@@ -8,13 +8,18 @@ One forward pass gives each value v of the network a form over the box,
 with one column of A for each of the k inputs that change, and an interval,
 which is better where a value cannot be negative. It costs about k + 5
 evaluations of the network, whatever the widths are. A nonlinear operation
-takes the interval [l, u] of its argument and is replaced there by a line with a constant below and one above. A product
-x y of two values with centres p, q and radii s, t is within s t of
-q x + p y - p q (McCormick, the mean of the two planes).
+takes the interval [l, u] of its argument and is replaced there by a line with
+a constant below and one above. A product x y of two values with centres p, q
+and radii s, t is within s t of q x + p y - p q (McCormick, the mean of the
+two planes).
 
 A backward pass (CROWN) then bounds rows of the output, and on request the
 arguments of ReLUs that the forms leave undecided. It is tighter, since
-errors with opposite signs cancel in the coefficients.
+errors with opposite signs cancel in the coefficients. It also bounds the
+products together. With the forms of both factors around their centres, what
+the planes leave of a row is e' Q e with one matrix Q for all products, plus
+the terms with d. For a sum such as x' P x with P positive definite this is
+at least 0, while the products one by one lose the sum of all s t.
 
 Rounding. Everything is float64. A computed number differs from the exact one
 by at most K times the sum of the magnitudes that went into it, where K is
@@ -37,6 +42,7 @@ from n2v.utils.ns_certificate import _SAFETY, _gamma
 
 _U = 2.0 ** -53
 _ELEMENTARY = 2.0 ** -44            # the error of sigmoid and tanh, with a reserve
+_JOINT = 12                         # changing inputs up to which the products are bounded jointly
 
 
 def _middle(lo: torch.Tensor, hi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -56,6 +62,13 @@ def _lines(kind: str, l: torch.Tensor, u: torch.Tensor):
         ends = torch.maximum(l * (l - slope), u * (u - slope))
         size = (l.abs() + u.abs()) ** 2
         return slope, -slope ** 2 / 4 - 8 * _U * size, ends + 16 * _U * size
+    if kind == "cube":                      # x^3 - s x is least at t and greatest at -t, t = sqrt(s / 3), or at an end
+        slope = l * l + l * u + u * u
+        t = torch.sqrt(slope / 3)
+        ends, turn = torch.stack([l * (l * l - slope), u * (u * u - slope)]), 2 * t ** 3
+        pad = 32 * _U * (l.abs() + u.abs()) ** 3
+        return (slope, torch.where(u > 0, torch.minimum(ends.amin(0), -turn), ends.amin(0)) - pad,
+                torch.where(l < 0, torch.maximum(ends.amax(0), turn), ends.amax(0)) + pad)
     if kind == "reciprocal":                # 1/x + s x is least at 1/sqrt(s), with the value 2 sqrt(s)
         steep = 1 / (l * u)
         size = 1 / l + 1 / u + steep * u
@@ -78,10 +91,34 @@ def _range(kind: str, l: torch.Tensor, u: torch.Tensor):
         far = torch.maximum(l.abs(), u.abs())
         near = torch.where((l <= 0) & (u >= 0), 0.0, torch.minimum(l.abs(), u.abs()))
         return near ** 2 * (1 - 4 * _U), far ** 2 * (1 + 4 * _U)
+    if kind == "cube":
+        low, high = l ** 3, u ** 3
+        return low - 4 * _U * low.abs(), high + 4 * _U * high.abs()
     if kind == "reciprocal":
         return 1 / u * (1 - 4 * _U), 1 / l * (1 + 4 * _U)
     low, high = (torch.sigmoid if kind == "sigmoid" else torch.tanh)(torch.stack([l, u]))
     return low - _ELEMENTARY, high + _ELEMENTARY
+
+
+def _least_quadratic(Q: torch.Tensor) -> torch.Tensor:
+    """A lower bound of e' Q e over e in [-1, 1]^k, for Q (..., k, k).
+
+    If Q - diag(d) is positive semidefinite, then e' Q e >= sum d_i e_i^2,
+    which is at least the sum of the negative d_i. Two choices of d: from the
+    rows (Gershgorin), and the least eigenvalue for all i, with a reserve for
+    the error of its computation.
+    """
+    k = Q.shape[-1]
+    S = (Q + Q.transpose(-1, -2)) / 2
+    diagonal = S.diagonal(dim1=-2, dim2=-1)
+    least = (diagonal - (S.abs().sum(-1) - diagonal.abs())).clamp_max(0.0).sum(-1)
+    # An eigenvalue helps only if some diagonal entry is positive.
+    some = (least < 0) & (diagonal > 0).any(-1) & torch.isfinite(least)
+    if some.any():
+        part = S[some]
+        eigen = torch.linalg.eigvalsh(part)[..., 0] - 1e-9 * part.abs().sum((-1, -2))
+        least[some] = torch.maximum(least[some], k * eigen.clamp_max(0.0))
+    return least
 
 
 class GraphBatch:
@@ -106,16 +143,18 @@ class GraphBatch:
         lb, ub = (torch.as_tensor(np.asarray(end), dtype=torch.float64) for end in (lb, ub))
         self.boxes, n = lb.shape
         self.vary = torch.as_tensor(np.flatnonzero((ub > lb).any(0).numpy()) if vary is None else vary)
-        self.K = 2 * _SAFETY * _gamma(net.terms + 4 * len(self.vary) + 16)
+        self.K = 2 * _SAFETY * _gamma(net.terms + 4 * len(self.vary) + 2 * len(self.vary) ** 2 + 16)
         self.valid = torch.ones(self.boxes, dtype=torch.bool)
         self.c: List[torch.Tensor] = []
         self.A: List[torch.Tensor] = []
         self.r: List[torch.Tensor] = []
         self.lo: List[torch.Tensor] = []
         self.hi: List[torch.Tensor] = []
+        self.half: List[torch.Tensor] = []          # at least |v - c|
         self.size: List[torch.Tensor] = []          # at least |v|, and at least the sum of the parts of the form
         self.cost: Dict[int, torch.Tensor] = {}     # for affine operations: M |x| + |b|
         self.lines: Dict[int, tuple] = {}           # for the others: what the backward pass needs
+        self.joint: Dict[int, tuple] = {}           # for products: which are bounded jointly, and what that leaves
         centre, self.radius = _middle(lb, ub)
         A = torch.zeros((self.boxes, len(self.vary), n), dtype=torch.float64)
         A[:, torch.arange(len(self.vary)), self.vary] = self.radius[:, self.vary]
@@ -139,6 +178,7 @@ class GraphBatch:
         self.c.append(c)
         self.A.append(A)
         self.r.append(r)
+        self.half.append(half)
         self.lo.append(low if lo is None else torch.maximum(low, lo))
         self.hi.append(high if hi is None else torch.minimum(high, hi))
         self.size.append(size)
@@ -177,8 +217,15 @@ class GraphBatch:
     def _product(self, j, op) -> None:
         a, b = op.of
         (p, s), (q, t) = _middle(self.lo[a], self.hi[a]), _middle(self.lo[b], self.hi[b])
+        # Around the centres of the forms, unless an interval is clearly better.
+        joint = self.half[a] * self.half[b] <= 1.5 * s * t
+        p, s = torch.where(joint, self.c[a], p), torch.where(joint, self.half[a], s)
+        q, t = torch.where(joint, self.c[b], q), torch.where(joint, self.half[b], t)
         size = q.abs() * self.size[a] + p.abs() * self.size[b] + (p * q).abs() + s * t
         self.lines[j] = q, p, -p * q, s * t, size
+        # What is left of s t without the product of the linear parts, where that one is bounded jointly.
+        rest = s * t - self.A[a].abs().sum(1) * self.A[b].abs().sum(1)
+        self.joint[j] = joint, rest.clamp_min(0.0) + self.K * s * t
         ends = torch.stack([x * y for x in (self.lo[a], self.hi[a]) for y in (self.lo[b], self.hi[b])])
         pad = 4 * _U * ends.abs().amax(0)
         self._store(q * self.c[a] + p * self.c[b] - p * q, q[:, None] * self.A[a] + p[:, None] * self.A[b],
@@ -213,8 +260,8 @@ class GraphBatch:
             last: The number of the operation.
             rows: The coefficients, (N, R, width).
             box: For each of the N the number of its box. None for all boxes in order.
-            losses: Receives for each nonlinear operation what its lines take
-                from each row, entry by entry, (N, R, width).
+            losses: Receives for each nonlinear operation how far each row
+                can lie above the line in use, entry by entry, (N, R, width).
 
         Returns:
             The bounds (N, R), and the coefficients of the inputs (N, R, n) in
@@ -225,6 +272,8 @@ class GraphBatch:
 
         L: Dict[int, torch.Tensor] = {last: rows}
         shape, total, cost = rows.shape[:2], 0.0, 0.0
+        k = len(self.vary)
+        Q, single, rests, products = 0.0, 0.0, 0.0, False
 
         def add(j, part):
             nonlocal cost
@@ -248,7 +297,14 @@ class GraphBatch:
             cost = cost + (size * sizes).sum(-1)
             if op.kind == "product":                    # low and high are here the constant and the radius
                 loss = size * high
-                total = total + (C * low - loss).sum(-1)
+                total = total + (C * low).sum(-1)
+                single = single + loss.sum(-1)
+                if k <= _JOINT:
+                    joint, rest = map(of, self.joint[j])
+                    a, b = ((x if box is None else x[box]) for x in (self.A[op.of[0]], self.A[op.of[1]]))
+                    Q = Q + torch.einsum("nrkw,nlw->nrkl", (C * joint)[:, :, None] * a[:, None], b)
+                    rests = rests + torch.where(joint, size * rest, loss).sum(-1)
+                products = True
                 if losses is not None:
                     losses[j] = loss
                 add(op.of[0], C * first)
@@ -263,6 +319,11 @@ class GraphBatch:
                 losses[j] = size * gap
             total = total + (C * torch.where(positive, low, high)).sum(-1)
             add(op.of[0], C * torch.where(positive, first, slope))
+        if products:
+            lost = single
+            if k <= _JOINT:
+                lost = torch.minimum(single, rests - _least_quadratic(Q))
+            total = total - lost
         C = L.pop(0, None)
         if C is None:
             C = rows.new_zeros((*shape, self.net.inputs))
@@ -277,15 +338,16 @@ class GraphBatch:
         margin = low - g - 4 * _U * (low.abs() + g.abs())
         return torch.where(self.valid[:, None], margin, -np.inf), C
 
-    def effects(self, C: torch.Tensor, losses: dict, row: torch.Tensor) -> torch.Tensor:
-        """How much each changing input matters for the bound of one row per
-        box, (B, k): its part of the linear function, and its share in the
-        intervals from which the lines of each operation lose."""
-        at = torch.arange(self.boxes)
-        effect = C[at, row][:, self.vary].abs() * self.radius[:, self.vary]
+    def effects(self, C: torch.Tensor, losses: dict, weights: torch.Tensor) -> torch.Tensor:
+        """How much each changing input matters for the bound of a sum of the
+        rows with the weights (B, R), (B, k): its part of the linear function,
+        and its share in the intervals on which the operations leave their
+        lines."""
+        weights = weights[:, None]
+        effect = (weights @ C)[:, 0][:, self.vary].abs() * self.radius[:, self.vary]
         for j, loss in losses.items():
             for s in self.net.ops[j].of:
                 parts = self.A[s].abs()
                 share = parts / (parts.sum(1, keepdim=True) + self.r[s][:, None] + 1e-300)
-                effect = effect + (share * loss[at, row][:, None]).sum(-1)
+                effect = effect + (share * (weights @ loss)).sum(-1)
         return effect

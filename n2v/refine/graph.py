@@ -173,7 +173,7 @@ class Convolution:
 @dataclass
 class Op:
     """One operation. `kind` is "input", "affine" (the sum of maps of the
-    values `of`, plus b), "relu", "square", "reciprocal", "sigmoid", "tanh" or
+    values `of`, plus b), "relu", "square", "cube", "reciprocal", "sigmoid", "tanh" or
     "product" (entry by entry, of two values)."""
 
     kind: str
@@ -219,8 +219,8 @@ def evaluate(op: Op, x: List[torch.Tensor], batch: int) -> torch.Tensor:
         return y
     if op.kind == "product":
         return x[0] * x[1]
-    return {"relu": torch.relu, "square": torch.square, "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid,
-            "tanh": torch.tanh}[op.kind](x[0])
+    return {"relu": torch.relu, "square": torch.square, "cube": lambda v: v * v * v,
+            "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid, "tanh": torch.tanh}[op.kind](x[0])
 
 
 # ---------------------------------------------------------------------------
@@ -458,8 +458,9 @@ class _Reader:
             axes, keep = (getattr(module, name, getattr(module, "_" + name, None)) for name in ("axes", "keepdims"))
             return self.reduce_sum(self.get(args[0]), axes, bool(keep))
         if kind is OnnxPow and module.broadcast is None and not self.depends(args[1]):
-            if self.value[args[1]].numel() == 1 and self.value[args[1]].item() == 2:
-                return self.nonlinear("square", self.get(args[0]))
+            power = self.value[args[1]]
+            if power.numel() == 1 and power.item() in (2, 3):
+                return self.nonlinear("square" if power.item() == 2 else "cube", self.get(args[0]))
         for torch_kind, name in ((nn.ReLU, "relu"), (nn.Sigmoid, "sigmoid"), (nn.Tanh, "tanh")):
             if kind is torch_kind or (name == "tanh" and kind is OnnxFunction and module.function is torch.tanh):
                 x = self.get(args[0])
