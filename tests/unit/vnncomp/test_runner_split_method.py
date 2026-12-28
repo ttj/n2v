@@ -43,6 +43,8 @@ def _spec(path, unsafe, boxes=((0.1, 0.3),)):
 
 @pytest.fixture
 def split_only(monkeypatch):
+    """No splits of layer chains before the reach method."""
+    monkeypatch.setattr(R, "_split_stages", lambda chain: ())
     monkeypatch.setattr(R, "get_config", lambda *a, **k: {
         "reach_methods": [("split", {"seconds": 5})], "n_rand": 50, "falsify_method": "random"})
 
@@ -107,7 +109,7 @@ def test_the_categories_use_it(category):
     assert ("split", {}) in R.get_config(category, "x.onnx", "y.vnnlib")["reach_methods"]
 
 
-def test_the_time_left_limits_the_search(tmp_path, monkeypatch):
+def test_the_time_left_limits_the_search(tmp_path, split_only, monkeypatch):
     """The search ends before the alarm of the runner, also in the second of two regions."""
     seen = []
 
