@@ -94,9 +94,10 @@ BENCHMARK_CONFIGS = {
     },
 
     'challenging_certified_training_2026': {
-        # CNN7: exact never finishes (burns the whole budget) -> approx-only (sound);
-        # random falsify (PGD too slow on CNN7, like cifar100/tinyimagenet).
-        'reach_methods': [('split', {}), ('approx', {})],
+        # CNN7 with 12,288 inputs and 17 to 35 million weights: star sets run out of
+        # memory, so only the engine is left. Random falsify (PGD too slow on CNN7,
+        # like cifar100/tinyimagenet).
+        'reach_methods': [('split', {})],
         'n_rand': 100,
         'falsify_method': 'random',
     },
