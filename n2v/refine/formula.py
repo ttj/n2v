@@ -36,7 +36,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v.refine.graph import GraphNet, _constant, _Unsupported, lower_graph, with_errors_of_a_run
+from n2v.refine.graph import GraphNet, Unsupported, _constant, lower_graph, with_errors_of_a_run
 from n2v.utils.vnnlib2 import evaluate_ast
 
 Row = Tuple[tuple, tuple]           # (a, b) stands for a - b <= 0
@@ -208,7 +208,7 @@ def lower_rows(model: nn.Module, input_shape, rows: Sequence[Row],
             step = {"+": lambda a, b: reader.sum(a, b, 1.0), "-": lambda a, b: reader.sum(a, b, -1.0),
                     "*": reader.product, "/": reader.quotient}.get(op)
             if step is None:
-                raise _Unsupported(f"the operation {op!r} in the property")
+                raise Unsupported(f"the operation {op!r} in the property")
             return functools.reduce(step, parts)
         return reader.concatenation([reader.sum(value(a), value(b), -1.0) for a, b in rows], 0)
 

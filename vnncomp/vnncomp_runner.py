@@ -84,7 +84,7 @@ from n2v.refine import LinearSpec, Status, verify_refine_input_crown, verify_ref
 from n2v.nn.relational import coupling_holds  # noqa: E402
 from n2v.refine.chain import linear_relu_chain  # noqa: E402
 from n2v.refine.formula import TooManySets, lower_rows, unsafe_sets  # noqa: E402
-from n2v.refine.graph import GraphNet, _Unsupported, agrees, lower_graph, with_errors_of_a_run  # noqa: E402
+from n2v.refine.graph import GraphNet, Unsupported, agrees, lower_graph, with_errors_of_a_run  # noqa: E402
 from n2v.refine.graph_split import Region, verify_regions  # noqa: E402
 from n2v.refine.pair import box_of_equal_inputs, coupled_chain  # noqa: E402
 from n2v.refine.sign_regions import prove_by_signs  # noqa: E402
@@ -865,7 +865,7 @@ def _graph_of(model, raw_dims, pairs, input_type, chain, runs_in_32_bits=False):
     inputs change in a region, a part has no bounds, the maps are large, or
     the splits of a chain do the same. With `runs_in_32_bits` the bounds also
     hold for a run of the network in 32 bits; an operation whose error in such
-    a run is not known raises `_Unsupported`."""
+    a run is not known raises `Unsupported`."""
     boxes = [_proof_box(pair["lb"], pair["ub"], input_type) for pair in pairs]
     changing = max((int(np.count_nonzero(np.ravel(high) > np.ravel(low))) for low, high in boxes), default=0)
     share = next((share for most, share in _GRAPH_SHARE if changing <= most), None)
@@ -1095,7 +1095,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None, runs_in_32_b
                     return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
             for index in proved:
                 del open_pairs[index]
-        except _Unsupported as e:
+        except Unsupported as e:
             stages.append(_stage(name, "unsupported", began, str(e)))
             return None
         except Exception as e:  # noqa: BLE001

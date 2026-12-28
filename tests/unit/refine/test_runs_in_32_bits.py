@@ -9,7 +9,7 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
-from n2v.refine.graph import GraphNet, _Unsupported, lower_graph, with_errors_of_a_run
+from n2v.refine.graph import GraphNet, Unsupported, lower_graph, with_errors_of_a_run
 from n2v.refine.graph_bounds import GraphBatch
 from n2v.utils.model_loader import load_onnx
 from tests.unit.refine.test_graph_bounds import N, Net, curves, dense, images, products
@@ -60,7 +60,7 @@ def test_a_run_of_onnx_runtime_lies_in_the_bounds(tmp_path, build, seed):
 def test_an_approximation_is_refused(tmp_path):
     writer = Net(np.random.default_rng(0))
     path = writer.save(tmp_path / "net.onnx", *curves(writer))
-    with pytest.raises(_Unsupported, match="32 bits"):
+    with pytest.raises(Unsupported, match="32 bits"):
         lowered(load_onnx(path).eval(), N)
 
 

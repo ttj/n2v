@@ -60,7 +60,7 @@ _LEAST = 1e-250             # products of constants below this are refused
 _DENSE = 0.15
 
 
-class _Unsupported(Exception):
+class Unsupported(Exception):
     """The network has a part that the bounds do not know."""
 
 
@@ -198,7 +198,7 @@ class Convolution(_Movable):
                                  nn.ConvTranspose1d: (F.conv_transpose1d, F.conv1d),
                                  nn.ConvTranspose2d: (F.conv_transpose2d, F.conv2d)}[type(module)]
         if module.padding_mode != "zeros" or isinstance(module.padding, str):
-            raise _Unsupported("a convolution with another padding")
+            raise Unsupported("a convolution with another padding")
         self.turned = isinstance(module, (nn.ConvTranspose1d, nn.ConvTranspose2d))
         self.weight = module.weight.detach().double()
         self.before, self.after = tuple(before[1:]), tuple(after[1:])
@@ -302,7 +302,7 @@ def with_errors_of_a_run(ops: List[Op]) -> List[Op]:
     rounding. A ReLU and a floor are exact.
 
     Raises:
-        _Unsupported: The accuracy of an operation is not known: it is an
+        Unsupported: The accuracy of an operation is not known: it is an
             approximation that differs from library to library.
     """
     out = []
@@ -311,7 +311,7 @@ def with_errors_of_a_run(ops: List[Op]) -> List[Op]:
                  # the products of a row, its constant, and the roundings behind the entries
                  "affine": sum(m.row_terms for m in op.maps) + op.k + 1}.get(op.kind)
         if count is None:
-            raise _Unsupported(f"the error of {op.kind!r} in 32 bits is not known")
+            raise Unsupported(f"the error of {op.kind!r} in 32 bits is not known")
         if op.kind not in ("input", "relu", "floor"):
             share = torch.as_tensor(count, dtype=torch.float64).expand(op.width) * 2.0 ** -24
             op = replace(op, run=torch.where(share < 0.5, share / (1 - share), torch.inf) * (1 + 2.0 ** -40))
@@ -349,7 +349,7 @@ def _no_underflow(first, *others) -> None:
     """Refuse products that float64 cannot hold. The error of a number is counted as a share of its magnitude, and a
     product that becomes 0 has none."""
     if _least(first) * min(map(_least, others), default=np.inf) < _LEAST:
-        raise _Unsupported("numbers whose product is too small for float64")
+        raise Unsupported("numbers whose product is too small for float64")
 
 
 @dataclass
@@ -392,7 +392,7 @@ class _Linear:
 def _constant(value) -> _Linear:
     value = np.asarray(value.detach().cpu().numpy() if torch.is_tensor(value) else value, dtype=np.float64)
     if not np.isfinite(value).all():
-        raise _Unsupported("a constant that is not finite")
+        raise Unsupported("a constant that is not finite")
     return _Linear(value.shape, {}, value.reshape(-1), np.abs(value).reshape(-1))
 
 
@@ -556,7 +556,7 @@ class _Reader:
         if not isinstance(node, fx.Node):
             return _constant(node)
         if self.of.get(node) is None:
-            raise _Unsupported(f"the constant {node}")
+            raise Unsupported(f"the constant {node}")
         return self.of[node]
 
     # ---- the kinds of nodes ----
@@ -589,14 +589,14 @@ class _Reader:
         shape = np.broadcast_shapes(first.shape, second.shape)
         first, second = first.broadcast(shape), second.broadcast(shape)
         if second.k or not second.b.all():
-            raise _Unsupported("a division by a computed constant or by 0")
+            raise Unsupported("a division by a computed constant or by 0")
         inverse = 1.0 / second.b
         return first.scaled(inverse, np.abs(inverse), 1)
 
     def matrix_product(self, first: _Linear, second: _Linear) -> _Linear:
         """The product of two tensors of which one is constant, as numpy's matmul."""
         if first.parts and second.parts:
-            raise _Unsupported("a product of two matrices that depend on the input")
+            raise Unsupported("a product of two matrices that depend on the input")
         # A vector is a matrix with one row on the left, with one column on the right, and the result has no such axis.
         if len(first.shape) == 1 or len(second.shape) == 1:
             row, column = len(first.shape) == 1, len(second.shape) == 1
@@ -609,7 +609,7 @@ class _Reader:
         if turned:
             first, second = self.transposed(second), self.transposed(first)
         if len(second.shape) != 2 or first.shape[-1] != second.shape[0]:
-            raise _Unsupported("a product with more than one constant matrix")
+            raise Unsupported("a product with more than one constant matrix")
         q, r = second.shape
         out = self.last_axis(first, second.b.reshape(q, r), second.b_size.reshape(q, r), second.k)
         return self.transposed(out) if turned else out
@@ -626,7 +626,7 @@ class _Reader:
         blocks, shape = x.b.size // C.shape[0], (*x.shape[:-1], C.shape[1])
         if x.parts and blocks * np.count_nonzero(size) > _MAX_ENTRIES:
             if k:
-                raise _Unsupported("a large computed matrix")
+                raise Unsupported("a large computed matrix")
             linear = LastAxis(np.array(C), blocks)
             zero = torch.zeros(linear.rows, dtype=torch.float64)
             return self.add(Op("affine", linear.rows, (self.operation(x),), (linear,), zero, zero), shape)
@@ -643,7 +643,7 @@ class _Reader:
 
     def normalization(self, module, x: _Linear) -> _Linear:
         if module.training or module.running_var is None:
-            raise _Unsupported("a normalization by the batch")
+            raise Unsupported("a normalization by the batch")
         mean, var, weight, bias = (other if p is None else p.detach().double().numpy() for p, other in (
             (module.running_mean, None), (module.running_var, None), (module.weight, np.ones(module.num_features)),
             (module.bias, np.zeros(module.num_features))))
@@ -657,7 +657,7 @@ class _Reader:
 
     def convolution(self, module, x: _Linear, after) -> _Linear:
         if len(x.shape) != len(module.kernel_size) + 2 or x.shape[0] != 1 or not x.parts:
-            raise _Unsupported("a convolution of several samples or of a constant")
+            raise Unsupported("a convolution of several samples or of a constant")
         linear = Convolution(module, x.shape, after)
         b = torch.zeros(after[1], dtype=torch.float64) if module.bias is None else module.bias.detach().double()
         b = b.reshape(-1, *[1] * len(module.kernel_size)).expand(after[1:]).reshape(-1).clone()
@@ -667,13 +667,13 @@ class _Reader:
         """The value of a node, or a tuple of values."""
         module, args = self.model.get_submodule(node.target), node.args
         if node.kwargs:
-            raise _Unsupported("arguments by name")
+            raise Unsupported("arguments by name")
         kind = type(module)
         if kind in _MOVES or (kind is nn.Dropout and not module.training) or kind is OnnxResize:
             return self.move(module, node)
         if kind is OnnxCast:
             if not module.torch_dtype.is_floating_point:
-                raise _Unsupported("a cast to whole numbers")
+                raise Unsupported("a cast to whole numbers")
             return self.get(args[0])
         if kind is OnnxNeg:
             return self.get(args[0]).scaled(*(np.full(self.get(args[0]).b.size, s) for s in (-1.0, 1.0)), -1)
@@ -716,13 +716,13 @@ class _Reader:
                 if name == "relu" and not x.parts:              # changes no value by more than its error
                     return _Linear(x.shape, {}, np.maximum(x.b, 0.0), x.b_size, x.k)
                 return self.nonlinear(name, x)
-        raise _Unsupported(f"the module {kind.__name__}")
+        raise Unsupported(f"the module {kind.__name__}")
 
     def move(self, module, node: fx.Node) -> Any:
         """A module that only moves entries is applied to their numbers."""
         x = self.get(node.args[0])
         if any(isinstance(a, fx.Node) and self.depends(a) for a in node.args[1:]):
-            raise _Unsupported("positions that depend on the input")
+            raise Unsupported("positions that depend on the input")
         others = [self.value[a] if isinstance(a, fx.Node) else a for a in node.args[1:]]
         # A mean of numbers can be a number too, so the entries are compared with other values.
         values = torch.rand(x.b.size, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
@@ -733,10 +733,10 @@ class _Reader:
         def read(index, moved):
             index = index.numpy()
             if (index != np.round(index)).any() or (index.size and (index.min() < 0 or index.max() >= x.b.size)):
-                raise _Unsupported("a module that calculates")
+                raise Unsupported("a module that calculates")
             index = index.astype(np.int64)
             if not np.array_equal(values.numpy()[index], moved.numpy()):
-                raise _Unsupported("a module that calculates")
+                raise Unsupported("a module that calculates")
             return x.rows(index, index.shape)
         return tuple(map(read, out, again)) if isinstance(out, (tuple, list)) else read(out, again)
 
@@ -771,8 +771,8 @@ class _Reader:
             elif node.op == "call_function" and node.target is operator.getitem and isinstance(node.args[1], int):
                 self.of[node] = self.of[node.args[0]][node.args[1]]
             else:
-                raise _Unsupported(f"the node {node}")
-        except _Unsupported:
+                raise Unsupported(f"the node {node}")
+        except Unsupported:
             if any(self.depends(a) for a in inputs):
                 raise
             self.of[node] = None
@@ -805,7 +805,7 @@ def lower_graph(model: nn.Module, input_shape, reasons: Optional[list] = None, o
         with torch.no_grad():
             run.run(torch.zeros(tuple(input_shape), dtype=dtype))
         ops = _operations(model, run.of, inputs[0], nodes, outputs)
-    except _Unsupported as reason:
+    except Unsupported as reason:
         return refuse(reason)
     except (RuntimeError, TypeError, ValueError, IndexError, NotImplementedError) as error:
         return refuse(f"{type(error).__name__}: {error}")
@@ -813,7 +813,7 @@ def lower_graph(model: nn.Module, input_shape, reasons: Optional[list] = None, o
     if outputs is None and _has_curves(ops):
         try:
             merged = _operations(model, run.of, inputs[0], nodes, curves=True)
-        except (_Unsupported, RuntimeError, TypeError, ValueError, IndexError, NotImplementedError):
+        except (Unsupported, RuntimeError, TypeError, ValueError, IndexError, NotImplementedError):
             return net                                  # the operations one by one are right too
         if any(op.kind == "piecewise" for op in merged):
             net, plain = GraphNet(merged).eval(), net
@@ -827,12 +827,12 @@ def _operations(model: fx.GraphModule, value: Dict[fx.Node, Any], x: fx.Node, no
     for n in nodes:
         if n.op == "output":
             if not isinstance(n.args[0], fx.Node):
-                raise _Unsupported("several outputs")
+                raise Unsupported("several outputs")
             end = reader.get(n.args[0])
             if outputs is not None:
                 end = outputs(reader, reader.get(x), end)
             if not end.parts:
-                raise _Unsupported("the output is constant")
+                raise Unsupported("the output is constant")
             reader.add(Op("affine", end.b.size, tuple(sorted(end.parts)),
                           tuple(Matrix(*end.parts[j]) for j in sorted(end.parts)), torch.as_tensor(np.array(end.b)),
                           torch.as_tensor(np.array(end.b_size)), end.k), end.shape)
