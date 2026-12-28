@@ -164,6 +164,7 @@ class _Loader:
             raise NotImplementedError("the output of the network is not its last layer")
         if len(self.shapes[last]) != 1:
             self.add("view", [last], (1, int(np.prod(full))))
+        self.cancel()
 
     @staticmethod
     def inner(full):
@@ -354,6 +355,36 @@ class _Loader:
                               exact=at.get("alpha", 1.0) == 1.0 and at.get("beta", 1.0) == 1.0))
         else:
             self.refuse("not covered")
+
+    def cancel(self):
+        """Take out the ReLUs whose outputs only occur as v r(t) - v r(-t), which is v t.
+
+        Such pairs come from tools that write a linear layer with ReLUs. The numbers of the file have to be exactly
+        opposite, and all entries of the layer have to be in pairs. Then one entry t of each pair stays."""
+        reads = [x for op in self.ops for x in op.inputs]
+        for k, op in enumerate(self.ops):
+            before = next((a for a in self.ops[:k] if a.out == op.inputs[0]), None)
+            after = next((a for a in self.ops[k + 1:] if op.out in a.inputs), None)
+            if (op.kind != "relu" or before is None or after is None or not (before.exact and after.exact)
+                    or before.kind not in ("conv", "linear") or after.kind != before.kind
+                    or reads.count(before.out) != 1 or reads.count(op.out) != 1):
+                continue
+            n = len(before.W)
+            entries = torch.cat([before.W.reshape(n, -1), before.b.reshape(n, 1),
+                                 after.W.transpose(0, 1).reshape(n, -1)], 1) + 0.0          # no -0
+            alone, keep = {}, []
+            for i, (one, other) in enumerate(zip(entries.numpy(), (0.0 - entries).numpy())):
+                same = alone.get(other.tobytes())
+                if same:
+                    keep.append(same.pop())
+                else:
+                    alone.setdefault(one.tobytes(), []).append(i)
+            if 2 * len(keep) != n:
+                continue
+            before.W, before.b, before.size = before.W[keep], before.b[keep], before.size[keep]
+            after.W, op.kind = after.W[:, keep], "view"
+            for value in (before.out, op.out):
+                self.shapes[value] = (len(keep), *self.shapes[value][1:])
 
     def normalize(self, k, full, at, scale, shift, mean, var):
         """Multiply the normalization into the linear layer before it, if nothing else reads that layer.

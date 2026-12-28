@@ -295,6 +295,88 @@ def _padded(nodes, weights):
     weights["none"][2] = 1
 
 
+def _in_pairs(kind, change=None):
+    """Put a linear layer in front of a layer, written with ReLUs as r(t) - r(-t) = t for each entry t. ``change`` may
+    edit the vectors of the two entries of the first pair: weights, constant and the coefficients behind the ReLU."""
+    def edit(nodes, weights):
+        rng, conv = np.random.default_rng(5), kind == "Conv"
+        n, at = (4, "c3") if conv else (16, "h")
+        k = next(i for i, x in enumerate(nodes) if x.op_type == kind and x.output[0].startswith(at))
+        source, window = nodes[k].input[0], (3, 3) if conv else ()
+        A, b, V = (rng.standard_normal(z).astype(np.float32) for z in ((5, n, *window), 5, (n, 5, *window)))
+        A, b, V = np.concatenate([A, -A]), np.concatenate([b, -b]), np.concatenate([V, -V], 1)
+        if change:
+            change(A, b, V)
+        mix = rng.permutation(10)
+        weights.update(pair_A=A[mix], pair_b=b[mix], pair_V=V[:, mix], pair_c=rng.standard_normal(n).astype(np.float32))
+        more = dict(kernel_shape=[3, 3], pads=[1] * 4) if conv else dict(transB=1)
+        nodes[k].input[0] = "pair_out"
+        nodes[k:k] = [helper.make_node(kind, [source, "pair_A", "pair_b"], ["pair_in"], **more),
+                      helper.make_node("Relu", ["pair_in"], ["pair_relu"]),
+                      helper.make_node(kind, ["pair_relu", "pair_V", "pair_c"], ["pair_out"], **more)]
+    return edit
+
+
+def _relus(net):
+    return sum(op.kind == "relu" for op in net.ops)
+
+
+@pytest.mark.parametrize("kind", ["Conv", "Gemm"])
+def test_relus_that_cancel_in_pairs_are_gone(tmp_path, kind):
+    path = _file(tmp_path, 1, change=_in_pairs(kind))
+    net, (lb, ub) = cb.load_conv_onnx(path), _box(1, 0.1)
+    assert _relus(net) == 5                                     # as many as without the layer
+    x = _points(lb, ub, 20)
+    import onnxruntime as ort
+    out = ort.InferenceSession(str(path)).run(None, {"x": x.numpy().astype(np.float32)})[0]
+    np.testing.assert_allclose(net.forward(x.float().double())[len(net.shapes) - 1].numpy(), out, atol=1e-4)
+    st = cb.Search(net).layers(lb, ub, 5)
+    for value, z in net.forward(x).items():
+        assert (z >= st.lo[value]).all() and (z <= st.up[value]).all()
+
+
+def _next(x):
+    return np.nextafter(x, np.float32(np.inf))
+
+
+def _other_weight(A, b, V):
+    A.reshape(10, -1)[0, 1] = _next(A.reshape(10, -1)[0, 1])
+
+
+def _other_constant(A, b, V):
+    b[0] = _next(b[0])
+
+
+def _other_coefficient(A, b, V):
+    V[1, 5] = _next(V[1, 5])
+
+
+def _same_sign(A, b, V):
+    V[:, 5] *= -1                                               # r(t) + r(-t) = |t|
+
+
+@pytest.mark.parametrize("change", [_other_weight, _other_constant, _other_coefficient, _same_sign])
+@pytest.mark.parametrize("kind", ["Conv", "Gemm"])
+def test_relus_that_do_not_cancel_exactly_stay(tmp_path, kind, change):
+    assert _relus(_net(tmp_path, 1, change=_in_pairs(kind, change))) == 6
+
+
+def _read_twice(value):
+    """The values of a pair also go to the output."""
+    def edit(nodes, weights):
+        _in_pairs("Gemm")(nodes, weights)
+        weights["more"] = np.random.default_rng(6).standard_normal((OUT, 10)).astype(np.float32)
+        nodes[-1].output[0] = "y_less"
+        nodes += [helper.make_node("Gemm", [value, "more"], ["y_more"], transB=1),
+                  helper.make_node("Add", ["y_less", "y_more"], ["y"])]
+    return edit
+
+
+@pytest.mark.parametrize("value", ["pair_in", "pair_relu"])
+def test_pairs_that_another_layer_reads_stay(tmp_path, value):
+    assert _relus(_net(tmp_path, 1, change=_read_twice(value))) == 6
+
+
 def test_average_pooling(tmp_path):
     """Pooling is a convolution, and padding by nothing is no layer. The loader compares both with the file."""
     net = _net(tmp_path, 1, change=_pooled)
