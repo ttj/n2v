@@ -263,22 +263,28 @@ def test_relu_at_its_upper_end(low):
         assert abs(max(sum(parts), 0) - sum(form)) <= Fraction(float(y.r[0, i]))
 
 
-def test_maximum_of_values_that_differ_in_the_low_part():
-    """The centers tie in h, and their low parts differ by much less than their size."""
+@pytest.mark.parametrize("low,part", [(1e-9, 0.0), (0.0, 1e-36)])
+def test_maximum_of_values_that_nearly_tie(low, part):
+    """The values tie in h. Their low parts, or the parts of the symbol, differ by much less than the size of l."""
     rng = np.random.default_rng(13)
     net = cb.ConvNet([cb.Op("maxpool", 1, (0,), kernel=(2, 2), stride=(2, 2))], [(1, 40, 40), (1, 20, 20)])
     search = fb.ForwardSearch(net)
     search.room = lambda entries, used: 0
     h = torch.tensor(np.repeat(np.repeat(rng.standard_normal((1, 1, 20, 20)), 2, 2), 2, 3))
     l = torch.tensor(np.repeat(np.repeat(rng.standard_normal((1, 1, 20, 20)), 2, 2), 2, 3) * 1e-17
-                     * (1 + 1e-9 * rng.random((1, 1, 40, 40))))
-    y = search._maximum(net.ops[0], fb.Form(h, l, [], torch.zeros_like(h)))
+                     * (1 + low * rng.random((1, 1, 40, 40))))
+    G = torch.tensor(rng.standard_normal((1, 1, 40, 40)) * part)
+    search.count = 1
+    y = search._maximum(net.ops[0], fb.Form(h, l, [(0, G)], torch.zeros_like(h)))
+    new = y.G[0][1]
+    assert search.count == 1
     for i in range(20):
         for j in range(20):
-            true = max(Fraction(float(h[0, 0, a, b])) + Fraction(float(l[0, 0, a, b]))
-                       for a in (2 * i, 2 * i + 1) for b in (2 * j, 2 * j + 1))
-            gap = abs(true - Fraction(float(y.h[0, 0, i, j])) - Fraction(float(y.l[0, 0, i, j])))
-            assert not y.G and gap <= Fraction(float(y.r[0, 0, i, j]))
+            for e in (-1, 1):
+                true = max(sum(Fraction(float(z[0, 0, a, b])) for z in (h, l, e * G))
+                           for a in (2 * i, 2 * i + 1) for b in (2 * j, 2 * j + 1))
+                form = sum(Fraction(float(z[0, 0, i, j])) for z in (y.h, y.l, e * new))
+                assert abs(true - form) <= Fraction(float(y.r[0, 0, i, j]))
 
 
 def test_blocks_keep_their_symbols(monkeypatch):
