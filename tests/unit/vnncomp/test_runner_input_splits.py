@@ -81,7 +81,8 @@ def test_a_counterexample_that_the_replay_refuses_is_not_written(tmp_path, split
     assert out["result"] == R.RESULT_UNKNOWN and out["counterexample"] is None
 
 
-def test_another_network_goes_on_to_the_reach_methods(tmp_path, splits_only):
+def test_another_network_goes_on_to_the_reach_methods(tmp_path, splits_only, monkeypatch):
+    monkeypatch.setattr(R, "_graph_of", lambda *a: None)
     net = save_onnx(tmp_path, [helper.make_node("Sigmoid", ["X"], ["Y"])], (1, 1), (1, 1))
     out = R.verify_instance(net, _spec(tmp_path, "(assert (>= Y_0 2.0))"), "any")
     assert out["result"] == R.RESULT_UNKNOWN and "input splits" not in [s["method"] for s in out["stages"]]

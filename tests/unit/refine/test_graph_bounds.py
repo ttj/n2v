@@ -253,7 +253,7 @@ def test_exact_values_of_points_stay_inside(tighten):
         rng = np.random.default_rng(seed)
         net = rational(rng)
         x = rng.normal(size=(1, 3)) * 10.0 ** rng.integers(-2, 3)
-        batch = GraphBatch(net, x, x, vary=np.arange(3), tighten=tighten)
+        batch = GraphBatch(net, x, x, vary=np.arange(3)[None], tighten=tighten)
         values = [[Fraction(float(v)) for v in x[0]]]
         for op in net.ops[1:]:
             values.append(exact([values[j] for j in op.of], op))
@@ -270,7 +270,7 @@ def test_error_of_every_step_is_counted():
     rng = np.random.default_rng(1)
     net = rational(rng)
     x = rng.normal(size=(1, 3))
-    batch = GraphBatch(net, x, x, vary=np.arange(3))
+    batch = GraphBatch(net, x, x, vary=np.arange(3)[None])
     for j in range(1, len(net.ops)):
         assert (batch.hi[j] - batch.lo[j] >= 2.0 ** -52 * batch.size[j]).all(), net.ops[j].kind
     low, _ = batch.outputs(torch.eye(3, dtype=torch.float64)[None], torch.zeros((1, 3), dtype=torch.float64))
@@ -285,6 +285,30 @@ def test_a_reciprocal_of_an_interval_with_zero_proves_nothing(tmp_path):
     lb[1] = 0.5
     margin, _ = GraphBatch(graph, lb, ub).outputs(torch.zeros((2, 1, 2), dtype=torch.float64), -torch.ones((2, 1), dtype=torch.float64))
     assert not margin[0] > 0 and margin[1] > 0
+
+
+def test_boxes_that_change_in_different_inputs_share_a_wave(tmp_path):
+    """Each box has its own columns, also when it has fewer than others."""
+    rng = np.random.default_rng(4)
+    for build in BUILDERS:
+        graph, _ = lowered(tmp_path, build, 4)
+        lb, ub = boxes(rng, 8, 0.4)
+        for i in range(8):
+            still = rng.random(N) < i / 8
+            ub[i, still] = lb[i, still]
+        rows = torch.as_tensor(rng.normal(size=(8, 3, graph.outputs)))
+        margin, C = GraphBatch(graph, lb, ub).outputs(rows, torch.zeros((8, 3), dtype=torch.float64))
+        for i in range(8):
+            y = graph(torch.as_tensor(points(rng, lb[i], ub[i], 3000))) @ rows[i].T
+            assert (y >= margin[i]).all()
+            alone, D = GraphBatch(graph, lb[i:i + 1], ub[i:i + 1]).outputs(rows[i:i + 1], torch.zeros((1, 3), dtype=torch.float64))
+            assert torch.allclose(alone[0], margin[i], rtol=1e-6, atol=1e-6) and torch.allclose(D[0], C[i], rtol=1e-6, atol=1e-6)
+        # In one search, with a false and a clear property on each box.
+        values = [least(graph, rows[i, 0].numpy(), lb[i], ub[i], rng, 3000) for i in range(8)]
+        regions = [Region(lb[i], ub[i], [LinearSpec(rows[i, :1].numpy(), np.array([values[i] + shift * (1 + abs(values[i]))]))])
+                   for shift in (1e-9, -0.5) for i in range(8)]
+        found = verify_regions(graph, regions, 20.0, max_boxes=4000).status
+        assert Status.UNSAT not in found[:8] and Status.SAT not in found[8:] and found[8:].count(Status.UNSAT) >= 5
 
 
 def test_unknown_parts_are_refused(tmp_path):

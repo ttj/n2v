@@ -42,7 +42,15 @@ from n2v.utils.ns_certificate import _SAFETY, _gamma
 
 _U = 2.0 ** -53
 _ELEMENTARY = 2.0 ** -44            # the error of sigmoid and tanh, with a reserve
+_ROWS = 64                          # backward passes for one operation on one box
 _JOINT = 12                         # changing inputs up to which the products are bounded jointly
+
+
+def changing_inputs(lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+    """For each box k different inputs, (B, k), that hold all inputs with
+    ub > lb. k is the most such inputs of a box."""
+    change = ub > lb
+    return np.argsort(~change, axis=1, kind="stable")[:, :change.sum(1).max(initial=0)]
 
 
 def _middle(lo: torch.Tensor, hi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -128,8 +136,8 @@ class GraphBatch:
         net: The network.
         lb: The lower ends of the boxes, (B, n).
         ub: The upper ends of the boxes, (B, n).
-        vary: The numbers of the inputs that change in some box. The others
-            have equal ends in every box.
+        vary: For each box the numbers of k different inputs, (B, k), among
+            them all that change in it. By default as few as possible.
         tighten: Bound the arguments of undecided ReLUs, and of the other
             nonlinear operations, by backward passes too.
 
@@ -140,10 +148,12 @@ class GraphBatch:
 
     def __init__(self, net: GraphNet, lb, ub, vary: Optional[np.ndarray] = None, tighten: bool = False):
         self.net = net
-        lb, ub = (torch.as_tensor(np.asarray(end), dtype=torch.float64) for end in (lb, ub))
+        lb, ub = (np.asarray(end, dtype=np.float64) for end in (lb, ub))
+        self.vary = torch.as_tensor(changing_inputs(lb, ub) if vary is None else vary)
+        lb, ub = torch.as_tensor(lb), torch.as_tensor(ub)
         self.boxes, n = lb.shape
-        self.vary = torch.as_tensor(np.flatnonzero((ub > lb).any(0).numpy()) if vary is None else vary)
-        self.K = 2 * _SAFETY * _gamma(net.terms + 4 * len(self.vary) + 2 * len(self.vary) ** 2 + 16)
+        self.k = k = self.vary.shape[1]
+        self.K = 2 * _SAFETY * _gamma(net.terms + 4 * k + 2 * k ** 2 + 16)
         self.valid = torch.ones(self.boxes, dtype=torch.bool)
         self.c: List[torch.Tensor] = []
         self.A: List[torch.Tensor] = []
@@ -156,8 +166,8 @@ class GraphBatch:
         self.lines: Dict[int, tuple] = {}           # for the others: what the backward pass needs
         self.joint: Dict[int, tuple] = {}           # for products: which are bounded jointly, and what that leaves
         centre, self.radius = _middle(lb, ub)
-        A = torch.zeros((self.boxes, len(self.vary), n), dtype=torch.float64)
-        A[:, torch.arange(len(self.vary)), self.vary] = self.radius[:, self.vary]
+        A = torch.zeros((self.boxes, k, n), dtype=torch.float64)
+        A.scatter_(2, self.vary[..., None], self.radius.gather(1, self.vary)[..., None])
         self._store(centre, A, torch.zeros_like(centre), lb, ub)
         for j, op in enumerate(net.ops[1:], start=1):
             if op.kind == "affine":
@@ -185,7 +195,7 @@ class GraphBatch:
 
     def _affine(self, j, op) -> None:
         """The form of W x + b, cut with the interval of W x + b for x in its interval."""
-        B, k = self.boxes, len(self.vary)
+        B, k = self.boxes, self.k
         both = torch.zeros((B * (k + 2), op.width), dtype=torch.float64)
         sizes = torch.zeros((3 * B, op.width), dtype=torch.float64)
         for linear, s in zip(op.maps, op.of):
@@ -235,11 +245,15 @@ class GraphBatch:
     # ---- backward ----
 
     def _tighten(self, source: int, kind: str, block: int = 4096) -> None:
-        """Bound the arguments of a nonlinear operation by backward passes."""
+        """Bound the arguments of a nonlinear operation by backward passes, on
+        each box for the _ROWS entries whose lines are furthest apart."""
         if self.net.ops[source].kind == "input":
             return
         lo, hi = self.lo[source], self.hi[source]
         is_open = (lo < 0) & (hi > 0) if kind == "relu" else hi > lo
+        if lo.shape[1] > _ROWS:
+            apart = torch.where(is_open, torch.minimum(-lo, hi) if kind == "relu" else hi - lo, 0.0)
+            is_open &= apart >= torch.topk(apart, _ROWS, dim=1).values[:, -1:]
         lo, hi = lo.clone(), hi.clone()
         for rows in torch.nonzero(is_open).split(block):
             if not len(rows):
@@ -272,7 +286,7 @@ class GraphBatch:
 
         L: Dict[int, torch.Tensor] = {last: rows}
         shape, total, cost = rows.shape[:2], 0.0, 0.0
-        k = len(self.vary)
+        k = self.k
         Q, single, rests, products = 0.0, 0.0, 0.0, False
 
         def add(j, part):
@@ -344,7 +358,7 @@ class GraphBatch:
         and its share in the intervals on which the operations leave their
         lines."""
         weights = weights[:, None]
-        effect = (weights @ C)[:, 0][:, self.vary].abs() * self.radius[:, self.vary]
+        effect = (weights @ C)[:, 0].gather(1, self.vary).abs() * self.radius.gather(1, self.vary)
         for j, loss in losses.items():
             for s in self.net.ops[j].of:
                 parts = self.A[s].abs()

@@ -28,7 +28,7 @@ import numpy as np
 import torch
 
 from n2v.refine.graph import GraphNet
-from n2v.refine.graph_bounds import GraphBatch
+from n2v.refine.graph_bounds import GraphBatch, changing_inputs
 from n2v.refine.input_split import _largest_effect, _Tree
 from n2v.refine.types import LinearSpec, Status
 
@@ -207,8 +207,8 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
     if not (np.isfinite(LB).all() and np.isfinite(UB).all() and (LB <= UB).all()):
         return RegionsResult(status, points, 0)
     rows = _Rows(regions, net.outputs)
-    vary = np.flatnonzero((UB > LB).any(0))
-    largest = wave_size(net, len(vary), rows.G.shape[1])
+    vary = changing_inputs(LB, UB)          # the parts of a region keep only these columns
+    largest = wave_size(net, vary.shape[1], rows.G.shape[1])
     boxes, is_open = 0, np.ones(len(regions), dtype=bool)
 
     def bound(search, lb, ub, depth, sets, owner):
@@ -216,9 +216,10 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         Returns which boxes are not safe yet."""
         nonlocal boxes
         o = owner[:, 0]
-        low, high = LB[o], UB[o]
-        low[:, vary], high[:, vary] = lb, ub
-        batch, losses = GraphBatch(net, low, high, vary, search.tighten), {}
+        low, high, columns = LB[o], UB[o], vary[o]
+        np.put_along_axis(low, columns, lb, 1)
+        np.put_along_axis(high, columns, ub, 1)
+        batch, losses = GraphBatch(net, low, high, columns, search.tighten), {}
         left = torch.as_tensor(sets)
         G, g, member, chosen = rows.needed(o, left)
         margin, C = batch.outputs(G, g, losses)
@@ -230,7 +231,8 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         width = torch.as_tensor(ub - lb)
         sums = rows.sums[torch.as_tensor(o)[box], number]
         sums = sums.gather(2, chosen[box][:, None].expand(-1, sums.shape[1], -1))
-        refuted, best, start, stop = _cut(margin[box], C[box][:, :, vary] * width[box][:, None], sums, box, len(o))
+        mine = C.gather(2, batch.vary[:, None].expand(-1, C.shape[1], -1)) * width[:, None]
+        refuted, best, start, stop = _cut(margin[box], mine[box], sums, box, len(o))
         left[box[refuted], number[refuted]] = False
         not_safe = left.any(1).numpy()
         parts = np.flatnonzero(not_safe)
@@ -247,10 +249,10 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         new_ub = np.minimum(ub[parts], lb[parts] + width * stop + error)
         effect = effect * np.divide(new_ub - new_lb, width, out=np.zeros_like(width), where=width > 0)
         # A point where the sum is least, and the middle of what is left.
-        slope = (weights[:, None] @ C)[parts, 0][:, vary].numpy()
+        slope = (weights[:, None] @ mine)[parts, 0].numpy()
         for x_vary in (np.where(slope >= 0, new_lb, new_ub), new_lb + (new_ub - new_lb) / 2):
             x = low[parts]
-            x[:, vary] = x_vary
+            np.put_along_axis(x, columns[parts], x_vary, 1)
             y = net(torch.as_tensor(x))
             unsafe = torch.einsum("brm,bm->br", G[parts], y) <= g[parts]
             # A set that was refuted on the box has no unsafe output in it.
@@ -301,7 +303,7 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
                         whole = False
                         break
                     now, todo = todo[:search.wave], todo[search.wave:]
-                    not_safe = timed(search, LB[now][:, vary], UB[now][:, vary], np.zeros(len(now), dtype=np.int64),
+                    not_safe = timed(search, np.take_along_axis(LB[now], vary[now], 1), np.take_along_axis(UB[now], vary[now], 1), np.zeros(len(now), dtype=np.int64),
                                      rows.used[now], now[:, None])
                     for p in now[~not_safe]:
                         is_open[p], status[p] = False, Status.UNSAT
