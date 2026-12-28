@@ -198,8 +198,9 @@ class GraphBatch:
         net: The network.
         lb: The lower ends of the boxes, (B, n).
         ub: The upper ends of the boxes, (B, n).
-        vary: For each box the numbers of k different inputs, (B, k), among
-            them all that change in it. By default as few as possible.
+        vary: For each box the numbers of k different inputs, (B, k), that
+            get a column in the forms. By default as few as cover all that
+            change in it. The width of any other input is an error like d.
         tighten: Bound the arguments of undecided ReLUs, and of the other
             nonlinear operations, by backward passes too.
 
@@ -233,7 +234,7 @@ class GraphBatch:
         centre, self.radius = _middle(lb, ub)
         A = torch.zeros((self.boxes, k, n), dtype=torch.float64, **on)
         A.scatter_(2, self.vary[..., None], self.radius.gather(1, self.vary)[..., None])
-        self._store(centre, A, torch.zeros_like(centre), lb, ub)
+        self._store(centre, A, self.radius.scatter(1, self.vary, 0.0), lb, ub)
         for j, op in enumerate(net.ops[1:], start=1):
             if op.kind == "affine":
                 self._affine(j, op)

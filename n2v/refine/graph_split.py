@@ -30,6 +30,7 @@ import torch
 
 from n2v.refine.graph import GraphNet
 from n2v.refine.graph_bounds import GraphBatch, changing_inputs
+from n2v.refine.graph_fold import fold
 from n2v.refine.graph_inward import inward, supported
 from n2v.refine.input_split import _largest_effect, _Tree
 from n2v.refine.types import LinearSpec, Status
@@ -44,6 +45,8 @@ _EARLY = 0.1                # the first search is the favourite for this share o
 _SURE = 0.02                # a search that has closed this share may get all the time, if that is enough for it
 _HOPE = 1.25                # go on while the closed share predicts an end within this many times the limit
 _PAD = 1e-12                # more than the relative rounding of the sums in _cut
+_FEW = 64                   # regions that change the same inputs are taken together with others if they are fewer
+_NUMBERS = 2 ** 27          # of the regions that are taken at once, at most
 
 
 @dataclass
@@ -201,13 +204,13 @@ def _inside(batch, lb, width, start, stop, box, sets):
     return start, torch.maximum(start, stop), found.none, matters
 
 
-def _like_clauses(net: GraphNet, lb, ub, G, g, member) -> bool:
+def _like_clauses(net: GraphNet, lb, ub, vary, G, g, member) -> bool:
     """Whether an unsafe set limits so many sums over the inputs that it is worth to pass the limits back in every box.
     That is the case for a network that writes down clauses. On other networks the passes only take time, and a box with
     few inputs is halved often enough without them."""
     if not supported(net):
         return False
-    batch, above = GraphBatch(net, lb, ub), {}
+    batch, above = GraphBatch(net, lb, ub, vary), {}
     if batch.k < _CLAUSES:
         return False
     margin, _ = batch.outputs(G, g, above=above)
@@ -283,14 +286,72 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         the file. The rest is UNKNOWN.
     """
     began = time.monotonic()
-    end = began + seconds
     LB, UB = (np.vstack([np.asarray(x, dtype=np.float64).reshape(1, -1) for x in side]) for side in (
         [r.lb for r in regions], [r.ub for r in regions]))
-    status, points = [Status.UNKNOWN] * len(regions), [None] * len(regions)
+    status, points, boxes = [Status.UNKNOWN] * len(regions), [None] * len(regions), 0
     if not (np.isfinite(LB).all() and np.isfinite(UB).all() and (LB <= UB).all()):
         return RegionsResult(status, points, 0)
+    options = dict(sweep_only=sweep_only, tighten=tighten, trial=trial)
+    pieces = _pieces(net, LB, UB)
+    alone = len(pieces) == 1
+    for turn in range(1 if alone else 2):       # each piece gets its share, and in the second turn what is left
+        opened = [[p for p in numbers if status[p] is Status.UNKNOWN] for _, numbers in pieces]
+        waiting = sum(map(len, opened))
+        for (small, _), now in zip(pieces, opened):
+            left = began + seconds - time.monotonic()
+            most = None if max_boxes is None else max_boxes - boxes
+            if not now or not alone and (left <= 0 or most is not None and most <= 0):
+                continue
+            share, waiting = left * len(now) / waiting, waiting - len(now)
+            started = time.monotonic()
+            low, high, vary, part = LB[now], UB[now], None, net
+            if small is not None:
+                try:
+                    ends = small.ends(net, low, high, min(1024, wave_size(net, 1, 0)), started + share)
+                except TimeoutError:
+                    continue
+                if ends is not None:
+                    (low, high), part, k = ends, small.net, len(small.changing)
+                    vary = changing_inputs(low[:, :k], high[:, :k])     # the other inputs are numbers
+            found = _verify(part, low, high, vary, [regions[p] for p in now], share - (time.monotonic() - started),
+                            max_boxes=most, **options)
+            boxes += found.boxes
+            for p, answer, x in zip(now, found.status, found.points):
+                status[p] = answer
+                if x is not None and part is not net:
+                    points[p] = LB[p].copy()
+                    points[p][small.changing] = x[:k]
+                else:
+                    points[p] = x
+    return RegionsResult(status, points, boxes)
+
+
+def _pieces(net: GraphNet, LB, UB):
+    """The numbers of the regions that are taken at once, each with the part
+    of the network that their changing inputs reach (None: all of it)."""
+    kinds, kind, count = np.unique(LB != UB, axis=0, return_inverse=True, return_counts=True)
+    groups = [[i] for i in range(len(kinds)) if count[i] >= _FEW]
+    few = [i for i in range(len(kinds)) if count[i] < _FEW]
+    groups += [few] if few else []
+    small = [fold(net, np.flatnonzero(kinds[group].any(0))) for group in groups]
+    if not any(small):
+        return [(None, np.arange(len(LB)))]
+    pieces = []
+    for group, part in zip(groups, small):
+        mine = np.flatnonzero(np.isin(kind.reshape(-1), group))
+        at_once = len(mine) if part is None else max(1, _NUMBERS // (2 * part.net.inputs))
+        pieces += [(part, mine[i:i + at_once]) for i in range(0, len(mine), at_once)]
+    return pieces
+
+
+def _verify(net, LB, UB, vary, regions, seconds, sweep_only, tighten, max_boxes, trial) -> RegionsResult:
+    """`verify_regions` on one network. `vary` are the inputs that the
+    splits halve, (P, k). None: those that change."""
+    began = time.monotonic()
+    end = began + seconds
+    status, points = [Status.UNKNOWN] * len(regions), [None] * len(regions)
     rows, on = _Rows(regions, net.outputs, net.device), dict(device=net.device)
-    vary = changing_inputs(LB, UB)          # the parts of a region keep only these columns
+    vary = changing_inputs(LB, UB) if vary is None else vary    # the parts of a region keep only these columns
     largest = wave_size(net, vary.shape[1], rows.G.shape[1])
     boxes, is_open = 0, np.ones(len(regions), dtype=bool)
 
@@ -439,7 +500,7 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
                     break
                 if is_open.any():
                     p = int(np.flatnonzero(is_open)[0])
-                    if _like_clauses(net, LB[p:p + 1], UB[p:p + 1], rows.G[p:p + 1], rows.g[p:p + 1],
+                    if _like_clauses(net, LB[p:p + 1], UB[p:p + 1], vary[p:p + 1], rows.G[p:p + 1], rows.g[p:p + 1],
                                      rows.member[p][torch.as_tensor(rows.used[p], **on)]):
                         modes.insert(1, (False, True))
                 continue

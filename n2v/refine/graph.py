@@ -100,6 +100,7 @@ class Matrix(_Movable):
         dense = max(W.nnz, M.nnz) > _DENSE * self.rows * self.columns or self.rows * self.columns <= 4096
         self.entries = self.rows * self.columns if dense else 2 * W.nnz
         self.dense, self._list = dense, None
+        self.sparse = W, M                      # stays in main memory
         if dense:
             self.W, self.M = torch.as_tensor(W.toarray()), torch.as_tensor(M.toarray())
             self.same = False

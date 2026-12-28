@@ -190,6 +190,13 @@ class Table:
         table._set(*(a.to(device) for a in (self.ends, self.pieces, self.known, self.size)))
         return table
 
+    def part(self, entries: torch.Tensor) -> "Table":
+        """The functions of some of the entries."""
+        table = object.__new__(Table)
+        table.count = int(entries.sum())
+        table._set(*(a[entries] for a in (self.ends, self.pieces, self.known, self.size)))
+        return table
+
     def values(self, x: torch.Tensor) -> torch.Tensor:
         """The functions at x (B, width)."""
         piece = (x[..., None] >= self.ends[:, 1:-1]).sum(-1)
