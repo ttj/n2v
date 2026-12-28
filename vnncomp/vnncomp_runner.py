@@ -18,9 +18,11 @@ self-enforces ``TIMEOUT`` (the harness applies its own hard kill at
 TIMEOUT+60). The strategy: falsification first (for a network with signs or
 8-bit rounding by gradients with replaced slopes), then all cases of inputs
 that the network reads only as whole numbers, then splits of the input box
-and of ReLU phases for a chain of Linear and ReLU layers, then the
+over the graph of operations when few inputs change, then splits of the input
+box and of ReLU phases for a chain of Linear and ReLU layers, then the
 per-benchmark reachability methods, short-circuiting on the first definitive
-result. For a network with several input tensors there is only the search.
+result. With many regions the splits over the graph come first, since a search
+in each region costs more than a proof of it. For a network with several input tensors there is only the search.
 
 The ONNX argument is normally a single path. For the two-network
 relational benchmarks (monotonic_acasxu, isomorphic_acasxu) the harness
@@ -79,6 +81,8 @@ from n2v.utils.whole_inputs import reads_only_whole_part, whole_values  # noqa: 
 from n2v.refine import LinearSpec, Status, verify_refine_input_crown, verify_refine_phases  # noqa: E402
 from n2v.nn.relational import coupling_holds  # noqa: E402
 from n2v.refine.chain import linear_relu_chain  # noqa: E402
+from n2v.refine.graph import agrees, lower_graph  # noqa: E402
+from n2v.refine.graph_split import Region, verify_regions  # noqa: E402
 from n2v.refine.pair import box_of_equal_inputs, coupled_chain  # noqa: E402
 from n2v.specs import in_unsafe_region, unsafe_groups  # noqa: E402
 from n2v.sets import Star  # noqa: E402
@@ -473,6 +477,20 @@ _SPLIT_CHOICES = 256
 _PHASE_SHARE_SHALLOW, _PHASE_SHARE_DEEP = 0.8, 0.25
 # The parts of a box of two networks that are bounded at once.
 _PAIR_WAVE = 256
+# Splits over the graph of operations (`verify_regions`): the share of the time
+# left, up to the given number of inputs that change in one region. With few of
+# them halving always converges, and the reach methods gain little after it.
+_GRAPH_SHARE = ((8, 0.9), (50, 0.5))
+# After this part of their time the splits stop if they would not end in time.
+_GRAPH_TRIAL = 0.25
+# A chain has its own splits, with dense matrices. It goes over the graph only
+# if that has this many times fewer entries, or for many regions.
+_GRAPH_SPARSER = 4
+# The most entries in the maps of a graph. More of them are too slow to split.
+_GRAPH_ENTRIES = 2**27
+# From this number of regions on, the splits come before the search, and the
+# search in all regions that are left gets a share of the time.
+_MANY_REGIONS, _MANY_SHARE = 10, 0.3
 
 
 # The most cases of whole-number inputs that are calculated one by one, and the
@@ -705,6 +723,54 @@ def _split_inputs(chain, lb, ub, groups, seconds, rows=None, bounds=None):
     return ("UNSAT" if proved else "UNKNOWN"), None
 
 
+def _graph_of(model, raw_dims, pairs, input_type, chain):
+    """The operations of the network for splits over its graph, and the share
+    of the time left they get, or None when such splits would not pay: many
+    inputs change in a region, a part has no bounds, the maps are large, or
+    the splits of a chain do the same."""
+    boxes = [_proof_box(pair["lb"], pair["ub"], input_type) for pair in pairs]
+    changing = max((int(np.count_nonzero(np.ravel(high) > np.ravel(low))) for low, high in boxes), default=0)
+    share = next((share for most, share in _GRAPH_SHARE if changing <= most), None)
+    if not boxes or share is None:
+        return None
+    dims, reasons = [max(d, 1) for d in raw_dims], []
+    net = lower_graph(model, dims, reasons)
+    if net is None:
+        logger.info("no splits over the graph: %s", "; ".join(reasons))
+        return None
+    entries = sum(linear.entries for op in net.ops for linear in op.maps)
+    if entries > _GRAPH_ENTRIES:
+        return None
+    if chain is not None and len(pairs) < _MANY_REGIONS:
+        dense = sum(layer.weight.numel() for layer in chain if isinstance(layer, torch.nn.Linear))
+        if entries * _GRAPH_SPARSER > dense:
+            return None
+    for low, high in (boxes[0], boxes[-1]):
+        if not (np.isfinite(low).all() and np.isfinite(high).all() and agrees(net, model, dims, low, high)):
+            logger.warning("no splits over the graph: its values differ from those of the network")
+            return None
+    return net, share
+
+
+def _split_graph(net, open_pairs, input_type, seconds):
+    """Decide regions by splits of their boxes over the graph of operations.
+    Returns the numbers of the regions that are proved, a candidate for each
+    region that seems to hold a counterexample, and the number of parts."""
+    numbers, regions = [], []
+    for index, pair in open_pairs.items():
+        groups = unsafe_groups(pair["prop"])
+        if math.prod(len(group) for group in groups) <= _SPLIT_CHOICES:
+            numbers.append(index)
+            regions.append(Region(*_proof_box(pair["lb"], pair["ub"], input_type), [
+                LinearSpec(np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen]))
+                for chosen in itertools.product(*groups)]))
+    if not regions:
+        return [], {}, 0
+    found = verify_regions(net, regions, seconds, trial=_GRAPH_TRIAL)
+    return ([index for index, status in zip(numbers, found.status) if status is Status.UNSAT],
+            {index: x for index, status, x in zip(numbers, found.status, found.points) if status is Status.SAT}, found.boxes)
+
+
 def _split_phases(chain, lb, ub, groups, seconds):
     """As `_split_inputs`, by splits of the ReLU phases with one linear
     program per node (`verify_refine_phases`). Every choice of one HalfSpace
@@ -801,6 +867,44 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         if checked is not None:
             return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
 
+    # Splits over the graph of operations. A region that is proved needs no
+    # other stage.
+    open_pairs = dict(enumerate(pairs))
+    chain = linear_relu_chain(model, [max(d, 1) for d in raw_dims]) if pairs else None
+
+    def graph_stage():
+        """The answer if the splits over the graph give one, else None."""
+        began, name = time.time(), "graph splits"
+        try:
+            graph = _graph_of(model, raw_dims, list(open_pairs.values()), input_type, chain)
+            if graph is None:
+                return None
+            net, share = graph
+            proved, candidates, boxes = _split_graph(net, open_pairs, input_type, _share_of_time(share))
+            for index, x in candidates.items():
+                pair = open_pairs[index]
+                checked = _replayed_witness(make_onnx_forward(onnx_path), prop, unsafe_groups(pair["prop"]),
+                                            x, pair["lb"], pair["ub"])
+                if checked is not None:
+                    stages.append(_stage(name, "SAT", began, f"a counterexample in region {index}"))
+                    return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
+            for index in proved:
+                del open_pairs[index]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("error in the %s: %s", name, e)
+            stages.append(_stage(name, "error", began, f"{type(e).__name__}: {e}"))
+            return None
+        if not open_pairs:
+            stages.append(_stage(name, "UNSAT", began, f"every region proved ({len(pairs)}), {boxes} parts"))
+            return _answer(RESULT_UNSAT, t0, stages)
+        stages.append(_stage(name, "UNKNOWN", began,
+                             f"{len(open_pairs)} of {len(pairs)} regions not proved, {boxes} parts"))
+        return None
+
+    many = len(pairs) >= _MANY_REGIONS
+    if many and (answer := graph_stage()) is not None:
+        return answer
+
     # Stage 1: falsification (counterexample search) per pair. The sample
     # budget is shared across pairs so many-region specs (e.g. lindex_200
     # with 200 pairs) don't multiply the falsification cost by the region
@@ -816,7 +920,14 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
                  + np.asarray(pairs[0]["ub"], dtype=np.float64)) / 2)
         except Exception as e:  # noqa: BLE001
             logger.warning("falsify model probe failed: %s", e)
-    for index, pair in enumerate(pairs):
+    # After the splits over many regions the search is a last try, with a limit.
+    limited = many and bool(stages) and stages[-1]["method"] == "graph splits"
+    search_end = time.monotonic() + _share_of_time(_MANY_SHARE)
+    searched = 0
+    for index, pair in open_pairs.items():
+        if limited and time.monotonic() > search_end:
+            break
+        searched += 1
         try:
             lb_s = np.asarray(pair["lb"], dtype=np.float64).reshape(input_shape)
             ub_s = np.asarray(pair["ub"], dtype=np.float64).reshape(input_shape)
@@ -864,7 +975,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
             logger.warning("falsification failed: %s", e)
     stages.append(_stage(
         "falsify", "UNKNOWN", began,
-        f"no counterexample in {len(pairs)} regions"
+        f"no counterexample in {searched} regions"
         + (f", {rejected} rejected by the replay" if rejected else "")
         + (f", the search raised in {failed}" if failed else "")))
 
@@ -872,7 +983,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     # many cases, and all of them are calculated.
     began = time.time()
     try:
-        whole = _whole_cases(model, onnx_path, raw_dims, input_type, prop, pairs)
+        whole = _whole_cases(model, onnx_path, raw_dims, input_type, prop, list(open_pairs.values()))
     except Exception as e:  # noqa: BLE001
         logger.warning("error in the whole-number cases: %s", e)
         whole = None
@@ -884,11 +995,12 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         if outcome == "UNSAT":
             return _answer(RESULT_UNSAT, t0, stages)
 
+    if not many and (answer := graph_stage()) is not None:
+        return answer
+
     # Stage 2: splits of the input box and of ReLU phases, for a chain of
     # Linear and ReLU layers. Bounds of thousands of parts cost less than the
     # LPs of one star, so this runs before the reach methods.
-    chain = linear_relu_chain(model, [max(d, 1) for d in raw_dims]) if pairs else None
-    open_pairs = dict(enumerate(pairs))
     for name, search, share in _split_stages(chain) if chain is not None else ():
         began, end = time.time(), time.monotonic() + _share_of_time(share)
         waiting = len(open_pairs)
@@ -918,8 +1030,9 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
             return _answer(RESULT_UNSAT, t0, stages)
         stages.append(_stage(name, "UNKNOWN", began, f"{len(open_pairs)} of {len(pairs)} regions not proved"))
 
-    # Stage 3: reachability methods, in configured order; each pair is
-    # verified against its own prop, UNSAT only if every pair is disjoint.
+    # Stage 3: reachability methods, in configured order; each pair that is
+    # still open is verified against its own prop, UNSAT only if every one is
+    # disjoint.
     # The input set of a pair is its proof box (_proof_box).
     net = NeuralNetwork(model)
     for method, kwargs in cfg["reach_methods"]:
@@ -930,7 +1043,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
                 return _answer(RESULT_UNSAT, t0, stages)
             continue
         outcome, note = "UNSAT", f"every region proved ({len(pairs)})"
-        for index, pair in enumerate(pairs):
+        for index, pair in open_pairs.items():
             try:
                 input_set = create_input_set(
                     *_proof_box(pair["lb"], pair["ub"], input_type), input_shape)

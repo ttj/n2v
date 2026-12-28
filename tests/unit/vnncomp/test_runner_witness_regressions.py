@@ -113,6 +113,7 @@ def runner_env(monkeypatch):
     monkeypatch.setattr(R, "get_config", lambda *a, **k: {
         "reach_methods": [], "n_rand": 64, "falsify_method": "random+pgd"})
     monkeypatch.setattr(R, "linear_relu_chain", lambda *a: None)
+    monkeypatch.setattr(R, "_graph_of", lambda *a: None)
 
 
 def _blocks(witness):
