@@ -346,6 +346,18 @@ def test_a_center_that_is_a_counterexample_ends_the_search(tmp_path):
     assert np.all(search.witness >= lb) and np.all(search.witness <= ub)
 
 
+def test_the_search_finds_counterexamples(tmp_path):
+    """The limit is a little above the least value: only a small part of the box is unsafe."""
+    for seed in range(4):
+        net = cb.load_conv_onnx(_net(tmp_path, seed))
+        lb, ub = _box(seed, 4, 0.3)
+        row = torch.tensor([1.0, -1.0, 0.3], dtype=F64)
+        limit, search = _least(net, lb, ub, row) + 1e-3, fb.ForwardSearch(net)
+        assert not search.prove(lb, ub, row[None], [limit], parts=200)
+        y = net.forward(torch.tensor(search.witness).reshape(1, 2, 9, 9))[len(net.shapes) - 1][0]
+        assert float(y @ row) <= limit and (search.witness >= lb).all() and (search.witness <= ub).all()
+
+
 def test_few_symbols_are_coarser_but_sound(tmp_path):
     net = cb.load_conv_onnx(_net(tmp_path, 3))
     lb, ub = _box(3, 5, 0.2)
