@@ -1,0 +1,425 @@
+"""Soundness of the bounds and proofs of ``n2v.nn.conv_bounds``, the engine for ReLU networks with convolutions.
+
+Every bound is compared with values that the network really takes: at random points of the box, at its corners, and
+at points that gradient descent pushes toward the bound. The networks are small random residual networks, written as
+ONNX files with the layers of ``cifar100_2024``: normalization, a first convolution without padding, convolutions
+with stride 2 that leave a row unread, and sums with and without a convolution in the second branch.
+"""
+from fractions import Fraction
+
+import numpy as np
+import onnx
+import pytest
+import torch
+from onnx import TensorProto, helper, numpy_helper
+
+from n2v.nn import conv_bounds as cb
+from n2v.nn import split_search as sp
+
+F64 = torch.float64
+SHAPE, OUT = (2, 10, 10), 4
+
+
+def _file(tmp_path, seed, spread=1.0, change=None):
+    """A residual network with random weights. ``change(nodes, weights)`` may edit it before it is written."""
+    rng, nodes, weights = np.random.default_rng(seed), [], {}
+
+    def put(name, x):
+        weights[name] = np.asarray(x, dtype=np.float32)
+        return name
+
+    def conv(x, y, a, b, k, stride, pad):
+        W = put(y + "_W", rng.standard_normal((b, a, k, k)) * spread / np.sqrt(a * k * k))
+        nodes.append(helper.make_node("Conv", [x, W, put(y + "_b", rng.standard_normal(b) * 0.2)][:3 if pad else 2],
+                                      [y + "_raw"], strides=[stride] * 2, pads=[pad] * 4, kernel_shape=[k, k]))
+        stats = [put(f"{y}_{n}", f) for n, f in (
+            ("scale", rng.uniform(0.5, 1.5, b)), ("shift", rng.standard_normal(b) * 0.3),
+            ("mean", rng.standard_normal(b) * 0.3), ("var", rng.uniform(0.5, 1.5, b)))]
+        nodes.append(helper.make_node("BatchNormalization", [y + "_raw", *stats], [y], epsilon=1e-3))
+
+    def node(kind, inputs, y, **more):
+        nodes.append(helper.make_node(kind, inputs, [y], **more))
+
+    conv("x", "c0", 2, 3, 3, 2, 0), node("Relu", ["c0"], "r0")                               # 10 -> 4, one row unread
+    conv("r0", "c1", 3, 4, 3, 1, 1), node("Relu", ["c1"], "r1"), conv("r1", "d1", 4, 4, 3, 1, 1)
+    conv("r0", "e1", 3, 4, 1, 1, 0), node("Add", ["d1", "e1"], "s1")
+    conv("s1", "c2", 4, 4, 3, 1, 1), node("Relu", ["c2"], "r2"), conv("r2", "d2", 4, 4, 3, 1, 1)
+    node("Add", ["d2", "s1"], "s2")
+    conv("s2", "c3", 4, 4, 3, 2, 1), node("Relu", ["c3"], "r3"), conv("r3", "d3", 4, 4, 3, 1, 1)     # 4 -> 2
+    conv("s2", "e3", 4, 4, 1, 2, 0), node("Add", ["d3", "e3"], "s3")
+    node("Flatten", ["s3"], "f", axis=1)
+    node("Gemm", ["f", put("g1", rng.standard_normal((6, 16)) * spread / 4), put("g1b", rng.standard_normal(6) * 0.2)],
+         "h", transB=1)
+    node("Relu", ["h"], "r4")
+    node("Gemm", ["r4", put("g2", rng.standard_normal((6, OUT)) * spread / 2.5), put("g2b", rng.standard_normal(OUT))],
+         "y")
+    if change:
+        change(nodes, weights)
+    graph = helper.make_graph(nodes, "net", [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["N", *SHAPE])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["N", OUT])],
+                              [numpy_helper.from_array(w, k) for k, w in weights.items()])
+    path = tmp_path / f"net{seed}.onnx"
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 12)], ir_version=7), path)
+    return path
+
+
+def _net(tmp_path, seed, **more):
+    return cb.load_conv_onnx(_file(tmp_path, seed, **more))
+
+
+def _box(seed, radius):
+    center = torch.randn(1, *SHAPE, dtype=F64, generator=torch.Generator().manual_seed(seed))
+    return center - radius, center + radius
+
+
+def _points(lb, ub, n, seed=0):
+    """Random points and random corners of the box."""
+    t = torch.rand(n, *lb.shape[1:], dtype=F64, generator=torch.Generator().manual_seed(seed))
+    t[n // 2:] = t[n // 2:].round()
+    return torch.minimum(torch.maximum(lb + (ub - lb) * t, lb), ub)
+
+
+def _attacked(net, value, row, lb, ub, steps=60):
+    """The smallest row * value that signed gradient steps find, with its input."""
+    x, best, arg = _points(lb, ub, 24, seed=3), np.inf, None
+    for step in range(steps):
+        x.requires_grad_(True)
+        v = net.forward(x)[value].flatten(1) @ row
+        found, i = v.detach().min(0)
+        if float(found) < best:
+            best, arg = float(found), x[int(i)].detach().clone()
+        grad, = torch.autograd.grad(v.sum(), x)
+        x = torch.minimum(torch.maximum(x.detach() - (ub - lb) * 0.2 * 0.95 ** step * grad.sign(), lb), ub)
+    return best, arg
+
+
+def _inputs(net):
+    """The inputs of all ReLUs as numbers of values."""
+    return [op.inputs[0] for op in net.ops if op.kind == "relu"]
+
+
+# ---- the network ----
+
+@pytest.mark.parametrize("seed", range(3))
+def test_the_loaded_network_is_the_file(tmp_path, seed):
+    """More points than the check of the loader, and all layer types are in the file."""
+    from n2v.utils.onnx_validate import make_onnx_forward
+    path = _file(tmp_path, seed)
+    net = cb.load_conv_onnx(path)
+    x = torch.randn(50, *SHAPE, dtype=F64) * 2
+    want = make_onnx_forward(str(path))(x.flatten(1).numpy())
+    got = net.forward(x)[len(net.shapes) - 1].numpy()
+    assert np.abs(want - got).max() < 1e-4 * (1 + np.abs(want).max())
+    assert {op.kind for op in net.ops} == {"conv", "linear", "relu", "add", "flat"}
+
+
+def _group(nodes, weights):
+    nodes[4].attribute.append(helper.make_attribute("group", 1))
+    nodes[0].attribute.append(helper.make_attribute("dilations", [2, 2]))
+
+
+def _uneven(nodes, weights):
+    del nodes[3].attribute[:]
+    nodes[3].attribute.extend([helper.make_attribute("pads", [0, 0, 2, 2]), helper.make_attribute("strides", [1, 1])])
+
+
+def _sigmoid(nodes, weights):
+    nodes[2].op_type = "Sigmoid"
+
+
+def _shared_input(nodes, weights):
+    """The normalization of the first layer may not be multiplied into it when its input is read twice."""
+    nodes[2].input[0] = "c0_raw"
+
+
+@pytest.mark.parametrize("change", [_group, _uneven, _sigmoid, _shared_input])
+def test_what_is_not_covered_is_refused(tmp_path, change):
+    with pytest.raises(NotImplementedError):
+        _net(tmp_path, 0, change=change)
+
+
+def test_a_network_with_other_outputs_is_refused(tmp_path, monkeypatch):
+    path = _file(tmp_path, 0)
+    forward = cb.ConvNet.forward
+    monkeypatch.setattr(cb.ConvNet, "forward", lambda self, x: {k: v + 1e-2 for k, v in forward(self, x).items()})
+    with pytest.raises(NotImplementedError, match="other outputs"):
+        cb.load_conv_onnx(path)
+
+
+def test_the_transposed_maps(tmp_path):
+    """<map(x), g> = <x, back(g)> for every layer, in the plain form of the sure pass and in the fast one."""
+    net = _net(tmp_path, 1)
+    for op in net.ops:
+        if op.W is None:
+            continue
+        x = torch.randn(1, *net.shapes[op.inputs[0]], dtype=F64)
+        g = torch.randn(3, *net.shapes[op.out], dtype=F64)
+        for plain in (False, True):
+            y, back = net.map(op, x, op.W, plain), net.back(op, g, plain)
+            assert back.shape[1:] == x.shape[1:]
+            assert torch.allclose((y * g).flatten(1).sum(1), (x * back).flatten(1).sum(1), rtol=1e-12)
+            assert torch.allclose(y, net.map(op, x, op.W)) and torch.allclose(back, net.back(op, g))
+
+
+# ---- bounds ----
+
+@pytest.mark.parametrize("seed,radius", [(1, 0.01), (1, 0.2), (2, 0.05), (3, 1.0), (4, 0.02)])
+@pytest.mark.parametrize("steps", [0, 5])
+def test_all_layer_bounds_contain_the_values(tmp_path, seed, radius, steps):
+    net = _net(tmp_path, seed)
+    (lb, ub), search = _box(seed, radius), cb.Search(net)
+    st, x = search.layers(lb, ub, steps), _points(lb, ub, 400)
+    for k, v in net.forward(x).items():
+        assert torch.isfinite(st.lo[k]).all() and torch.isfinite(st.up[k]).all()
+        assert (v >= st.lo[k] - 1e-13).all() and (v <= st.up[k] + 1e-13).all(), k
+        assert (v.abs() <= st.size[k] + 1e-13).all()
+    assert st.lines[0].shape[1] > 0
+    for y in _inputs(net)[1:]:                                  # and attacked, for the entries with an open sign
+        lo, up = st.lo[y].flatten(), st.up[y].flatten()
+        for entry in ((lo < 0) & (up > 0)).nonzero().flatten()[:2].tolist():
+            row = torch.zeros(len(lo), dtype=F64)
+            row[entry] = 1
+            assert _attacked(net, y, row, lb, ub, 20)[0] >= lo[entry] - 1e-13
+            assert -_attacked(net, y, -row, lb, ub, 20)[0] <= up[entry] + 1e-13
+
+
+def test_the_backward_pass_is_better_than_intervals(tmp_path):
+    """The test above is not empty: the passes decide signs that the intervals leave open."""
+    net, (lb, ub) = _net(tmp_path, 1), _box(1, 0.05)
+    search = cb.Search(net)
+    st, plain = search.layers(lb, ub, 5), search.x.start(lb, ub)
+    for op in net.ops:
+        search.x.push(plain, op)
+    y = _inputs(net)[-1]
+    assert (st.up[y] - st.lo[y]).max() < 0.8 * (plain.up[y] - plain.lo[y]).max()
+
+
+@pytest.mark.parametrize("numbers", ["plain", "random", "zero", "one"])
+@pytest.mark.parametrize("seed,radius", [(1, 0.05), (2, 0.3)])
+def test_output_bounds_hold_for_all_slopes(tmp_path, seed, radius, numbers):
+    net, (lb, ub) = _net(tmp_path, seed), _box(seed, radius)
+    search, rng = cb.Search(net), torch.Generator().manual_seed(5)
+    st, x = search.layers(lb, ub, 3), _points(lb, ub, 400)
+    G = torch.randn(6, OUT, dtype=F64, generator=rng)
+    U = st.lines[0].shape[1]
+    a = dict(plain=None, random=torch.rand(6, U, dtype=F64, generator=rng), zero=torch.zeros(6, U, dtype=F64),
+             one=torch.ones(6, U, dtype=F64))[numbers]
+    out = len(net.shapes) - 1
+    low = search.x.low(st, out, G, a)
+    assert (net.forward(x)[out] @ G.T >= low).all()
+    for row, bound in zip(G, low):
+        assert _attacked(net, out, row, lb, ub, 20)[0] >= float(bound)
+
+
+def _signs_at(net, st, x):
+    """The inputs [n, U] of the open ReLUs at the points x."""
+    v = net.forward(x)
+    return torch.cat([v[op.inputs[0]].flatten(1)[:, st.read[op.out]] for op in net.ops if op.kind == "relu"], 1)
+
+
+def test_bounds_of_parts_hold_in_their_parts(tmp_path):
+    """Random splits and multipliers: the bound of a part holds at the sampled points that lie in it."""
+    net, (lb, ub) = _net(tmp_path, 2), _box(2, 0.1)
+    search, rng, S = cb.Search(net), torch.Generator().manual_seed(2), 40
+    st, x = search.layers(lb, ub, 3), _points(lb, ub, 400)
+    h = _signs_at(net, st, x)
+    U, split = h.shape[1], torch.zeros(S, h.shape[1], dtype=torch.int8)
+    for s in range(S):                                          # the signs of a sampled point: each part has points
+        some = torch.randperm(U, generator=rng)[:3]
+        split[s, some] = torch.where(h[s, some] >= 0, 1, -1).to(torch.int8)
+    row = torch.randn(1, OUT, dtype=F64, generator=rng)
+    a, b = torch.rand(S, U, dtype=F64, generator=rng), torch.rand(S, U, dtype=F64, generator=rng) * 0.3
+    low = search.x.low(st.parts(split), len(net.shapes) - 1, row.expand(S, -1), a, b)
+    inside = ((h[:, None] * split[None]) >= 0).all(-1)
+    assert inside.any(0).all() and not inside.all()
+    values = (net.forward(x)[len(net.shapes) - 1] @ row[0])[:, None].expand_as(inside)
+    assert (values >= low)[inside].all()
+    assert (search.x.low(st.parts(split), len(net.shapes) - 1, row.expand(S, -1), a) != low).any()
+
+
+def test_sure_bounds_need_64_bits_and_stay_below(tmp_path):
+    net, (lb, ub) = _net(tmp_path, 1), _box(1, 0.05)
+    with pytest.raises(ValueError, match="64-bit"):
+        cb.Bounds(net.to("cpu", torch.float32), sure=True)
+    st = cb.Search(net).layers(lb, ub, 0)
+    G, out = torch.eye(OUT, dtype=F64), len(net.shapes) - 1
+    gap = cb.Bounds(net).low(st, out, G) - cb.Bounds(net, sure=True).low(st, out, G)
+    assert (gap > 0).all() and (gap < 1e-6).all()
+
+
+def test_sure_bounds_are_below_the_exact_values(tmp_path):
+    """Without an open ReLU the bound of a box of one point is a rounded output. It stays below the rational one."""
+    net = _net(tmp_path, 1)
+    x = _box(3, 0.0)[0]
+    search = cb.Search(net)
+    st = search.layers(x, x, 0)
+    G = torch.randn(3, OUT, dtype=F64)
+    low = search.x.low(st, len(net.shapes) - 1, G)
+
+    def exact(a):
+        return np.vectorize(Fraction)(a.numpy()).astype(object)
+    v = {0: exact(x[0])}
+    for op in net.ops:
+        a = v[op.inputs[0]]
+        if op.kind == "conv":
+            (C, H, W), k = net.shapes[op.out], op.W.shape[2:]
+            a = np.pad(a, ((0, 0), *[(p, p) for p in op.pad]), constant_values=Fraction(0))
+            w, b, y = exact(op.W), exact(op.b), np.empty((C, H, W), dtype=object)
+            for i in range(H):
+                for j in range(W):
+                    s, t = i * op.stride[0], j * op.stride[1]
+                    y[:, i, j] = (w * a[None, :, s:s + k[0], t:t + k[1]]).reshape(C, -1).sum(1) + b
+            v[op.out] = y
+        elif op.kind == "linear":
+            v[op.out] = (exact(op.W) * a[None]).sum(1) + exact(op.b)
+        elif op.kind == "relu":
+            v[op.out] = np.maximum(a, Fraction(0))
+        elif op.kind == "add":
+            v[op.out] = a + v[op.inputs[1]]
+        else:
+            v[op.out] = a.reshape(-1)
+    want = (exact(G) * v[len(net.shapes) - 1][None]).sum(1)
+    for bound, value in zip(low.tolist(), want):
+        assert 0 < value - Fraction(bound) < 1e-6
+    for y in range(1, len(net.shapes)):
+        for lo, up, value in zip(st.lo[y].flatten().tolist(), st.up[y].flatten().tolist(), v[y].reshape(-1)):
+            assert Fraction(lo) <= value <= Fraction(up)
+
+
+# ---- proofs ----
+
+HOW = dict(steps=5, wave=16, tries=8)
+
+
+def _question(tmp_path, seed=2, radius=0.1):
+    """A network, a box, a row, and the smallest value found."""
+    net, (lb, ub) = _net(tmp_path, seed), _box(seed, radius)
+    row = torch.zeros(OUT, dtype=F64)
+    row[1], row[3] = 1, -1
+    value, x = _attacked(net, len(net.shapes) - 1, row, lb, ub)
+    return net, lb, ub, row, value, x
+
+
+def _root(net, lb, ub, row, value):
+    """The bound of the root, from the log of a search without time for splits."""
+    seen = []
+    cb.Search(net, log=lambda *a: seen.append(a)).prove(lb, ub, row[None], [value], seconds=0, steps=5)
+    return value + [a for a in seen if a[0] == "open rows"][0][3]
+
+
+@pytest.mark.parametrize("seed,radius", [(1, 0.05), (2, 0.1), (3, 0.05), (4, 0.03)])
+def test_a_false_property_is_never_proved(tmp_path, seed, radius):
+    """The threshold is a value that the network takes, plus a hair. All stages run, splits too."""
+    net, lb, ub, row, value, x = _question(tmp_path, seed, radius)
+    search = cb.Search(net)
+    assert not search.prove(lb, ub, row[None], [value + 1e-9], seconds=6, **HOW)
+    assert search.parts > 0
+
+
+def _is_a_partition(closed):
+    """Any two parts have opposite signs at a ReLU and the shares 2^-splits add up to one: nothing is left out."""
+    closed = closed.double()
+    opposite = closed.clamp_min(0) @ (-closed).clamp_min(0).T
+    assert (((opposite + opposite.T) > 0) | torch.eye(len(closed), dtype=torch.bool)).all()
+    assert (0.5 ** closed.abs().sum(1)).sum() == 1
+
+
+def test_splits_prove_what_the_root_does_not(tmp_path):
+    """A threshold between the bound of the root and the values: proved by splits whose parts cover the box."""
+    net, lb, ub, row, value, worst = _question(tmp_path)
+    root = _root(net, lb, ub, row, value)
+    assert root < value
+    g, search = root + 0.6 * (value - root), cb.Search(net)
+    search.closed = []
+    G = torch.stack([row, row])
+    assert search.prove(lb, ub, G, [g, g - 0.01], seconds=60, **HOW)
+    assert search.parts > 4
+    x = torch.cat([_points(lb, ub, 300), worst[None]])
+    h = _signs_at(net, search.root, x)
+    rows, signs = (torch.cat(z) for z in zip(*search.closed))
+    for k in range(2):
+        closed = signs[rows == k]
+        _is_a_partition(closed)
+        assert ((h[:, None] * closed[None]) >= 0).all(-1).any(1).all()
+
+
+def test_every_row_counts(tmp_path):
+    net, lb, ub, row, value, _ = _question(tmp_path, 1, 0.02)
+    G, easy, false = torch.stack([row, row]), value - 100, value + 1e-9
+    assert cb.Search(net).prove(lb, ub, G, [easy, easy])
+    for g in ([easy, false], [false, easy]):
+        assert not cb.Search(net).prove(lb, ub, G, g, seconds=2, **HOW)
+
+
+def test_only_the_sure_bound_decides(tmp_path, monkeypatch):
+    """A search that believes everything proved proves nothing: the 64-bit bounds close rows and parts."""
+    net, lb, ub, row, value, _ = _question(tmp_path)
+    true_low = cb.Bounds.low
+
+    def boast(self, *args):
+        return true_low(self, *args) + (0.0 if self.sure else 1e3)
+    monkeypatch.setattr(cb.Bounds, "low", boast)
+    assert not cb.Search(net).prove(lb, ub, row[None], [value + 1e-9], seconds=4, **HOW)
+
+
+@pytest.mark.parametrize("where", ["bounds", "weights"])
+def test_nan_is_no_proof(tmp_path, monkeypatch, where):
+    net, lb, ub, row, value, _ = _question(tmp_path)
+    if where == "bounds":
+        true_low = cb.Bounds.low
+        monkeypatch.setattr(cb.Bounds, "low", lambda self, *a: true_low(self, *a) * (float("nan") if self.sure else 1))
+        assert not cb.Search(net).prove(lb, ub, row[None], [-1e6], seconds=3, **HOW)
+        return
+    for op in [op for op in net.ops if op.W is not None]:
+        old, op.b = op.b, op.b * float("nan")
+        assert not cb.Search(net).prove(lb, ub, row[None], [-1e6], seconds=0.3, **HOW)
+        op.b = old
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_open_parts_are_never_dropped(stuck):
+    """The search says proved only after it closed a partition for each row, whatever the bounds refuse first."""
+    class Problem:
+        fast_rows, sure_rows, parts = 7, 5, 0
+
+        def __init__(self):
+            self.calls, self.closed = 0, []
+
+        def value(self, r, s, a, b):
+            return (a * 0).sum(1) + (b * 0).sum(1) + 1.0
+
+        def sure(self, r, s, a, b):
+            self.calls += 1
+            refuse = torch.arange(len(r)) % 2 == 0 if self.calls <= 6 else torch.zeros(len(r), dtype=torch.bool)
+            return torch.where(refuse, -1.0, 1.0)
+
+        def gains(self, r, s, a, b):
+            done = stuck and self.calls >= 6
+            return torch.full((len(r),), -1.0), torch.where(s == 0, 0.0 if done else 1.0, 0.0)
+
+        def keep(self, r, s):
+            self.closed.append((r, s))
+    problem = Problem()
+    assert sp.split_search(problem, torch.zeros(3, 12), float("inf"), wave=4, steps=1, tries=3)
+    rows, signs = (torch.cat(z) for z in zip(*problem.closed))
+    assert problem.calls > 6 and len(rows) > 6
+    for k in range(3):
+        _is_a_partition(signs[rows == k])
+
+
+def test_a_stuck_part_that_stays_open_is_no_proof():
+    class Problem:
+        fast_rows, sure_rows, parts = 7, 5, 0
+
+        def value(self, r, s, a, b):
+            return (a * 0).sum(1) + (b * 0).sum(1) + 1.0
+
+        def sure(self, r, s, a, b):
+            return torch.where(r == 1, float("nan"), 1.0)
+
+        def gains(self, r, s, a, b):
+            return torch.full((len(r),), -1.0), torch.zeros(s.shape)
+
+        def keep(self, r, s):
+            pass
+    assert not sp.split_search(Problem(), torch.zeros(3, 4), float("inf"))
