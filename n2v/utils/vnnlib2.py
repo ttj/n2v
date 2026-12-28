@@ -56,6 +56,10 @@ import numpy as np
 from n2v.errors import SpecError
 from n2v.sets.halfspace import HalfSpace
 
+# From this length on, a text is read in larger pieces: its statements, and an assert of one `or` of `and`s of
+# plain comparisons.
+_TABLE_FROM = 100_000
+
 _COMPARE = {"<=", "<", ">=", ">", "==", "!="}
 _ARITH = {"+", "-", "*", "/"}
 
@@ -91,14 +95,26 @@ def _strip_comments(text: str) -> str:
     return " ".join(line.split(";", 1)[0] for line in text.splitlines())
 
 
+def _outer_parentheses(text: str):
+    """The places of the parentheses that open or close a statement. All parentheses if the text is short, or if
+    they do not match, which the caller then reports."""
+    if len(text) >= _TABLE_FROM and text.isascii():
+        letters = np.frombuffer(text.encode(), dtype=np.uint8)
+        places = np.flatnonzero((letters == ord("(")) | (letters == ord(")")))
+        opens = letters[places] == ord("(")
+        depth = np.cumsum(np.where(opens, 1, -1))
+        if len(depth) and depth.min() == 0 and depth[-1] == 0:
+            return places[depth == opens].tolist()
+    return (match.start() for match in _PAREN.finditer(text))
+
+
 def _statements(text: str) -> List[Tuple[str, int, int]]:
     """The top-level statements of a text without comments, each as its
     first word and the span it covers. Text outside a statement and
     parentheses that do not match are refused."""
     spans = []
     depth, start, last = 0, 0, 0
-    for match in _PAREN.finditer(text):
-        position = match.start()
+    for position in _outer_parentheses(text):
         if text[position] == "(":
             if depth == 0:
                 if text[last:position].strip():
@@ -153,6 +169,10 @@ def _formulas(text: str, spans, translate=None) -> List:
         if head != "assert":
             continue
         sexpr = text[start:end]
+        table = _table(sexpr) if len(sexpr) >= _TABLE_FROM else None
+        if table is not None:
+            formulas.append(table)
+            continue
         if translate:
             for old, new in translate:
                 if old in sexpr:
@@ -165,6 +185,65 @@ def _formulas(text: str, spans, translate=None) -> List:
                 f"{len(tree) - 1}: {sexpr[:60]!r}")
         formulas.append(tree[1])
     return formulas
+
+
+_CELL = re.compile(r"\(\s*([<>]=)\s+([A-Za-z_][A-Za-z0-9_]*(?:\[[0-9,]+\])?)\s+"
+                   r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*\)", re.ASCII)
+_TABLE = re.compile(r"\(\s*assert\s*\(\s*or\s*(?:\(\s*and\s*(?:@\s*)+\)\s*)+\)\s*\)", re.ASCII)
+
+
+class _Table(NamedTuple):
+    """`(assert (or (and C ... C) ... (and C ... C)))` with comparisons C of one name with one number. A list of
+    regions has a million of them, and one expression tree for each takes many seconds."""
+    text: str
+    ops: List[str]
+    names: List[str]
+    numbers: List[str]
+    counts: List[int]                      # the comparisons in each `and`
+
+    def alternatives(self, names: "_Names"):
+        """What `_lower_linear` keeps of each `and`, its bounds and its output rows, and the kinds of the names.
+        None if a name or a number needs the reader of single comparisons, which has the words for it."""
+        places = {name: names.place(name) for name in dict.fromkeys(self.names)}
+        values = np.array([float(number) for number in self.numbers]) + 0.0
+        if None in places.values() or np.isinf(values).any():
+            return None
+        inside = np.array([places[name][0] == "in" for name in self.names])
+        index = np.array([places[name][1] for name in self.names])
+        upper = np.array([op == "<=" for op in self.ops])
+        ends = np.cumsum(self.counts)
+        rows: List[List[Row]] = [[] for _ in ends]
+        for j, row in zip(np.flatnonzero(~inside), np.searchsorted(ends, np.flatnonzero(~inside), side="right")):
+            sign = 1.0 if upper[j] else -1.0
+            rows[row].append(({int(index[j]): sign}, float(sign * values[j] + 0.0), False))
+        cuts = np.concatenate([[0], np.cumsum(inside)[ends - 1]])
+        index, upper, values = index[inside], upper[inside], values[inside]
+        bounds = [_Bounds(index[a:b], upper[a:b], values[a:b]) for a, b in zip(cuts[:-1], cuts[1:])]
+        return list(zip(bounds, rows)), {kind for kind, _ in places.values()}
+
+
+class _Bounds(NamedTuple):
+    """Bounds of inputs as arrays."""
+    index: np.ndarray
+    upper: np.ndarray
+    value: np.ndarray
+
+
+def _table(sexpr: str) -> Optional[_Table]:
+    """The assert as a table, None if it has another form."""
+    if "@" in sexpr:
+        return None
+    parts = _CELL.split(sexpr)
+    frame = "@".join(parts[0::4])
+    if not _TABLE.fullmatch(frame):
+        return None
+    counts = [run.count("@") for run in re.findall(r"@[@\s]*", frame)]
+    return _Table(sexpr, parts[1::4], parts[2::4], parts[3::4], counts)
+
+
+def _trees(formulas: List) -> List:
+    """The formulas, with every table as an expression tree."""
+    return [_read(formula.text)[1] if isinstance(formula, _Table) else formula for formula in formulas]
 
 
 # ---------------------------------------------------------------------------
@@ -566,6 +645,11 @@ def _apply_bounds(lb, ub, bounds):
     """Lay bounds over a box. A bound never widens the box: of two bounds
     on one end the tighter one stays, and an equality that contradicts an
     earlier bound leaves the lower end above the upper one."""
+    if isinstance(bounds, _Bounds):
+        index, upper, value = bounds
+        np.minimum.at(ub, index[upper], value[upper])
+        np.maximum.at(lb, index[~upper], value[~upper])
+        return
     for index, kind, value in bounds:
         if kind != "lower":
             ub[index] = min(ub[index], value)
@@ -807,7 +891,7 @@ def _keep_assertions_for_sat_checks(result: Dict, text: str, formulas: List,
     the checker's float32 comparison. For the same reason the plain bounds
     that `_take_plain_bounds` read are not kept."""
     if _has_strict_comparison(text) or _has_arithmetic(text):
-        result["assertions"] = [_resolve_ast(f, names) for f in formulas]
+        result["assertions"] = [_resolve_ast(f, names) for f in _trees(formulas)]
 
 
 # ---------------------------------------------------------------------------
@@ -833,9 +917,9 @@ def _lower_linear(text: str, formulas: List, names: _Names, box=None) -> Dict:
     any_output = False
 
     for formula in formulas:
-        alternatives = []
-        kinds = set()
-        for conjunction in _dnf(formula, names):
+        read = formula.alternatives(names) if isinstance(formula, _Table) else None
+        alternatives, kinds = read or ([], set())
+        for conjunction in () if read else _dnf(*_trees([formula]), names):
             bounds, own_rows = [], []
             for comparison in conjunction:
                 kind = comparison.kinds
@@ -1089,7 +1173,7 @@ def read_property(text: str) -> Dict:
         formulas = _formulas(text, spans)
         if len(networks) > 1:
             try:
-                return _load_relational(text, formulas, names, networks)
+                return _load_relational(text, _trees(formulas), names, networks)
             except _OutsideLinear as error:
                 raise VNNLibParseError(
                     f"{error} is not supported in a property of several "
@@ -1106,14 +1190,14 @@ def read_property(text: str) -> Dict:
     except _OutsideLinear:
         if plain is not None:
             formulas = _formulas(whole, _statements(whole))
-        return _load_nonlinear(formulas, names)
+        return _load_nonlinear(_trees(formulas), names)
     except VNNLibParseError:
         # The linear form refuses the text. It is refused as a whole only
         # if no other assert puts it outside the linear form.
-        if _outside_linear(formulas, names):
+        if _outside_linear(_trees(formulas), names):
             if plain is not None:
                 formulas = _formulas(whole, _statements(whole))
-            return _load_nonlinear(formulas, names)
+            return _load_nonlinear(_trees(formulas), names)
         raise
 
 
