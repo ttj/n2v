@@ -181,7 +181,7 @@ class TestGetConfig:
             # whose only sound reach option was dropped). The runner's Stage-2
             # loop simply skips an empty list -> unknown.
             for method, kwargs in cfg['reach_methods']:
-                assert method in ('exact', 'approx'), \
+                assert method in ('exact', 'approx', 'split'), \
                     f"{category} has invalid method: {method}"
                 assert isinstance(kwargs, dict)
 
@@ -264,15 +264,16 @@ def test_every_configured_falsifier_knob_reaches_an_attack_that_reads_it():
 
 
 def test_every_configured_reach_option_is_one_the_relaxation_reads():
-    """Every resolved reach method is a sound one (approx or exact), and its
-    options are a relax factor in (0, 1] and a relax method the ReLU
+    """Every resolved reach method is a sound one (approx, exact, or split
+    without options), and the options are a relax factor in (0, 1] and a relax method the ReLU
     relaxation reads ('area', 'range' or 'bound', in
     ``n2v/nn/layer_ops/relu_reach.py``). The reach accepts unknown keywords
     and unknown relax methods silently (registry REACH-3), so a misspelt
     option would change nothing without this check."""
     for name, cfg in _resolved():
         for method, kwargs in cfg['reach_methods']:
-            assert method in ('approx', 'exact'), (name, method)
+            assert method in ('approx', 'exact', 'split'), (name, method)
+            assert method != 'split' or not kwargs, name
             assert set(kwargs) <= {'relax_factor', 'relax_method'}, name
             if 'relax_method' in kwargs:
                 assert kwargs['relax_method'] in ('area', 'range', 'bound'), \
