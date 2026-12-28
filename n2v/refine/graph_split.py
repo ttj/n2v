@@ -11,6 +11,7 @@ of it over the whole part. A part that is not safe is halved.
 Two searches take turns. The first bounds with the forms and one backward
 pass, the second bounds the arguments of undecided operations by backward
 passes too. Each covers every region by itself, so either may close a region.
+The search that is expected to end first gets most of the time.
 
 The backward pass gives for each row r of an unsafe set a linear function
 L_r(x) <= G_r y(x) - g_r on the box. An unsafe input has L_r(x) <= 0 for all
@@ -35,6 +36,7 @@ from n2v.refine.types import LinearSpec, Status
 _BYTES = 200_000_000        # for the numbers of one wave
 _MIN_WIDTH = 1e-9
 _SHARES = (0.1, 0.3, 0.5, 0.7, 0.9)     # the weights of the first of two rows in a sum
+_FAVOUR = 4.0               # how much more time the search gets that is expected to end first
 _PAD = 1e-12                # more than the relative rounding of the sums in _cut
 
 
@@ -166,6 +168,12 @@ class _Search(_Tree):
         self.count = np.zeros(regions, dtype=np.int64)          # open parts of each region
         self.stuck = np.zeros(regions, dtype=bool)              # regions with a part too thin to halve
         self.wave, self.seconds = 1, 0.0
+        self.done = 0.0         # the closed parts, where a part at depth d counts 2^-d
+
+    def turn(self, fastest: float) -> float:
+        """The search with the least number goes on: its time, which counts
+        less for the fastest one."""
+        return self.seconds / (_FAVOUR if self.done / self.seconds >= fastest else 1.0)
 
     def keep(self, lb, ub, depth, sets, owner) -> None:
         """Add boxes as they are."""
@@ -222,8 +230,8 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         batch, losses = GraphBatch(net, low, high, columns, search.tighten), {}
         left = torch.as_tensor(sets)
         G, g, member, chosen = rows.needed(o, left)
-        margin, C, sharp = batch.outputs(G, g, losses)
-        left = left & ~(torch.where(member, sharp[:, None], -np.inf).amax(-1) > 0)
+        margin, C = batch.outputs(G, g, losses)
+        left = left & ~(torch.where(member, margin[:, None], -np.inf).amax(-1) > 0)
         box, number = torch.nonzero(left).unbind(1)
         boxes += len(o)
         if not len(box):
@@ -282,6 +290,7 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         start = time.monotonic()
         not_safe = bound(search, *chunk)
         search.seconds += (used := time.monotonic() - start)
+        search.done += float(np.ldexp(1.0, -chunk[2][~not_safe]).sum())
         full = len(chunk[0]) >= search.wave
         if used > 1.0:
             search.wave = max(1, min(search.wave, len(chunk[0])) // 2)
@@ -292,10 +301,10 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
     searches: List[_Search] = []
     with torch.no_grad():
         while is_open.any() and time.monotonic() < end and (max_boxes is None or boxes < max_boxes):
-            if len(searches) < len(tighten) and (not searches or not sweep_only) and all(s.seconds > 1.0 for s in searches):
+            if len(searches) < len(tighten) and not sweep_only and all(s.seconds > 1.0 or not s.pending for s in searches) or not searches:
                 # A new search first goes once over all open regions.
                 search = _Search(_largest_effect, tighten[len(searches)], len(regions))
-                search.wave = min(largest, 64)
+                search.wave = min(largest, 4 if search.tighten else 64)
                 searches.append(search)
                 todo, whole = np.flatnonzero(is_open), True
                 while len(todo):
@@ -310,15 +319,13 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
                 if not whole or sweep_only:
                     break
                 continue
-            # The search that had less time goes on.
             alive = [s for s in searches if s.pending]
             if not alive:
                 if len(searches) == len(tighten):
                     break
-                for s in searches:
-                    s.seconds = np.inf
                 continue
-            search = min(alive, key=lambda s: s.seconds)
+            fastest = max(s.done / s.seconds for s in alive)
+            search = min(alive, key=lambda s: s.turn(fastest))
             lb, ub, depth, sets, owner = search.take(min(search.wave, search.pending))
             np.subtract.at(search.count, owner[:, 0], 1)
             keep = is_open[owner[:, 0]] & ~search.stuck[owner[:, 0]]
