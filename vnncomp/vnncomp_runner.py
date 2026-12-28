@@ -503,8 +503,9 @@ _GRAPH_TRIAL = 0.25
 # graphics card. Easy regions are proved before the card has started.
 _GRAPH_EASY = 2.0
 # A chain has its own splits, with dense matrices. It goes over the graph only
-# if that has this many times fewer entries, or for many regions.
-_GRAPH_SPARSER = 4
+# if its matrices have this many times more entries than numbers that are not
+# zero, or for many regions.
+_GRAPH_SPARSER = 2
 # The most entries in the maps of a graph. More of them are too slow to split.
 _GRAPH_ENTRIES = 2**27
 # Seconds for the splits of a property with products. The proofs that are known take less than one.
@@ -847,7 +848,9 @@ def _graph_of(model, raw_dims, pairs, input_type, chain):
         return None
     if chain is not None and len(pairs) < _MANY_REGIONS:
         dense = sum(layer.weight.numel() for layer in chain if isinstance(layer, torch.nn.Linear))
-        if entries * _GRAPH_SPARSER > dense:
+        filled = sum(len(linear.entry_list()[0]) if hasattr(linear, "entry_list") else linear.entries
+                     for op in net.ops for linear in op.maps)
+        if filled * _GRAPH_SPARSER > dense:
             return None
     for low, high in (boxes[0], boxes[-1]):
         if not (np.isfinite(low).all() and np.isfinite(high).all() and agrees(net, model, dims, low, high)):

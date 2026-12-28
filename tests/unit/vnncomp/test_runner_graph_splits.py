@@ -186,6 +186,20 @@ def test_a_dense_chain_with_one_region_keeps_its_own_splits(tmp_path, only):
     assert answer["result"] == "unsat" and "graph splits" not in [s["method"] for s in answer["stages"]]
 
 
+def test_a_chain_with_many_zeros_goes_over_the_graph(tmp_path, only):
+    """Its matrices are kept dense, but only the entries that are not zero count."""
+    rng = np.random.default_rng(0)
+    W, V = (rng.normal(size=size).astype(np.float32) * (np.add.outer(*map(np.arange, size)) % 3 == 0)
+            for size in ((1, 9), (9, 1)))
+    path = save_onnx(tmp_path, [helper.make_node("MatMul", ["X", "W"], ["a"]), helper.make_node("Relu", ["a"], ["b"]),
+                                helper.make_node("MatMul", ["b", "V"], ["Y"])], (1, 1), (1, 1), inits={"W": W, "V": V})
+    model = R.load_onnx(path)
+    net = R.lower_graph(model, (1, 1), [])
+    assert all(linear.dense for op in net.ops for linear in op.maps)
+    answer = R.verify_instance(path, _spec(tmp_path, "(assert (<= Y_0 -100))"), "any")
+    assert answer["result"] == "unsat" and [s["method"] for s in answer["stages"]] == ["graph splits"]
+
+
 @pytest.mark.parametrize("settled", ["all", "some", "none", "none, and the card fails"])
 def test_a_card_gets_only_what_the_processor_leaves(net, tmp_path, only, monkeypatch, settled):
     """With a graphics card the splits begin on the processor. Its answers stay, and the card is not
