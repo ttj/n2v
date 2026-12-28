@@ -427,9 +427,18 @@ def _root(net, lb, ub, row, value):
 def test_a_false_property_is_never_proved(tmp_path, seed, radius, again):
     """The threshold is a value that the network takes, plus a hair. All stages run, splits too."""
     net, lb, ub, row, value, x = _question(tmp_path, seed, radius)
-    search = cb.Search(net)
+    search, dropped = cb.Search(net), []
+    search.spare, between = 0, search.between
+
+    def watched(turn, parts):
+        before = search.root.lo[parts[0]], search.root.up[parts[0]], search.quick.lo[parts[0]], len(search.case)
+        between(turn, parts)
+        after = search.root.lo[parts[0]], search.root.up[parts[0]], search.quick.lo[parts[0]]
+        assert all(x.equal(y) for x, y in zip(before, after))       # each part still has its own bounds
+        dropped.append(before[3] - len(search.case))
+    search.between = watched
     assert not search.prove(lb, ub, row[None], [value + 1e-9], seconds=5, again=again, **HOW)
-    assert search.parts > 0
+    assert search.parts > 0 and (again is None or max(dropped) > 0)
 
 
 def _unsafe(net, lb, ub, row, x, share=0.1):
@@ -554,6 +563,36 @@ def test_a_case_that_is_reached_is_never_proved(tmp_path, seed, again):
     assert not cb.Search(net).prove(lb, ub, G, g, cases=[0] * 5, seconds=3, again=again, **HOW)
     more = torch.cat([G, G[:1]]), [*g, -100]
     assert not cb.Search(net).prove(lb, ub, *more, cases=[0] * 5 + [1], seconds=3, again=again, **HOW)
+
+
+def _formula(clauses, n):
+    """A network for a formula: y0 >= 1 and y1 <= 0 on the unit box exactly for the 0-1 inputs that fulfill it."""
+    signs = torch.zeros(len(clauses), n, dtype=F64)
+    for k, clause in enumerate(clauses):
+        for x in clause:
+            signs[k, abs(x) - 1] = 1 if x > 0 else -1
+    eye, none = torch.eye(n, dtype=F64), torch.zeros(n, dtype=F64)
+    A = torch.cat([-signs, eye, 2 * eye])
+    b = torch.cat([1.0 - (signs < 0).sum(1), none, none - 1])       # 1 - (true literals) > 0 for a clause that fails
+    C = torch.zeros(2, len(b), dtype=F64)
+    C[0, :len(clauses)], C[1, len(clauses):-n], C[1, -n:] = -1, 1, -1
+    d = torch.tensor([1.0, 0.0], dtype=F64)
+    return cb.ConvNet([cb.Op("linear", 1, (0,), A, b, b.abs()), cb.Op("relu", 2, (1,)),
+                       cb.Op("linear", 3, (2,), C, d, d.abs())], [(n,), (len(b),), (len(b),), (2,)])
+
+
+@pytest.mark.parametrize("drop", [None, *range(8)])
+def test_formulas(drop):
+    """All eight clauses over three variables exclude all inputs. Without one of them, one input is left."""
+    clauses = [(i, 2 * j, 3 * k) for i in (1, -1) for j in (1, -1) for k in (1, -1)]
+    left = [c for k, c in enumerate(clauses) if k != drop]
+    net = _formula(left, 3)
+    x = torch.cartesian_prod(*[torch.tensor([0.0, 1.0], dtype=F64)] * 3)
+    y = net.forward(x)[3]
+    assert int(((y[:, 0] >= 1) & (y[:, 1] <= 0)).sum()) == (0 if drop is None else 1)
+    G, g = torch.tensor([[-1.0, 0.0], [0.0, 1.0]], dtype=F64), [-1.0, 0.0]
+    search = cb.Search(net)
+    assert search.prove(torch.zeros(3), torch.ones(3), G, g, cases=[0, 0], seconds=20) == (drop is None)
 
 
 def test_the_rows_of_a_property():

@@ -5,6 +5,9 @@ network becomes small: the input of each open ReLU, and each row of the property
 input x of the network and of the outputs r of the open ReLUs before it. One backward pass through the layers
 gives its coefficients. All bounds, the search for good slopes and the splits then work with these few rows.
 
+The bounds of the layers hold on the whole box first. Then each part gets its own ones, which only hold where the
+outputs are unsafe (``Search.assume``). A part is proved when no point is left there.
+
 Precision
     The rows are computed with 64-bit numbers. Each has a bound e of its error on the box: a pass takes the
     coefficients that it computed as given, so for a map x W + b with coefficients g and |x| <= m the rounding
@@ -441,6 +444,8 @@ def _open(lo, up):
 class Search(Parts):
     """Proofs for the outputs y of a network over a box. ``net`` comes from ``load_conv_onnx``."""
 
+    spare = 1000                                # how many bounds may stay that no open part has
+
     def __init__(self, net, device="cpu", log=None):
         self.net, self.log = net.to(device, torch.float64), log or (lambda *_: None)
 
@@ -547,14 +552,14 @@ class Search(Parts):
         known = 2 * ((root.lo >= 0).to(s.dtype) - (root.up <= 0).to(s.dtype))
         s = torch.where(s == 0, known, s)                           # 2 and -2: signs that follow for the unsafe outputs
         a, b, v = improve(lambda *z: self.value(at, *z), s, a, b, last)
-        done = self.proved(at, s, a, b, v)
+        done = self.proved(at, s, a, b, v) | (root.lo > root.up).any(1)             # no input has h >= lo > up >= h
         self.keep(at[done], s[done])
         return [z[~done] for z in (at, s, a, b, v)]
 
     def between(self, turn, parts):
         """Drop the bounds that no open part has."""
         rows = parts[0]
-        if len(self.case) > 2 * len(rows) + 1000:
+        if len(self.case) > 2 * len(rows) + self.spare:
             used, new = rows.unique(return_inverse=True)
             rows.copy_(new)
             self.case = self.case[used]
@@ -597,7 +602,8 @@ class Search(Parts):
         watch, part = [], self.quick.parts(s, rows)
         now, lo, up = self.value(rows, s, a, b, watch), part.lo, part.up
         r = torch.cat(watch[::-1], 1) if watch else lo
-        return now, torch.where((lo < 0) & (up > 0), -r.abs() * lo * up / (up - lo).clamp_min(1e-20), 0.0)
+        r = r.abs() + 1e-9                      # the ReLUs that the goal does not read come last
+        return now, torch.where((lo < 0) & (up > 0), -r * lo * up / (up - lo).clamp_min(1e-20), 0.0)
 
     def layers(self, lb, ub, fit, G=None) -> Bounds:
         """The bounds of all layers: intervals first, then better ones for the ReLUs that they leave open. With ``G``
