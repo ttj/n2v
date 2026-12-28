@@ -486,6 +486,9 @@ _PAIR_WAVE = 256
 _GRAPH_SHARE = ((8, 0.9), (50, 0.5))
 # After this part of their time the splits stop if they would not end in time.
 _GRAPH_TRIAL = 0.25
+# Seconds on the processor before the splits go to a graphics card. Easy regions
+# are proved before the card has started.
+_GRAPH_EASY = 2.0
 # A chain has its own splits, with dense matrices. It goes over the graph only
 # if that has this many times fewer entries, or for many regions.
 _GRAPH_SPARSER = 4
@@ -769,7 +772,27 @@ def _split_graph(net, open_pairs, input_type, seconds):
                 for chosen in itertools.product(*groups)]))
     if not regions:
         return [], {}, 0
-    found = verify_regions(net, regions, seconds, trial=_GRAPH_TRIAL)
+    if not torch.cuda.is_available():
+        found = verify_regions(net, regions, seconds, trial=_GRAPH_TRIAL)
+    else:
+        began = time.time()
+        found = verify_regions(net, regions, min(_GRAPH_EASY, seconds))
+        left = [i for i, status in enumerate(found.status) if status not in (Status.SAT, Status.UNSAT)]
+        for device in ("cuda", "cpu"):
+            limit = seconds - (time.time() - began)
+            if not left or limit <= 0:
+                break
+            try:
+                rest = verify_regions(net.on(device), [regions[i] for i in left], limit, trial=_GRAPH_TRIAL)
+            except RuntimeError as e:       # as when the memory of the card is full
+                if device == "cpu":
+                    raise
+                logger.warning("the splits go on without the graphics card: %s", e)
+                continue
+            found.boxes += rest.boxes
+            for i, status, x in zip(left, rest.status, rest.points):
+                found.status[i], found.points[i] = status, x
+            break
     return ([index for index, status in zip(numbers, found.status) if status is Status.UNSAT],
             {index: x for index, status, x in zip(numbers, found.status, found.points) if status is Status.SAT},
             found.boxes)

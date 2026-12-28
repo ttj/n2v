@@ -34,10 +34,12 @@ from n2v.refine.input_split import _largest_effect, _Tree
 from n2v.refine.types import LinearSpec, Status
 
 _BYTES = 200_000_000        # for the numbers of one wave
+_CARD_SHARE = 0.2           # on a graphics card: this share of its free memory
 _MIN_WIDTH = 1e-9
 _SHARES = (0.1, 0.3, 0.5, 0.7, 0.9)     # the weights of the first of two rows in a sum
 _FAVOUR = 4.0               # how much more time the favourite of the searches gets
 _EARLY = 0.1                # the first search is the favourite for this share of the time
+_SURE = 0.02                # a search that has closed this share may get all the time, if that is enough for it
 _HOPE = 1.25                # go on while the closed share predicts an end within this many times the limit
 _PAD = 1e-12                # more than the relative rounding of the sums in _cut
 
@@ -64,7 +66,7 @@ class RegionsResult:
 class _Rows:
     """The rows of all regions as one array. Equal rows of a region are one."""
 
-    def __init__(self, regions: Sequence[Region], outputs: int):
+    def __init__(self, regions: Sequence[Region], outputs: int, device="cpu"):
         found = []
         for region in regions:
             number, of = {}, []
@@ -89,15 +91,16 @@ class _Rows:
         self.sums = torch.zeros((len(regions), S, most, R), dtype=torch.float64)    # weights of the rows, >= 0
         for (p, s), weights in sums.items():
             self.sums[p, s] = torch.as_tensor(weights[np.arange(most) % len(weights)])
+        self.G, self.g, self.member, self.sums = (x.to(device) for x in (self.G, self.g, self.member, self.sums))
 
-    def needed(self, region: np.ndarray, sets: torch.Tensor):
+    def needed(self, region: torch.Tensor, sets: torch.Tensor):
         """G, g and member for boxes of the given regions, with only as many
         rows as the open sets of a box have, and the numbers of these rows."""
         member = self.member[region]
         need = (member & sets[:, :, None]).any(1)
         count = max(1, int(need.sum(1).max()))
         first = torch.sort(need.to(torch.uint8), dim=1, descending=True, stable=True).indices[:, :count]
-        at = torch.as_tensor(region)[:, None]
+        at = region[:, None]
         # A closed set can lose rows here. It is never looked at again.
         return self.G[at, first], self.g[at, first], member.gather(2, first[:, None].expand(-1, member.shape[1], -1)), first
 
@@ -140,7 +143,7 @@ def _cut(margin, C, weights, box, boxes: int, rounds: int = 3):
     A, at_zero = weights @ C, (weights @ least[..., None]).squeeze(-1)
     pad = _PAD * (weights @ size[..., None]).squeeze(-1)
     lo, hi = torch.zeros_like(C[:, 0]), torch.ones_like(C[:, 0])
-    refuted = torch.zeros(len(C), dtype=torch.bool)
+    refuted = torch.zeros(len(C), dtype=torch.bool, device=C.device)
     first = None
     for _ in range(rounds):
         low = at_zero + torch.minimum(A * lo[:, None], A * hi[:, None]).sum(-1) - pad
@@ -153,8 +156,8 @@ def _cut(margin, C, weights, box, boxes: int, rounds: int = 3):
                   torch.maximum(lo, torch.where(A < 0, hi[:, None] - room, -np.inf).amax(1)))
         refuted |= (lo > hi).any(1)
         lo, hi = torch.where(refuted[:, None], 0.0, lo), torch.where(refuted[:, None], 1.0, hi)
-    best = weights[torch.arange(len(C)), first.argmax(1)]
-    out = torch.full((2, boxes, C.shape[-1]), np.inf, dtype=torch.float64)
+    best = weights[torch.arange(len(C), device=C.device), first.argmax(1)]
+    out = C.new_full((2, boxes, C.shape[-1]), np.inf)
     index = box[~refuted][:, None].expand(-1, C.shape[-1])
     out[0].scatter_reduce_(0, index, lo[~refuted], "amin")
     out[1].scatter_reduce_(0, index, -hi[~refuted], "amin")
@@ -176,6 +179,11 @@ class _Search(_Tree):
     def rate(self) -> float:
         return self.closed.sum() / max(self.seconds, 1e-9)
 
+    def ends_within(self, seconds: float, is_open: np.ndarray) -> bool:
+        """Whether the closed shares of the open regions predict that they are all closed after this time."""
+        share = self.closed[is_open].mean()
+        return share > _SURE and self.seconds * (1 / share - 1) < seconds
+
     def turn(self, favourite: "_Search") -> float:
         """The search with the least number goes on: its time, which counts
         less for the favourite."""
@@ -193,7 +201,10 @@ def wave_size(net: GraphNet, inputs: int, rows: int) -> int:
     """The number of boxes whose numbers fit in _BYTES."""
     numbers = sum(op.width for op in net.ops) * (inputs + 8) + max(
         op.width + max((m.columns for m in op.maps), default=0) for op in net.ops) * (2 * inputs + 2 * rows + 6)
-    return int(np.clip(_BYTES // (8 * numbers), 1, 4096))
+    if net.device.type == "cpu":
+        return int(np.clip(_BYTES // (8 * numbers), 1, 4096))
+    # The sums over the entries of windows and the parts of a pass need more than the numbers that are kept.
+    return int(np.clip(_CARD_SHARE * torch.cuda.mem_get_info(net.device)[0] // (8 * numbers), 1, 2 ** 18))
 
 
 def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, sweep_only: bool = False,
@@ -202,7 +213,7 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
     """Decide regions by splits of their boxes.
 
     Args:
-        net: The network.
+        net: The network. Its device does the work (`GraphNet.on`).
         regions: The regions, with finite boxes.
         seconds: The limit. It is checked before every wave.
         sweep_only: Bound each region once, without splits.
@@ -224,7 +235,7 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
     status, points = [Status.UNKNOWN] * len(regions), [None] * len(regions)
     if not (np.isfinite(LB).all() and np.isfinite(UB).all() and (LB <= UB).all()):
         return RegionsResult(status, points, 0)
-    rows = _Rows(regions, net.outputs)
+    rows, on = _Rows(regions, net.outputs, net.device), dict(device=net.device)
     vary = changing_inputs(LB, UB)          # the parts of a region keep only these columns
     largest = wave_size(net, vary.shape[1], rows.G.shape[1])
     boxes, is_open = 0, np.ones(len(regions), dtype=bool)
@@ -234,47 +245,49 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         Returns which boxes are not safe yet."""
         nonlocal boxes
         o = owner[:, 0]
+        region = torch.as_tensor(o, **on)
         low, high, columns = LB[o], UB[o], vary[o]
         np.put_along_axis(low, columns, lb, 1)
         np.put_along_axis(high, columns, ub, 1)
         batch, losses = GraphBatch(net, low, high, columns, search.tighten), {}
-        left = torch.as_tensor(sets)
-        G, g, member, chosen = rows.needed(o, left)
+        left = torch.as_tensor(sets, **on)
+        G, g, member, chosen = rows.needed(region, left)
         margin, C = batch.outputs(G, g, losses)
         left = left & ~(torch.where(member, margin[:, None], -np.inf).amax(-1) > 0)
         box, number = torch.nonzero(left).unbind(1)
         boxes += len(o)
         if not len(box):
-            return left.any(1).numpy()
-        width = torch.as_tensor(ub - lb)
-        sums = rows.sums[torch.as_tensor(o)[box], number]
+            return left.any(1).cpu().numpy()
+        width = torch.as_tensor(ub - lb, **on)
+        sums = rows.sums[region[box], number]
         sums = sums.gather(2, chosen[box][:, None].expand(-1, sums.shape[1], -1))
         mine = C.gather(2, batch.vary[:, None].expand(-1, C.shape[1], -1)) * width[:, None]
         refuted, best, start, stop = _cut(margin[box], mine[box], sums, box, len(o))
         left[box[refuted], number[refuted]] = False
-        not_safe = left.any(1).numpy()
+        not_safe = left.any(1).cpu().numpy()
         parts = np.flatnonzero(not_safe)
         if not len(parts):
             return not_safe
         # The best sum for the first set that is left decides where to halve.
-        weights = torch.zeros((len(o), margin.shape[1]), dtype=torch.float64)
-        first = torch.as_tensor(np.unique(box[~refuted].numpy(), return_index=True)[1])
-        weights[parts] = best[~refuted][first]
-        effect = batch.effects(C, losses, weights)[parts].numpy()
-        width, start, stop = (x.numpy()[parts] for x in (width, start, stop))
+        weights = torch.zeros_like(margin)
+        first = torch.as_tensor(np.unique(box[~refuted].cpu().numpy(), return_index=True)[1], **on)
+        at = torch.as_tensor(parts, **on)
+        weights[at] = best[~refuted][first]
+        effect = batch.effects(C, losses, weights)[at].cpu().numpy()
+        width, start, stop = (x[at].cpu().numpy() for x in (width, start, stop))
         error = 4 * 2.0 ** -53 * (np.abs(lb[parts]) + width)
         new_lb = np.maximum(lb[parts], lb[parts] + width * start - error)
         new_ub = np.minimum(ub[parts], lb[parts] + width * stop + error)
         effect = effect * np.divide(new_ub - new_lb, width, out=np.zeros_like(width), where=width > 0)
         # A point where the sum is least, and the middle of what is left.
-        slope = (weights[:, None] @ mine)[parts, 0].numpy()
+        slope = (weights[:, None] @ mine)[at, 0].cpu().numpy()
         for x_vary in (np.where(slope >= 0, new_lb, new_ub), new_lb + (new_ub - new_lb) / 2):
             x = low[parts]
             np.put_along_axis(x, columns[parts], x_vary, 1)
-            y = net(torch.as_tensor(x))
-            unsafe = torch.einsum("brm,bm->br", G[parts], y) <= g[parts]
+            y = net(torch.as_tensor(x, **on))
+            unsafe = torch.einsum("brm,bm->br", G[at], y) <= g[at]
             # A set that was refuted on the box has no unsafe output in it.
-            hit = ((unsafe[:, None] | ~member[parts]).all(-1) & left[parts]).any(-1)
+            hit = ((unsafe[:, None] | ~member[at]).all(-1) & left[at]).any(-1)
             for i in torch.nonzero(hit).flatten().tolist():
                 p = int(o[parts[i]])
                 if is_open[p]:
@@ -282,23 +295,34 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         keep = is_open[o[parts]]
         if sweep_only or not keep.any():
             return not_safe
-        parts, effect, new_lb, new_ub = parts[keep], effect[keep], new_lb[keep], new_ub[keep]
+        parts, effect, new_lb, new_ub, left = parts[keep], effect[keep], new_lb[keep], new_ub[keep], left.cpu().numpy()
         thin = ~(new_ub - new_lb > _MIN_WIDTH).any(1)
         # What is left of a box can be thin. It is bounded once more, as a whole.
         again = thin & (width[keep] > _MIN_WIDTH).any(1)
         search.stuck[o[parts[thin & ~again]]] = True
-        search.keep(new_lb[again], new_ub[again], depth[parts[again]], left.numpy()[parts[again]], owner[parts[again]])
+        search.keep(new_lb[again], new_ub[again], depth[parts[again]], left[parts[again]], owner[parts[again]])
         parts, effect, new_lb, new_ub = parts[~thin], effect[~thin], new_lb[~thin], new_ub[~thin]
         if len(parts):
             before = search.pending
-            search.halve(new_lb, new_ub, depth[parts], left.numpy()[parts], np.nan_to_num(effect), _MIN_WIDTH, owner[parts])
+            search.halve(new_lb, new_ub, depth[parts], left[parts], np.nan_to_num(effect), _MIN_WIDTH, owner[parts])
             assert search.pending == before + 2 * len(parts)
             np.add.at(search.count, o[parts], 2)
         return not_safe
 
     def timed(search, *chunk):
+        nonlocal largest
         start = time.monotonic()
-        not_safe = bound(search, *chunk)
+        try:
+            not_safe = bound(search, *chunk)
+        except torch.OutOfMemoryError:
+            if len(chunk[0]) == 1:
+                raise
+            not_safe = None
+        if not_safe is None:                # nothing was kept from these boxes, so they come again in two halves
+            torch.cuda.empty_cache()
+            half = len(chunk[0]) // 2
+            largest = search.wave = max(1, half)
+            return np.concatenate([timed(search, *(x[:half] for x in chunk)), timed(search, *(x[half:] for x in chunk))])
         search.seconds += (used := time.monotonic() - start)
         np.add.at(search.closed, chunk[4][~not_safe, 0], np.ldexp(1.0, -chunk[2][~not_safe]))
         full = len(chunk[0]) >= search.wave
@@ -352,7 +376,10 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
             # The first search closes its first parts only after some levels of halves.
             early = alive[0] is searches[0] and alive[0].seconds < _EARLY * seconds
             favourite = alive[0] if early else max(alive, key=lambda s: s.rate)
-            search = min(alive, key=lambda s: s.turn(favourite))
+            if favourite.ends_within(0.8 * (end - time.monotonic()), is_open):
+                search = favourite
+            else:
+                search = min(alive, key=lambda s: s.turn(favourite))
             lb, ub, depth, sets, owner = search.take(min(search.wave, search.pending))
             np.subtract.at(search.count, owner[:, 0], 1)
             keep = is_open[owner[:, 0]] & ~search.stuck[owner[:, 0]]

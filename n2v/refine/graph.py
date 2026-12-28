@@ -18,9 +18,10 @@ The network stands for the function of its parameters over the real numbers,
 as in `n2v.refine.chain`. A cast to another floating type changes nothing.
 """
 
+import copy
 import operator
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -64,7 +65,25 @@ class _Unsupported(Exception):
 # ---------------------------------------------------------------------------
 
 
-class Matrix:
+def _plain_sums():
+    """On a graphics card cuDNN may choose a convolution whose rounding is not that of a sum of products. Without it
+    the entries of the windows are multiplied as matrices."""
+    return torch.backends.cudnn.flags(enabled=False)
+
+
+class _Movable:
+    """A linear map whose tensors can move to another device."""
+
+    def on(self, device):
+        """The same map there."""
+        there = copy.copy(self)
+        for name, value in vars(self).items():
+            if torch.is_tensor(value):
+                setattr(there, name, value.to(device))
+        return there
+
+
+class Matrix(_Movable):
     """x -> W x for rows of x, with the magnitudes of the entries of W."""
 
     def __init__(self, W: sp.csr_matrix, M: sp.csr_matrix):
@@ -107,7 +126,7 @@ def _csr(W) -> torch.Tensor:
                                        size=W.shape, check_invariants=True)
 
 
-class LastAxis:
+class LastAxis(_Movable):
     """x -> x C on the last axis of a tensor (..., q), for an exact (q, r) matrix C of the file."""
 
     def __init__(self, C: np.ndarray, blocks: int):
@@ -129,7 +148,7 @@ class LastAxis:
         return self._on_blocks(rows, self.C.T)
 
 
-class Convolution:
+class Convolution(_Movable):
     """A convolution, or a transposed one, without its bias."""
 
     def __init__(self, module, before: Tuple[int, ...], after: Tuple[int, ...]):
@@ -141,7 +160,8 @@ class Convolution:
         self.turned = isinstance(module, (nn.ConvTranspose1d, nn.ConvTranspose2d))
         self.weight = module.weight.detach().double()
         self.before, self.after = tuple(before[1:]), tuple(after[1:])
-        self.options = dict(stride=module.stride, padding=module.padding, dilation=module.dilation, groups=module.groups)
+        self.options = dict(stride=module.stride, padding=module.padding, dilation=module.dilation,
+                            groups=module.groups)
         # The size that the transposed one of the two leaves open.
         large, small = (self.after, self.before) if self.turned else (self.before, self.after)
         self.extra = tuple(n - ((m - 1) * s - 2 * p + d * (k - 1) + 1) for n, m, s, p, d, k in zip(
@@ -152,7 +172,8 @@ class Convolution:
 
     def _forward(self, x, weight):
         extra = dict(output_padding=self.extra) if self.turned else {}
-        return self.apply(x.reshape(-1, *self.before), weight, **self.options, **extra).reshape(len(x), -1)
+        with _plain_sums():
+            return self.apply(x.reshape(-1, *self.before), weight, **self.options, **extra).reshape(len(x), -1)
 
     def forward(self, x):
         return self._forward(x, self.weight)
@@ -162,7 +183,8 @@ class Convolution:
 
     def adjoint(self, rows):
         extra = {} if self.turned else dict(output_padding=self.extra)
-        return self.back(rows.reshape(-1, *self.after), self.weight, **self.options, **extra).reshape(len(rows), -1)
+        with _plain_sums():
+            return self.back(rows.reshape(-1, *self.after), self.weight, **self.options, **extra).reshape(len(rows), -1)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +221,18 @@ class GraphNet(nn.Module):
         self.terms = 2 * self.inputs + sum(
             op.k + op.width + sum(m.terms + m.columns for m in op.maps) + 16 for op in ops)
         self.anchor = nn.Parameter(torch.zeros(1, dtype=torch.float64), requires_grad=False)
+
+    @property
+    def device(self) -> torch.device:
+        return self.anchor.device
+
+    def on(self, device) -> "GraphNet":
+        """The same network with its tensors on another device."""
+        net = GraphNet([replace(op, maps=tuple(m.on(device) for m in op.maps),
+                                b=None if op.b is None else op.b.to(device),
+                                b_size=None if op.b_size is None else op.b_size.to(device)) for op in self.ops])
+        net.anchor = nn.Parameter(self.anchor.detach().to(device), requires_grad=False)
+        return net
 
     def values(self, x: torch.Tensor) -> List[torch.Tensor]:
         """The values of all operations at the points x (B, n)."""

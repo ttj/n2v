@@ -108,6 +108,25 @@ def _range(kind: str, l: torch.Tensor, u: torch.Tensor):
     return low - _ELEMENTARY, high + _ELEMENTARY
 
 
+def _least_eigenvalue(S: torch.Tensor) -> torch.Tensor:
+    """A lower bound of the least eigenvalue of symmetric matrices S (N, k, k), with a reserve for the rounding. The
+    usual routine needs half a megabyte for each matrix on a graphics card, so there the matrix is squared."""
+    least = torch.linalg.eigvalsh(S)[..., 0] if S.device.type == "cpu" else _by_squares(S)
+    return least - 1e-9 * S.abs().sum((-1, -2))
+
+
+def _by_squares(S: torch.Tensor) -> torch.Tensor:
+    """As above. With the largest row sum s of |S|, X = I - S / s has the eigenvalues 1 - v / s >= 0. The largest
+    of them is at most |X^m| ^ (1 / m) in the Frobenius norm, and for m = 2^12 at least that over k^(1 / 8192)."""
+    s = S.abs().sum(-1).amax(-1)
+    X, power = torch.eye(S.shape[-1], dtype=S.dtype, device=S.device) - S / s[:, None, None], torch.zeros_like(s)
+    for _ in range(12):                     # X^(2^i) is exp(power) times the matrix X here
+        norm = X.norm(dim=(1, 2)).clamp_min(1e-300)     # X is 0 for a multiple of the identity
+        X, power = X / norm[:, None, None], 2 * (power + norm.log())
+        X = X @ X
+    return -torch.expm1((power + X.norm(dim=(1, 2)).log()) / 2 ** 12) * s
+
+
 def _least_quadratic(Q: torch.Tensor) -> torch.Tensor:
     """A lower bound of e' Q e over e in [-1, 1]^k, for Q (..., k, k).
 
@@ -123,8 +142,8 @@ def _least_quadratic(Q: torch.Tensor) -> torch.Tensor:
     # An eigenvalue helps only if some diagonal entry is positive.
     some = (least < 0) & (diagonal > 0).any(-1) & torch.isfinite(least)
     if some.any():
-        part = S[some]
-        eigen = torch.linalg.eigvalsh(part)[..., 0] - 1e-9 * part.abs().sum((-1, -2))
+        # Without a finite bound the rows decide.
+        eigen = torch.nan_to_num(_least_eigenvalue(S[some]), nan=-np.inf, posinf=-np.inf)
         least[some] = torch.maximum(least[some], k * eigen.clamp_max(0.0))
     return least
 
@@ -148,13 +167,15 @@ class GraphBatch:
 
     def __init__(self, net: GraphNet, lb, ub, vary: Optional[np.ndarray] = None, tighten: bool = False):
         self.net = net
-        lb, ub = (np.asarray(end, dtype=np.float64) for end in (lb, ub))
-        self.vary = torch.as_tensor(changing_inputs(lb, ub) if vary is None else vary)
-        lb, ub = torch.as_tensor(lb), torch.as_tensor(ub)
+        on = dict(device=net.device)
+        if vary is None:
+            vary = changing_inputs(*(np.asarray(end, dtype=np.float64) for end in (lb, ub)))
+        self.vary = torch.as_tensor(vary, **on)
+        lb, ub = (torch.as_tensor(end, dtype=torch.float64, **on) for end in (lb, ub))
         self.boxes, n = lb.shape
         self.k = k = self.vary.shape[1]
         self.K = 2 * _SAFETY * _gamma(net.terms + 4 * k + 2 * k ** 2 + 16)
-        self.valid = torch.ones(self.boxes, dtype=torch.bool)
+        self.valid = torch.ones(self.boxes, dtype=torch.bool, **on)
         self.c: List[torch.Tensor] = []
         self.A: List[torch.Tensor] = []
         self.r: List[torch.Tensor] = []
@@ -166,7 +187,7 @@ class GraphBatch:
         self.lines: Dict[int, tuple] = {}           # for the others: what the backward pass needs
         self.joint: Dict[int, tuple] = {}           # for products: which are bounded jointly, and what that leaves
         centre, self.radius = _middle(lb, ub)
-        A = torch.zeros((self.boxes, k, n), dtype=torch.float64)
+        A = torch.zeros((self.boxes, k, n), dtype=torch.float64, **on)
         A.scatter_(2, self.vary[..., None], self.radius.gather(1, self.vary)[..., None])
         self._store(centre, A, torch.zeros_like(centre), lb, ub)
         for j, op in enumerate(net.ops[1:], start=1):
@@ -196,8 +217,8 @@ class GraphBatch:
     def _affine(self, j, op) -> None:
         """The form of W x + b, cut with the interval of W x + b for x in its interval."""
         B, k = self.boxes, self.k
-        both = torch.zeros((B * (k + 2), op.width), dtype=torch.float64)
-        sizes = torch.zeros((3 * B, op.width), dtype=torch.float64)
+        both = self.lo[0].new_zeros((B * (k + 2), op.width))
+        sizes = self.lo[0].new_zeros((3 * B, op.width))
         for linear, s in zip(op.maps, op.of):
             middle, radius = _middle(self.lo[s], self.hi[s])
             both = both + linear.forward(torch.cat([self.c[s][:, None], middle[:, None], self.A[s]], 1).reshape(B * (k + 2), -1))
@@ -259,9 +280,9 @@ class GraphBatch:
             if not len(rows):
                 break
             box, entry = rows.unbind(1)
-            C = torch.zeros((len(rows), 2, lo.shape[1]), dtype=torch.float64)
-            C[torch.arange(len(rows)), 0, entry] = 1.0
-            C[torch.arange(len(rows)), 1, entry] = -1.0
+            C, number = lo.new_zeros((len(rows), 2, lo.shape[1])), torch.arange(len(rows), device=lo.device)
+            C[number, 0, entry] = 1.0
+            C[number, 1, entry] = -1.0
             low = self.backward(source, C, box)[0]
             lo[box, entry] = torch.maximum(lo[box, entry], low[:, 0])
             hi[box, entry] = torch.minimum(hi[box, entry], -low[:, 1])

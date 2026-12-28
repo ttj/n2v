@@ -156,3 +156,39 @@ def test_a_dense_chain_with_one_region_keeps_its_own_splits(tmp_path, only):
                      inits={"W": rng.normal(size=(1, 8)).astype(np.float32), "V": rng.normal(size=(8, 1)).astype(np.float32)})
     answer = R.verify_instance(path, _spec(tmp_path, "(assert (<= Y_0 -100))"), "any")
     assert answer["result"] == "unsat" and "graph splits" not in [s["method"] for s in answer["stages"]]
+
+
+@pytest.mark.parametrize("settled", ["all", "some", "none", "none, and the card fails"])
+def test_a_card_gets_only_what_the_processor_leaves(net, tmp_path, only, monkeypatch, settled):
+    """With a graphics card the splits begin on the processor. Its answers stay, and the card is not
+    called without a region."""
+    verify, calls = R.verify_regions, []
+
+    class Net:
+        def __init__(self, net, device):
+            self.net, self.device = net, device
+
+        def on(self, device):
+            return Net(self.net, device)
+
+    def recorded(net, regions, seconds, **options):
+        calls.append((net.device, len(regions)))
+        assert regions and seconds > 0
+        if net.device == "cuda" and "fails" in settled:
+            raise RuntimeError("no memory")
+        if len(calls) == 1 and settled != "all":
+            return verify(net.net, regions, seconds, max_boxes=len(regions) if settled == "some" else 0)
+        return verify(net.net, regions, seconds, **options)
+    graph_of = R._graph_of
+    monkeypatch.setattr(R, "_graph_of", lambda *a: (Net(graph_of(*a)[0], "cpu"), 0.9))
+    monkeypatch.setattr(R, "verify_regions", recorded)
+    monkeypatch.setattr(R.torch.cuda, "is_available", lambda: True)
+    least = [_least(i, 8) for i in range(8)]
+    spec = _many(tmp_path, [v - (0.2 if i % 2 else 0.001) for i, v in enumerate(least)])
+    assert R.verify_instance(net, spec, "any")["result"] == "unsat"
+    assert calls[0] == ("cpu", 8) and len(calls) == {"all": 1, "some": 2, "none": 2}.get(settled, 3)
+    assert settled == "all" or calls[1][0] == "cuda" and (calls[1][1] == 8) == (settled != "some")
+    assert "fails" not in settled or calls[2] == ("cpu", 8)
+    calls.clear()
+    spec = _many(tmp_path, [v + (0.001 if i == 5 else -0.001) for i, v in enumerate(least)])
+    assert R.verify_instance(net, spec, "any")["result"] == "sat"

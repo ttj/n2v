@@ -551,6 +551,7 @@ def test_what_a_search_drops_is_safe(tmp_path, monkeypatch, build, seed):
         def __init__(self):
             super().__init__()
             self.ops, self.inputs, self.outputs, self.terms = graph.ops, graph.inputs, graph.outputs, graph.terms
+            self.device = graph.device
 
         def forward(self, x):
             return torch.full((len(x), graph.outputs), np.nan, dtype=torch.float64)
@@ -657,12 +658,48 @@ def hard_regions(tmp_path, count):
 
 def test_a_slow_second_search_takes_a_small_part_of_the_time(tmp_path, monkeypatch):
     """It must not go over all regions before the faster one goes on."""
+    monkeypatch.setattr("n2v.refine.graph_split._SURE", 1.0)
     graph, regions = hard_regions(tmp_path, 40)
     clock = Clock(monkeypatch, 0.01, 0.5)
     found = verify_regions(graph, regions, 1e6)
     assert found.status == [Status.UNSAT] * 40
     slow = sum(count * 0.5 for tight, count in clock.waves if tight)
     assert 0 < slow < 0.4 * clock.now
+
+
+def test_a_search_that_ends_in_time_gets_all_the_time(tmp_path, monkeypatch):
+    """The second search gets turns only when the first one needs more than the limit."""
+    graph, regions = hard_regions(tmp_path, 40)
+    needed = 0.0
+    for share, slow in ((3.0, False), (0.5, True)):
+        clock = Clock(monkeypatch, 0.01, 0.5)
+        found = verify_regions(graph, regions, share * needed or 1e6)
+        if not needed:
+            needed = clock.now
+            clock = Clock(monkeypatch, 0.01, 0.5)
+            found = verify_regions(graph, regions, share * needed)
+        turns = [tight for tight, _ in clock.waves]
+        assert any(turns) == slow and (slow or found.status == [Status.UNSAT] * 40)
+
+
+def test_waves_that_do_not_fit_come_again_in_halves(tmp_path, monkeypatch):
+    """The answers are the same when no more than three boxes fit into the memory."""
+    import n2v.refine.graph_split as module
+    graph, regions = hard_regions(tmp_path, 8)
+    regions += [Region(r.lb, r.ub, [LinearSpec(r.specs[0].G, r.specs[0].g + 1.0)]) for r in regions]      # these are false
+    expected, old, refused = verify_regions(graph, regions, 60.0, max_boxes=20_000).status, module.GraphBatch, []
+
+    def small(net, lb, *rest, **options):
+        if len(lb) > 3:
+            refused.append(len(lb))
+            raise torch.OutOfMemoryError("no memory")
+        return old(net, lb, *rest, **options)
+    monkeypatch.setattr(module, "GraphBatch", small)
+    found = verify_regions(graph, regions, 60.0, max_boxes=20_000).status
+    assert refused and found == expected and found[:8] == [Status.UNSAT] * 8 and Status.UNSAT not in found[8:]
+    monkeypatch.setattr(module, "GraphBatch", lambda *a, **k: (_ for _ in ()).throw(torch.OutOfMemoryError("none")))
+    with pytest.raises(torch.OutOfMemoryError):
+        verify_regions(graph, regions, 60.0)
 
 
 def test_a_search_that_would_not_end_in_time_stops_early(tmp_path, monkeypatch):
