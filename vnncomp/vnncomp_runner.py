@@ -483,8 +483,10 @@ _ENGINE_SHARE, _ALL_OF_THE_TIME = 0.6, 0.97
 # The same when only a search follows it.
 _ENGINE_SHARE_ALONE = 0.85
 # The search in batches on a graphics card (`n2v.utils.attack`): at first, up to these seconds and this share of the
-# time left, then the share after the engine, and at the end.
+# time left, then the share after the engine, and at the end. `search_seconds` of a category replaces the seconds of the
+# first search, up to the last share here.
 _ATTACK_SECONDS, _ATTACK_SHARE, _ATTACK_SHARE_AFTER, _ATTACK_SHARE_LAST = 2.0, 0.1, 0.3, 0.9
+_ATTACK_SHARE_LONG = 0.3
 # The parts of a box of two networks that are bounded at once.
 _PAIR_WAVE = 256
 # Splits over the graph of operations (`verify_regions`): the share of the time
@@ -1002,7 +1004,10 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     in_batches, engine_came = False, False
     card = _card_for_the_search()
     if open_pairs and card is not None:
-        in_batches, answer = attack_stage(min(_ATTACK_SECONDS, _share_of_time(_ATTACK_SHARE)))
+        # A category whose counterexamples take longer than its proofs sets a longer first search.
+        first = cfg.get("search_seconds")
+        in_batches, answer = attack_stage(min(first or _ATTACK_SECONDS,
+                                              _share_of_time(_ATTACK_SHARE_LONG if first else _ATTACK_SHARE)))
         if answer is not None:
             return answer
     # A question that a few parts decide needs neither the long searches nor the engine.

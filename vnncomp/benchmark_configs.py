@@ -19,6 +19,8 @@ Each config has:
     n_rand: Number of random falsification samples.
     falsify_method: Falsification method ('random', 'pgd', 'random+pgd').
         Defaults to 'random+pgd' if not specified.
+    search_seconds: The seconds of the first search in batches on a graphics
+        card, before any proof. Defaults to a short look.
 
 For benchmarks with model/property-specific strategies, use get_config()
 which resolves the correct method list based on file names.
@@ -224,6 +226,7 @@ BENCHMARK_CONFIGS = {
         # ~2.5x the speed, so Square runs within budget. n_rand held at 5000 (no
         # coverage cut); n_iters=20000 mirrors sat_relu.
         'reach_methods': [('split', {}), ('approx', {}), ('exact', {})],
+        'search_seconds': 25.0,
         'n_rand': 5000,
         'falsify_method': 'random+square',
         'falsify_kwargs': {'n_iters': 20000},
@@ -234,6 +237,7 @@ BENCHMARK_CONFIGS = {
         # budget-eating, gradient-useless APGD) so Square runs on the planted CEs.
         # A/B-verified 0 regressions vs 'strong', ~2.5x faster.
         'reach_methods': [('split', {}), ('approx', {}), ('exact', {})],
+        'search_seconds': 25.0,
         'n_rand': 5000,
         'falsify_method': 'random+square',
         'falsify_kwargs': {'n_iters': 20000},
@@ -380,6 +384,7 @@ def get_config(category, onnx_path=None, vnnlib_path=None):
         - 'falsify_kwargs': dict of per-method budget knobs (e.g.
           {'n_iters': ...} for square, {'n_restarts','n_steps'} for apgd);
           defaults to {}. The runner whitelists these before calling falsify().
+        - 'search_seconds': float, only for a category that sets it
     """
     config = BENCHMARK_CONFIGS.get(category, DEFAULT_CONFIG)
     onnx_path = onnx_path or ''
@@ -425,4 +430,5 @@ def get_config(category, onnx_path=None, vnnlib_path=None):
         'reach_methods': config.get('reach_methods', DEFAULT_CONFIG['reach_methods']),
         'n_rand': config.get('n_rand', DEFAULT_CONFIG['n_rand']),
         'falsify_method': falsify_method, 'falsify_kwargs': falsify_kwargs,
+        **{key: config[key] for key in ('search_seconds',) if key in config},
     }

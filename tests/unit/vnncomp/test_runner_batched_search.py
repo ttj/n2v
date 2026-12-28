@@ -10,6 +10,7 @@ import pytest
 from onnx import helper
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..', 'vnncomp'))
+import benchmark_configs  # noqa: E402
 import vnncomp_runner as R  # noqa: E402
 from tests.cell_support import replay_onnx, save_onnx  # noqa: E402
 
@@ -112,3 +113,18 @@ def test_the_engine_runs_once(net, tmp_path, alone, monkeypatch):
     monkeypatch.setattr(R, "get_config", lambda *a, **k: {"reach_methods": [("split", {}), ("split", {})], "n_rand": 1})
     R.verify_instance(net, _spec(tmp_path, (BOX, -0.01)), "any")
     assert calls == ["split", "split"]                              # each entry of the configuration once
+
+
+@pytest.mark.parametrize("category,left,first", [
+    ("soundnessbench_2026", 150.0, 25.0), ("soundnessbench", 40.0, 12.0), ("cifar100_2024", 100.0, 2.0),
+    ("cifar100_2024", 10.0, 1.0)])
+def test_the_time_of_the_first_search(net, tmp_path, alone, monkeypatch, category, left, first):
+    """The setting of the category itself, through `get_config`, and a share of the time as the limit."""
+    seconds = []
+    monkeypatch.setattr(R, "get_config", lambda *a, **k: benchmark_configs.get_config(category))
+    monkeypatch.setattr(R, "_share_of_time", lambda share: share * left)
+    monkeypatch.setattr(R, "_engine_stage", lambda method, *a, **k: R._stage(method, "UNKNOWN", 0.0))
+    monkeypatch.setattr(R, "attack", lambda model, regions, shape, limit, *a, **k:
+                        (seconds.append(limit), (None, 9))[1])
+    R.verify_instance(net, _spec(tmp_path, (BOX, -0.01)), "any")
+    assert seconds[0] == pytest.approx(first) and len(seconds) >= 2
