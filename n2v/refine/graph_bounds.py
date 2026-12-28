@@ -19,7 +19,8 @@ errors with opposite signs cancel in the coefficients. It also bounds the
 products together. With the forms of both factors around their centres, what
 the planes leave of a row is e' Q e with one matrix Q for all products, plus
 the terms with d. For a sum such as x' P x with P positive definite this is
-at least 0, while the products one by one lose the sum of all s t.
+at least 0, and more next to the end where the linear part is least, while the
+products one by one lose the sum of all s t.
 
 Rounding. Everything is float64. A computed number differs from the exact one
 by at most K times the sum of the magnitudes that went into it, where K is
@@ -44,6 +45,7 @@ _U = 2.0 ** -53
 _ELEMENTARY = 2.0 ** -44            # the error of sigmoid and tanh, with a reserve
 _ROWS = 64                          # backward passes for one operation on one box
 _JOINT = 12                         # changing inputs up to which the products are bounded jointly
+_CORNERS = 7                        # changing inputs up to which the corners of the box are looked at
 
 
 def changing_inputs(lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
@@ -108,25 +110,47 @@ def _range(kind: str, l: torch.Tensor, u: torch.Tensor):
     return low - _ELEMENTARY, high + _ELEMENTARY
 
 
-def _least_quadratic(Q: torch.Tensor) -> torch.Tensor:
-    """A lower bound of e' Q e over e in [-1, 1]^k, for Q (..., k, k).
+def _corners(k: int) -> torch.Tensor:
+    """The corners of [-1, 1]^k as columns, over their pairwise products: (k + k^2, 2^k)."""
+    e = 2.0 * ((torch.arange(2 ** k)[None] >> torch.arange(k)[:, None]) & 1).double() - 1.0
+    return torch.cat([e, (e[:, None] * e[None]).reshape(k * k, -1)])
 
-    If Q - diag(d) is positive semidefinite, then e' Q e >= sum d_i e_i^2,
-    which is at least the sum of the negative d_i. Two choices of d: from the
-    rows (Gershgorin), and the least eigenvalue for all i, with a reserve for
-    the error of its computation.
+
+def _below_quadratic(g: torch.Tensor, Q: torch.Tensor):
+    """Lower bounds of q(e) = g e + e' Q e over e in [-1, 1]^k, for g (M, k)
+    and Q (M, k, k).
+
+    Q is split by the signs of its eigenvalues into P + N. The convex part is
+    above each of its tangent planes, e' P e >= 2 z' P e - z' P z, and z is
+    chosen near the least point of g e + e' P e. The concave part is least at
+    a corner, and at least minus the sum of |N_ij|. The bounds have a reserve
+    that is far above the error of the eigenvalues.
+
+    Returns:
+        (constant (M,), slope (M, k), least (M,)) with
+        q(e) >= constant + slope e and q(e) >= least on the box.
     """
     k = Q.shape[-1]
     S = (Q + Q.transpose(-1, -2)) / 2
-    diagonal = S.diagonal(dim1=-2, dim2=-1)
-    least = (diagonal - (S.abs().sum(-1) - diagonal.abs())).clamp_max(0.0).sum(-1)
-    # An eigenvalue helps only if some diagonal entry is positive.
-    some = (least < 0) & (diagonal > 0).any(-1) & torch.isfinite(least)
-    if some.any():
-        part = S[some]
-        eigen = torch.linalg.eigvalsh(part)[..., 0] - 1e-9 * part.abs().sum((-1, -2))
-        least[some] = torch.maximum(least[some], k * eigen.clamp_max(0.0))
-    return least
+    values, vectors = torch.linalg.eigh(S)
+    P = (vectors * values.clamp_min(0.0)[:, None]) @ vectors.transpose(-1, -2)
+    N = S - P
+    reserve = 1e-9 * (S.abs() + P.abs()).sum((-1, -2))
+    z = -torch.sign(g)
+    for _ in range(3):
+        for i in range(k):
+            curve = P[:, i, i]
+            rest = g[:, i] + 2 * ((P[:, i] * z).sum(-1) - curve * z[:, i])
+            z[:, i] = torch.where(curve > 0, -rest / (2 * curve + 1e-300), -torch.sign(rest)).clamp(-1.0, 1.0)
+    Pz = (P @ z[..., None]).squeeze(-1)
+    slope, base = g + 2 * Pz, -(z * Pz).sum(-1) - reserve
+    constant = base - N.abs().sum((-1, -2))
+    least = constant - slope.abs().sum(-1)
+    if k <= _CORNERS:
+        at_corners = torch.cat([slope, N.reshape(-1, k * k)], 1) @ _corners(k)
+        size = slope.abs().sum(-1) + N.abs().sum((-1, -2))
+        least = torch.maximum(least, base + at_corners.amin(1) - 1e-12 * size)
+    return constant, slope, least
 
 
 class GraphBatch:
@@ -262,7 +286,7 @@ class GraphBatch:
             C = torch.zeros((len(rows), 2, lo.shape[1]), dtype=torch.float64)
             C[torch.arange(len(rows)), 0, entry] = 1.0
             C[torch.arange(len(rows)), 1, entry] = -1.0
-            low = self.backward(source, C, box)[0]
+            low = self.backward(source, C, box)[2]
             lo[box, entry] = torch.maximum(lo[box, entry], low[:, 0])
             hi[box, entry] = torch.minimum(hi[box, entry], -low[:, 1])
         self.lo[source], self.hi[source] = lo, hi
@@ -278,8 +302,9 @@ class GraphBatch:
                 can lie above the line in use, entry by entry, (N, R, width).
 
         Returns:
-            The bounds (N, R), and the coefficients of the inputs (N, R, n) in
-            the linear function that is below the rows.
+            (low (N, R), C (N, R, n), sharp (N, R)): the coefficients C of the
+            inputs in a linear function that is below the rows, its least value
+            on the box, and a bound of the rows that can be better.
         """
         def of(x):
             return (x if box is None else x[box]).unsqueeze(1)
@@ -333,24 +358,38 @@ class GraphBatch:
                 losses[j] = size * gap
             total = total + (C * torch.where(positive, low, high)).sum(-1)
             add(op.of[0], C * torch.where(positive, first, slope))
-        if products:
-            lost = single
-            if k <= _JOINT:
-                lost = torch.minimum(single, rests - _least_quadratic(Q))
-            total = total - lost
         C = L.pop(0, None)
         if C is None:
             C = rows.new_zeros((*shape, self.net.inputs))
         cost = cost + (C.abs() * of(self.size[0])).sum(-1)
-        total = total + (C * of(self.c[0]) - C.abs() * of(self.radius)).sum(-1)
-        return total - 1.01 * self.K * cost - 1e-290, C
+        total = total + (C * of(self.c[0])).sum(-1) - 1.01 * self.K * cost - 1e-290
+        reach = (C.abs() * of(self.radius)).sum(-1)
+        low = total - single - reach
+        sharp = low
+        if products and k <= _JOINT and bool((some := Q.abs().sum((-1, -2)) > 0).any()):
+            some &= torch.isfinite(low)
+            row = torch.nonzero(some)[:, 0]
+            columns, radius = (x if box is None else x[box] for x in (self.vary, self.radius))
+            columns = columns[row]
+            radius = radius[row].gather(1, columns)
+            constant, slope, least = _below_quadratic(C[some].gather(1, columns) * radius, Q[some])
+            base = total[some] - rests[some]
+            joint = base + constant - slope.abs().sum(-1) * (1 + 4 * k * _U)
+            better = joint > low[some]
+            sharp = low.clone()
+            sharp[some] = torch.maximum(torch.maximum(low[some], joint), base + least)
+            low[some] = torch.where(better, joint, low[some])
+            turned = torch.where(radius > 0, slope / torch.where(radius > 0, radius, 1.0), 0.0)
+            C[some] = torch.where(better[:, None], C[some].scatter(1, columns, turned), C[some])
+        return low, C, sharp
 
     def outputs(self, rows: torch.Tensor, g: torch.Tensor, losses: Optional[dict] = None):
         """Lower bounds of rows y - g over each box, for rows (B, R, m) and g
-        (B, R), and the coefficients of the inputs."""
-        low, C = self.backward(len(self.net.ops) - 1, rows, losses=losses)
-        margin = low - g - 4 * _U * (low.abs() + g.abs())
-        return torch.where(self.valid[:, None], margin, -np.inf), C
+        (B, R): (the least value of a linear function below them, its
+        coefficients of the inputs, a bound that can be better)."""
+        low, C, sharp = self.backward(len(self.net.ops) - 1, rows, losses=losses)
+        margin, sharp = (torch.where(self.valid[:, None], x - g - 4 * _U * (x.abs() + g.abs()), -np.inf) for x in (low, sharp))
+        return margin, C, sharp
 
     def effects(self, C: torch.Tensor, losses: dict, weights: torch.Tensor) -> torch.Tensor:
         """How much each changing input matters for the bound of a sum of the

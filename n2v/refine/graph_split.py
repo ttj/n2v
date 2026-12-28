@@ -222,8 +222,8 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         batch, losses = GraphBatch(net, low, high, columns, search.tighten), {}
         left = torch.as_tensor(sets)
         G, g, member, chosen = rows.needed(o, left)
-        margin, C = batch.outputs(G, g, losses)
-        left = left & ~(torch.where(member, margin[:, None], -np.inf).amax(-1) > 0)
+        margin, C, sharp = batch.outputs(G, g, losses)
+        left = left & ~(torch.where(member, sharp[:, None], -np.inf).amax(-1) > 0)
         box, number = torch.nonzero(left).unbind(1)
         boxes += len(o)
         if not len(box):

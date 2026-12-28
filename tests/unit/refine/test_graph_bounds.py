@@ -14,7 +14,7 @@ import torch
 from onnx import TensorProto, helper, numpy_helper
 
 from n2v.refine.graph import GraphNet, Matrix, Op, agrees, lower_graph
-from n2v.refine.graph_bounds import GraphBatch, _least_quadratic, _lines, _range
+from n2v.refine.graph_bounds import GraphBatch, _below_quadratic, _lines, _range
 from n2v.refine.graph_split import Region, _cut, _sums, verify_regions
 from n2v.refine.types import LinearSpec, Status
 from n2v.utils.model_loader import load_onnx
@@ -142,7 +142,7 @@ def test_values_stay_inside_the_bounds(tmp_path, build, width, tighten):
         m = graph.outputs
         rows = torch.as_tensor(np.vstack([np.eye(m), -np.eye(m), rng.normal(size=(4, m))])).expand(5, -1, -1)
         g = torch.as_tensor(rng.normal(size=(5, rows.shape[1])))
-        margin, C = batch.outputs(rows, g)
+        margin, C, sharp = batch.outputs(rows, g)
         assert torch.isfinite(margin).all()
         for i in range(5):
             x = torch.as_tensor(points(rng, lb[i], ub[i], 10_000))
@@ -150,7 +150,11 @@ def test_values_stay_inside_the_bounds(tmp_path, build, width, tighten):
             for j, v in enumerate(values):
                 assert (v >= batch.lo[j][i]).all() and (v <= batch.hi[j][i]).all(), (j, graph.ops[j].kind)
             y = values[-1] @ rows[i].T - g[i]
-            assert (y >= margin[i]).all()
+            assert (y >= sharp[i]).all() and (sharp[i] >= margin[i]).all()
+            # The linear function, whose least value on the box is the margin.
+            line = x @ C[i].T
+            ends = torch.minimum(C[i] * torch.as_tensor(lb[i]), C[i] * torch.as_tensor(ub[i])).sum(-1)
+            assert (y >= margin[i] + line - ends - 1e-13 * (1 + line.abs() + ends.abs())).all()
             if width == 1e-3:                       # and they are close to the values
                 assert (y.amin(0) - margin[i] < 0.05 + 0.005 * y.abs().amax(0)).all()
 
@@ -175,27 +179,41 @@ def test_lines_hold_on_their_interval(kind):
         assert (y - slope * x >= low - tiny).all() and (y - slope * x <= high + tiny).all()
 
 
-def test_least_quadratic_is_below_every_value():
-    rng, better = np.random.default_rng(0), 0
-    for k in (1, 2, 3, 6):
-        e = np.vstack([np.array(list(itertools.product([-1.0, 0.0, 1.0], repeat=k))), rng.uniform(-1, 1, (3000, k))])
-        for kind in range(60):
-            Q = rng.normal(size=(k, k)) * 10.0 ** rng.integers(-3, 3)
-            if kind % 3 == 0:
-                Q = Q @ Q.T                                     # semidefinite, and turned into a matrix that is not symmetric
-                Q = Q + np.triu(Q, 1) - np.tril(Q, -1)
-            low = float(_least_quadratic(torch.as_tensor(Q)))
-            values = np.einsum("ni,ij,nj->n", e, Q, e)
-            assert low <= values.min() + 1e-13 * np.abs(Q).sum()
-            better += low > -0.5 * np.abs(Q).sum()
-            if kind % 3 == 0:
-                assert low > -1e-6 * np.abs(Q).sum()
-    assert better > 60
+def test_quadratic_forms_stay_above_their_bounds():
+    """Convex, concave and mixed forms of several sizes, at the corners, the
+    middles of the faces and many points, and with exact fractions at corners."""
+    rng = np.random.default_rng(0)
+    for k in (1, 2, 3, 6, 8):
+        e = np.vstack([np.array(list(itertools.product([-1.0, 0.0, 1.0], repeat=k))), rng.uniform(-1, 1, (4000, k))])
+        Q = rng.normal(size=(90, k, k)) * 10.0 ** rng.integers(-3, 3, (90, 1, 1))
+        Q[:60] = Q[:60] @ Q[:60].transpose(0, 2, 1)
+        Q[30:60] *= -1
+        Q[::7, 0] = Q[::7, :, 0] = 0.0
+        skew = np.triu(rng.normal(size=(90, k, k)), 1)
+        Q = Q + skew - skew.transpose(0, 2, 1)                  # not symmetric, with the same values
+        g = rng.normal(size=(90, k)) * 10.0 ** rng.integers(-3, 3, (90, 1))
+        g[::5] = 0.0
+        constant, slope, least = (x.numpy() for x in _below_quadratic(torch.as_tensor(g), torch.as_tensor(Q)))
+        size = np.abs(g).sum(1) + np.abs(Q).sum((1, 2))
+        values = np.einsum("nj,mj->mn", e, g) + np.einsum("ni,mij,nj->mn", e, Q, e)
+        assert (values >= least[:, None] - 1e-14 * size[:, None]).all()
+        assert (values >= constant[:, None] + slope @ e.T - 1e-14 * size[:, None]).all()
+        # A convex form: the bound is its least value. A concave one: a corner, for few inputs.
+        assert (values.min(1) - least <= 0.35 * size)[:30].all() and (values.min(1) - least)[:30].mean() < 0.05 * size[:30].mean()
+        if k <= 6:
+            assert (values.min(1) - least <= 1e-6 * size)[30:60].all()
+        for m in range(0, 90, 11):
+            for corner in itertools.islice(itertools.product([-1, 1], repeat=k), 16):
+                value = sum(Fraction(float(g[m, i])) * corner[i] for i in range(k)) + sum(
+                    Fraction(float(Q[m, i, j])) * corner[i] * corner[j] for i in range(k) for j in range(k))
+                assert value >= Fraction(float(least[m]))
+                assert value >= Fraction(float(constant[m])) + sum(Fraction(float(slope[m, i])) * corner[i] for i in range(k))
 
 
 def test_a_definite_form_loses_nothing_below(tmp_path):
-    """x' P x with products of two affine maps: the bound from below is the
-    tangent plane at the centre, the bound from above is not."""
+    """x' P x with products of two affine maps: the bound from below is at
+    least the one of the tangent plane at the centre, and the bound from above
+    is the greatest value at a corner."""
     net, rng = Net(np.random.default_rng(3)), np.random.default_rng(3)
     root = rng.normal(size=(N, N))
     form = net("ReduceSum", net("Mul", "x", net("MatMul", "x", net.constant(root @ root.T))), net.constant([1], np.int64), keepdims=1)
@@ -203,10 +221,13 @@ def test_a_definite_form_loses_nothing_below(tmp_path):
     centre = rng.normal(size=(1, N))
     batch = GraphBatch(graph, centre - 0.5, centre + 0.5)
     rows = torch.tensor([[[1.0], [-1.0]]], dtype=torch.float64)
-    margin, C = batch.outputs(rows, torch.zeros((1, 2), dtype=torch.float64))
+    margin, C, sharp = batch.outputs(rows, torch.zeros((1, 2), dtype=torch.float64))
     P = (root @ root.T).astype(np.float32).astype(np.float64)
     tangent = float((centre @ P @ centre.T).item() - 0.5 * np.abs((P + P.T) @ centre[0]).sum())
-    assert abs(margin[0, 0].item() - tangent) < 1e-5 * (1 + abs(tangent))
+    corners = centre + 0.5 * np.array(list(itertools.product([-1.0, 1.0], repeat=N)))
+    greatest = np.einsum("ni,ij,nj->n", corners, P, corners).max()
+    assert margin[0, 0] >= tangent - 1e-5 * (1 + abs(tangent)) and sharp[0, 0] >= margin[0, 0]
+    assert abs(-sharp[0, 1].item() - greatest) < 1e-5 * (1 + greatest)
 
 
 def exact(op_values, op):
@@ -260,8 +281,9 @@ def test_exact_values_of_points_stay_inside(tighten):
         for j, v in enumerate(values):
             assert all(Fraction(float(a)) <= e <= Fraction(float(b)) for a, e, b in zip(batch.lo[j][0], v, batch.hi[j][0]))
         rows = torch.as_tensor(np.vstack([np.eye(3), -np.eye(3)]))[None]
-        margin, _ = batch.outputs(rows, torch.zeros((1, 6), dtype=torch.float64))
-        for low, e in zip(margin[0].tolist(), values[-1] + [-v for v in values[-1]]):
+        margin, _, sharp = batch.outputs(rows, torch.zeros((1, 6), dtype=torch.float64))
+        assert (sharp >= margin).all()
+        for low, e in zip(sharp[0].tolist(), values[-1] + [-v for v in values[-1]]):
             assert Fraction(low) <= e and float(e - Fraction(low)) < 1e-6 * (1 + abs(float(e))) * 1e3
 
 
@@ -273,7 +295,7 @@ def test_error_of_every_step_is_counted():
     batch = GraphBatch(net, x, x, vary=np.arange(3)[None])
     for j in range(1, len(net.ops)):
         assert (batch.hi[j] - batch.lo[j] >= 2.0 ** -52 * batch.size[j]).all(), net.ops[j].kind
-    low, _ = batch.outputs(torch.eye(3, dtype=torch.float64)[None], torch.zeros((1, 3), dtype=torch.float64))
+    _, _, low = batch.outputs(torch.eye(3, dtype=torch.float64)[None], torch.zeros((1, 3), dtype=torch.float64))
     assert (net(torch.as_tensor(x)) - low >= 2.0 ** -50 * batch.size[-1]).all()
 
 
@@ -283,7 +305,7 @@ def test_a_reciprocal_of_an_interval_with_zero_proves_nothing(tmp_path):
     graph = lower_graph(load_onnx(net.save(tmp_path / "n.onnx", out, 2)).eval(), (1, N))
     lb, ub = -np.ones((2, N)), np.ones((2, N))
     lb[1] = 0.5
-    margin, _ = GraphBatch(graph, lb, ub).outputs(torch.zeros((2, 1, 2), dtype=torch.float64), -torch.ones((2, 1), dtype=torch.float64))
+    _, _, margin = GraphBatch(graph, lb, ub).outputs(torch.zeros((2, 1, 2), dtype=torch.float64), -torch.ones((2, 1), dtype=torch.float64))
     assert not margin[0] > 0 and margin[1] > 0
 
 
@@ -297,12 +319,12 @@ def test_boxes_that_change_in_different_inputs_share_a_wave(tmp_path):
             still = rng.random(N) < i / 8
             ub[i, still] = lb[i, still]
         rows = torch.as_tensor(rng.normal(size=(8, 3, graph.outputs)))
-        margin, C = GraphBatch(graph, lb, ub).outputs(rows, torch.zeros((8, 3), dtype=torch.float64))
+        _, _, margin = GraphBatch(graph, lb, ub).outputs(rows, torch.zeros((8, 3), dtype=torch.float64))
         for i in range(8):
             y = graph(torch.as_tensor(points(rng, lb[i], ub[i], 3000))) @ rows[i].T
             assert (y >= margin[i]).all()
-            alone, D = GraphBatch(graph, lb[i:i + 1], ub[i:i + 1]).outputs(rows[i:i + 1], torch.zeros((1, 3), dtype=torch.float64))
-            assert torch.allclose(alone[0], margin[i], rtol=1e-6, atol=1e-6) and torch.allclose(D[0], C[i], rtol=1e-6, atol=1e-6)
+            _, _, alone = GraphBatch(graph, lb[i:i + 1], ub[i:i + 1]).outputs(rows[i:i + 1], torch.zeros((1, 3), dtype=torch.float64))
+            assert torch.allclose(alone[0], margin[i], rtol=1e-6, atol=1e-6)
         # In one search, with a false and a clear property on each box.
         values = [least(graph, rows[i, 0].numpy(), lb[i], ub[i], rng, 3000) for i in range(8)]
         regions = [Region(lb[i], ub[i], [LinearSpec(rows[i, :1].numpy(), np.array([values[i] + shift * (1 + abs(values[i]))]))])
