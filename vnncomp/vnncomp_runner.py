@@ -490,7 +490,7 @@ _ATTACK_SECONDS, _ATTACK_SHARE, _ATTACK_SHARE_AFTER, _ATTACK_SHARE_LAST = 2.0, 0
 _ATTACK_SHARE_LONG = 0.3
 # The parts of a box of two networks that are bounded at once, and the share of
 # the time left for their splits. Only a joint reach set comes after them.
-_PAIR_WAVE, _PAIR_WAVE_ON_A_CARD, _PAIR_SHARE = 256, 4096, 0.9
+_PAIR_WAVE, _PAIR_WAVE_ON_A_CARD, _PAIR_SHARE = 256, 2048, 0.9
 # Splits over the graph of operations (`verify_regions`): the share of the time
 # left, up to the given number of inputs that change in one region. With few of
 # them halving always converges, and the reach methods gain little after it.
