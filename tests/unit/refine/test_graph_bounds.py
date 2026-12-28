@@ -720,11 +720,14 @@ def test_a_time_limit_of_zero_and_open_ends_prove_nothing(tmp_path):
 class Clock:
     """Seconds that pass only while a wave is bounded: a slow and a fast search."""
 
-    def __init__(self, monkeypatch, cheap, tight):
+    def __init__(self, monkeypatch, cheap, tight, does_not_fit=False):
         import n2v.refine.graph_split as module
-        self.now, self.waves, old = 0.0, [], module.GraphBatch
+        self.now, self.waves, self.refused, old = 0.0, [], 0, module.GraphBatch
 
         def bounded(net, lb, ub, vary=None, tighten=False):
+            if tighten and does_not_fit:
+                self.refused += len(lb) == 1
+                raise torch.OutOfMemoryError("no memory")
             self.now += len(lb) * (tight if tighten else cheap)
             self.waves.append((bool(tighten), len(lb)))
             return old(net, lb, ub, vary, tighten)
@@ -790,6 +793,33 @@ def test_waves_that_do_not_fit_come_again_in_halves(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "GraphBatch", lambda *a, **k: (_ for _ in ()).throw(torch.OutOfMemoryError("none")))
     with pytest.raises(torch.OutOfMemoryError):
         verify_regions(graph, regions, 60.0)
+
+
+@pytest.mark.parametrize("order", [(False, True), (True, False)])
+def test_a_search_that_does_not_fit_leaves_the_work_to_the_other(tmp_path, monkeypatch, order):
+    """The backward passes for all arguments need far more memory. The plain search goes on without them."""
+    graph, regions = hard_regions(tmp_path, 8)
+    regions += [Region(r.lb, r.ub, [LinearSpec(r.specs[0].G, r.specs[0].g + 1.0)]) for r in regions]      # these are false
+    clock = Clock(monkeypatch, 1.5, 1.5, does_not_fit=True)
+    found = verify_regions(graph, regions, 1e6, tighten=order, max_boxes=20_000).status
+    assert found[:8] == [Status.UNSAT] * 8 and Status.UNSAT not in found[8:]
+    assert clock.refused == 1                           # and it does not come back
+    assert max(count for _, count in clock.waves) > 8   # its small waves do not slow the other one down
+    with pytest.raises(torch.OutOfMemoryError):         # there is no other
+        verify_regions(graph, regions, 1e6, tighten=(True,))
+
+
+def test_a_search_that_does_not_fit_proves_nothing(tmp_path, monkeypatch):
+    """Its boxes are dropped, not closed. With few boxes only the regions are proved that the plain search proves alone."""
+    graph, regions = hard_regions(tmp_path, 8)
+    clock = Clock(monkeypatch, 1.5, 1.5, does_not_fit=True)
+    early = 0
+    for most in (10, 20, 40, 80, 160):
+        plain = verify_regions(graph, regions, 1e6, tighten=(False,), max_boxes=most).status
+        clock.refused = 0
+        assert verify_regions(graph, regions, 1e6, tighten=(False, True), max_boxes=most).status == plain
+        early += clock.refused == 1 and Status.UNKNOWN in plain
+    assert early > 1
 
 
 def test_a_search_that_would_not_end_in_time_stops_early(tmp_path, monkeypatch):

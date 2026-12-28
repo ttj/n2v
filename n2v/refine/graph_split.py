@@ -47,6 +47,7 @@ _HOPE = 1.25                # go on while the closed share predicts an end withi
 _PAD = 1e-12                # more than the relative rounding of the sums in _cut
 _FEW = 64                   # regions that change the same inputs are taken together with others if they are fewer
 _NUMBERS = 2 ** 27          # of the regions that are taken at once, at most
+_HARDER = 4.0               # a region takes this many times longer with each input more that changes
 
 
 @dataclass
@@ -229,7 +230,8 @@ class _Search(_Tree):
         self._chunks: list = []
         self.count = np.zeros(regions, dtype=np.int64)          # open parts of each region
         self.stuck = np.zeros(regions, dtype=bool)              # regions with a part too thin to halve
-        self.wave, self.seconds = 1, 0.0
+        self.wave, self.largest, self.seconds = 1, 1, 0.0
+        self.lost = False                   # a single box did not fit into the memory
         self.closed = np.zeros(regions)     # the closed share of each region: a part at depth d counts 2^-d
 
     @property
@@ -245,6 +247,10 @@ class _Search(_Tree):
         """The search with the least number goes on: its time, which counts
         less for the favourite."""
         return self.seconds / (_FAVOUR if self is favourite else 1.0)
+
+    def give_up(self) -> None:
+        """Drop all boxes. This search closes no region any more."""
+        self.lost, self.pending, self._chunks = True, 0, []
 
     def keep(self, lb, ub, depth, sets, owner) -> None:
         """Add boxes as they are."""
@@ -293,16 +299,17 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         return RegionsResult(status, points, 0)
     options = dict(sweep_only=sweep_only, tighten=tighten, trial=trial)
     pieces = _pieces(net, LB, UB)
-    alone = len(pieces) == 1
+    alone, work = len(pieces) == 1, _HARDER ** np.minimum((LB != UB).sum(1), 8)
+    pieces.sort(key=lambda piece: work[piece[1]].mean())        # what easy regions leave goes to the others
     for turn in range(1 if alone else 2):       # each piece gets its share, and in the second turn what is left
         opened = [[p for p in numbers if status[p] is Status.UNKNOWN] for _, numbers in pieces]
-        waiting = sum(map(len, opened))
+        waiting = sum(work[now].sum() for now in opened if now)
         for (small, _), now in zip(pieces, opened):
             left = began + seconds - time.monotonic()
             most = None if max_boxes is None else max_boxes - boxes
             if not now or not alone and (left <= 0 or most is not None and most <= 0):
                 continue
-            share, waiting = left * len(now) / waiting, waiting - len(now)
+            share, waiting = left * min(1.0, work[now].sum() / waiting), waiting - work[now].sum()
             started = time.monotonic()
             try:
                 low, high, vary, part = LB[now], UB[now], None, net
@@ -446,7 +453,6 @@ def _verify(net, LB, UB, vary, regions, seconds, sweep_only, tighten, max_boxes,
         return not_safe
 
     def timed(search, *chunk):
-        nonlocal largest
         start = time.monotonic()
         try:
             not_safe = bound(search, *chunk)
@@ -457,7 +463,7 @@ def _verify(net, LB, UB, vary, regions, seconds, sweep_only, tighten, max_boxes,
         if not_safe is None:                # nothing was kept from these boxes, so they come again in two halves
             torch.cuda.empty_cache()
             half = len(chunk[0]) // 2
-            largest = search.wave = max(1, half)
+            search.largest = search.wave = max(1, half)
             return np.concatenate([timed(search, *(x[:half] for x in chunk)), timed(search, *(x[half:] for x in chunk))])
         search.seconds += (used := time.monotonic() - start)
         np.add.at(search.closed, chunk[4][~not_safe, 0], np.ldexp(1.0, -chunk[2][~not_safe]))
@@ -465,8 +471,15 @@ def _verify(net, LB, UB, vary, regions, seconds, sweep_only, tighten, max_boxes,
         if used > 1.0:
             search.wave = max(1, min(search.wave, len(chunk[0])) // 2)
         elif used < 0.4 and full:
-            search.wave = min(largest, 2 * search.wave)
+            search.wave = min(search.largest, 2 * search.wave)
         return not_safe
+
+    def without(search):
+        """Go on without a search for which a single box is too large. The
+        others hold the whole regions. Returns whether there is another."""
+        search.give_up()
+        torch.cuda.empty_cache()
+        return len(searches) < len(modes) and not sweep_only or any(not s.lost for s in searches)
 
     def hopeless():
         """Whether all regions together would take much more than the limit."""
@@ -483,6 +496,7 @@ def _verify(net, LB, UB, vary, regions, seconds, sweep_only, tighten, max_boxes,
             if not searches or len(searches) < len(modes) and not sweep_only and (
                     modes[len(searches)][1] or all(s.seconds > 1.0 or not s.pending for s in searches)):
                 search = _Search(_largest_effect, *modes[len(searches)], len(regions))
+                search.largest = largest
                 search.wave = min(largest, 4 if search.tighten else 64)
                 searches.append(search)
                 todo, whole = np.flatnonzero(is_open), True
@@ -499,8 +513,14 @@ def _verify(net, LB, UB, vary, regions, seconds, sweep_only, tighten, max_boxes,
                         whole = False
                         break
                     now, todo = todo[:search.wave], todo[search.wave:]
-                    not_safe = timed(search, np.take_along_axis(LB[now], vary[now], 1), np.take_along_axis(UB[now], vary[now], 1), np.zeros(len(now), dtype=np.int64),
-                                     rows.used[now], now[:, None])
+                    try:
+                        not_safe = timed(search, np.take_along_axis(LB[now], vary[now], 1),
+                                         np.take_along_axis(UB[now], vary[now], 1), np.zeros(len(now), dtype=np.int64),
+                                         rows.used[now], now[:, None])
+                    except torch.OutOfMemoryError:
+                        if not without(search):
+                            raise
+                        break
                     for p in now[~not_safe]:
                         is_open[p], status[p] = False, Status.UNSAT
                 if not whole or sweep_only:
@@ -529,7 +549,12 @@ def _verify(net, LB, UB, vary, regions, seconds, sweep_only, tighten, max_boxes,
             keep = is_open[owner[:, 0]] & ~search.stuck[owner[:, 0]]
             if not keep.any():
                 continue
-            timed(search, lb[keep], ub[keep], depth[keep], sets[keep], owner[keep])
+            try:
+                timed(search, lb[keep], ub[keep], depth[keep], sets[keep], owner[keep])
+            except torch.OutOfMemoryError:
+                if not without(search):
+                    raise
+                continue
             touched = np.unique(owner[keep, 0])
             for p in touched[(search.count[touched] == 0) & ~search.stuck[touched] & is_open[touched]]:
                 is_open[p], status[p] = False, Status.UNSAT

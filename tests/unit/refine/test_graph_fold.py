@@ -275,6 +275,32 @@ def test_a_full_card_halves_the_regions_that_are_taken_at_once(monkeypatch, most
         small.ends(net, lb, ub)
 
 
+def test_regions_with_more_changing_inputs_come_later_and_get_more_time(monkeypatch):
+    """Halves of more inputs need more parts. The easy regions come first, and what they leave goes to the others."""
+    rng = np.random.default_rng(0)
+    net = tokens(rng)
+    lb, ub = token_boxes(rng, 7)
+    ub[:] = lb
+    for i, inputs in enumerate([(2, 5, 8), (2,), (2,), (2, 5), (2,), (2, 5, 8), (2,)]):
+        ub[i, list(inputs)] += 0.1
+    regions = [Region(a, b, [LinearSpec(np.array([[-1.0, 0.0]]), np.array([-100.0]))]) for a, b in zip(lb, ub)]
+    monkeypatch.setattr(graph_split, "_FEW", 1)
+    monkeypatch.setattr(graph_split, "_pieces", lambda net, lb, ub: [
+        (None, np.array(numbers)) for numbers in ([0, 5], [1, 2, 4, 6], [3])])
+    calls = []
+
+    def verify(net, low, high, vary, regions, seconds, **options):
+        calls.append(((high > low).sum(1).max(), len(regions), seconds))
+        return graph_split.RegionsResult([Status.UNKNOWN] * len(regions), [None] * len(regions), 0)
+
+    monkeypatch.setattr(graph_split, "_verify", verify)
+    verify_regions(net, regions, 100.0)
+    assert [(k, count) for k, count, _ in calls] == [(1, 4), (2, 1), (3, 2)] * 2
+    each = [seconds / count for _, count, seconds in calls[:3]]
+    assert 3 < each[1] / each[0] and 3 < each[2] / each[1]
+    assert calls[2][2] == pytest.approx(100.0, rel=0.02)            # these calls took no time
+
+
 def test_a_piece_that_does_not_fit_does_not_lose_the_others(monkeypatch):
     rng = np.random.default_rng(0)
     net = tokens(rng)
