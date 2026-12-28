@@ -116,9 +116,9 @@ def test_the_engine_runs_once(net, tmp_path, alone, monkeypatch):
 
 
 @pytest.mark.parametrize("category,left,first", [
-    ("soundnessbench_2026", 150.0, 25.0), ("soundnessbench", 40.0, 12.0), ("cifar100_2024", 100.0, 2.0),
-    ("cifar100_2024", 10.0, 1.0)])
-def test_the_time_of_the_first_search(net, tmp_path, alone, monkeypatch, category, left, first):
+    ("soundnessbench_2026", 150.0, [2.0, 25.0]), ("soundnessbench", 40.0, [2.0, 12.0]), ("cifar100_2024", 100.0, [2.0]),
+    ("cifar100_2024", 10.0, [1.0])])
+def test_the_time_of_the_first_searches(net, tmp_path, alone, monkeypatch, category, left, first):
     """The setting of the category itself, through `get_config`, and a share of the time as the limit."""
     seconds = []
     monkeypatch.setattr(R, "get_config", lambda *a, **k: benchmark_configs.get_config(category))
@@ -127,4 +127,31 @@ def test_the_time_of_the_first_search(net, tmp_path, alone, monkeypatch, categor
     monkeypatch.setattr(R, "attack", lambda model, regions, shape, limit, *a, **k:
                         (seconds.append(limit), (None, 9))[1])
     R.verify_instance(net, _spec(tmp_path, (BOX, -0.01)), "any")
-    assert seconds[0] == pytest.approx(first) and len(seconds) >= 2
+    assert seconds[:len(first)] == pytest.approx(first) and len(seconds) > len(first)
+
+
+@pytest.mark.parametrize("proved_by", [1, 2, None])
+def test_a_long_search_waits_for_a_short_proof_attempt(net, tmp_path, alone, monkeypatch, proved_by):
+    """A category that sets a longer search: the short one, a short proof, the long search, then the proof."""
+    calls = []
+
+    def engine(method, path, open_pairs, input_type, options, share=1.0, witnesses=None):
+        calls.append(("proof", share))
+        done = sum(kind == "proof" for kind, _ in calls) == proved_by
+        return R._stage(method, "UNSAT" if done else "UNKNOWN", R.time.time())
+
+    def nothing(model, boxes, shape, seconds, *a, **k):
+        calls.append(("search", seconds))
+        return None, 7
+    monkeypatch.setattr(R, "_engine_stage", engine)
+    monkeypatch.setattr(R, "attack", nothing)
+    monkeypatch.setattr(R, "_share_of_time", lambda share: 1000.0 * share)
+    monkeypatch.setattr(R, "get_config", lambda *a, **k: {
+        "reach_methods": [("split", {}), ("approx", {})], "n_rand": 1, "search_seconds": 25.0})
+    answer = R.verify_instance(net, _spec(tmp_path, (BOX, -1.0)), "any")
+    wanted = [("search", R._ATTACK_SECONDS), ("proof", R._ENGINE_SHARE_SHORT),
+              ("search", 25.0), ("proof", R._ENGINE_SHARE)]
+    if proved_by is None:
+        assert calls[:4] == wanted
+    else:
+        assert answer["result"] == "unsat" and calls == wanted[:2 * proved_by]

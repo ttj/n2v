@@ -19,8 +19,8 @@ Each config has:
     n_rand: Number of random falsification samples.
     falsify_method: Falsification method ('random', 'pgd', 'random+pgd').
         Defaults to 'random+pgd' if not specified.
-    search_seconds: The seconds of the first search in batches on a graphics
-        card, before any proof. Defaults to a short look.
+    search_seconds: The seconds of a second search in batches on a graphics
+        card, before the long proofs. Without it only a short look comes first.
 
 For benchmarks with model/property-specific strategies, use get_config()
 which resolves the correct method list based on file names.
