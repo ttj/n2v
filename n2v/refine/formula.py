@@ -80,7 +80,9 @@ def _reduced(literals: FrozenSet[tuple], ends: Dict[tuple, float]) -> Optional[F
             return None
         if number == -other and ("not", variable, sign * number) in literals:
             return None
-    kept = {("bound", v, sign, *end) for (v, sign), end in bounds.items() if not ends.get((v, sign), np.inf) <= end[0]}
+    # What the box says already goes, except a strict bound at its end: that one can still contradict another.
+    kept = {("bound", v, sign, *end) for (v, sign), end in bounds.items()
+            if (ends.get((v, sign), np.inf), end[1]) > (end[0], False)}
     return frozenset(kept | {literal for literal in literals if literal[0] != "bound"})
 
 
@@ -105,7 +107,8 @@ def unsafe_sets(assertions: Sequence[tuple], lb, ub, most: int = 1024) -> Tuple[
         ValueError: The formula has a part that is not known here.
     """
     lb, ub = (np.asarray(end, dtype=np.float64).reshape(-1) for end in (lb, ub))
-    ends = {(("var", "in", i), sign): float(end) for i in range(lb.size) for sign, end in ((1.0, ub[i]), (-1.0, -lb[i]))}
+    ends = {(("var", "in", i), sign): float(end)
+            for i in range(lb.size) for sign, end in ((1.0, ub[i]), (-1.0, -lb[i]))}
 
     def small(sets):
         sets = _least(s for s in (_reduced(literals, ends) for literals in sets) if s is not None)
@@ -135,6 +138,8 @@ def unsafe_sets(assertions: Sequence[tuple], lb, ub, most: int = 1024) -> Tuple[
                 continue
             if kind == "bound":
                 variable, sign, end, _ = rest
+                if ends.get((variable, sign), np.inf) <= end:
+                    continue
                 rest = (variable, ("const", end)) if sign > 0 else (("const", -end), variable)
             chosen.append(rows.setdefault(tuple(rest), len(rows)))
         sets.append(tuple(sorted(chosen)))

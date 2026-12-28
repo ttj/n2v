@@ -9,7 +9,7 @@ import torch.fx as fx
 import torch.nn as nn
 
 from n2v.refine.formula import TooManySets, lower_rows, unsafe_sets
-from n2v.refine.graph import agrees
+from n2v.refine.graph import agrees, lower_graph
 from n2v.refine.graph_bounds import GraphBatch
 from n2v.refine.graph_split import Region, verify_regions
 from n2v.refine.types import LinearSpec, Status
@@ -51,7 +51,7 @@ def random_formula(rng, depth):
     if depth == 0 or rng.random() < 0.2:
         op = ["<=", "<", ">=", ">", "==", "!="][rng.integers(6)]
         if rng.random() < 0.6:                      # one variable and one number, in either order
-            pair = [X0, X1, Y0, Y1][rng.integers(4)], number(rng.choice([-1.0, 0.0, 0.5, 1.0]))
+            pair = [X0, X1, Y0, Y1][rng.integers(4)], number(rng.choice([-2.0, -1.0, 0.0, 0.5, 1.0, 2.0]))
             return (op, *(pair if rng.random() < 0.5 else pair[::-1]))
         return op, random_expression(rng, 2), random_expression(rng, 2)
     return (["and", "or"][rng.integers(2)], *(random_formula(rng, depth - 1) for _ in range(rng.integers(1, 4))))
@@ -96,6 +96,8 @@ def test_the_sets_are_not_larger_than_the_formula(seed):
     (("and", ("==", Y0, number(0)), ("==", Y0, number(1))), 0),
     ((">", X0, number(1)), 0),                                          # the box ends there
     ((">", X0, number(0.5)), 1),
+    (("and", (">", X0, number(-2)), ("<=", X0, number(-1))), 1),        # the box ends at -1, and the strict bound before
+    (("and", (">", X0, number(-1)), ("<=", X0, number(-1))), 0),
     (("or", ("<=", Y0, Y1), ("and", ("<=", Y0, Y1), ("<=", Y0, X0))), 1),       # the second one is part of the first
 ])
 def test_sets_that_cannot_hold_are_left_out(formula, count):
@@ -128,6 +130,18 @@ def test_the_new_outputs_are_the_expressions(expression):
         want = evaluate_ast(expression, x.astype(np.float64), y.astype(np.float64)) - float(y[0])
         assert net(torch.tensor(x)[None]).item() == pytest.approx(want, abs=1e-5)
     assert agrees(net, model_too, (1, 2), *BOX)
+
+
+def test_saturations_are_not_merged_into_one_operation():
+    """Two ReLUs of one number are one function in the graph of a network. Here each keeps its own rounding."""
+    signs = nn.Linear(2, 2)
+    with torch.no_grad():
+        signs.weight.copy_(torch.tensor([[1.0, 0.0], [1.0, 0.0]]))
+        signs.bias.copy_(torch.tensor([0.5, -0.5]))
+    model = fx.symbolic_trace(nn.Sequential(signs, nn.ReLU(), nn.Linear(2, 2))).eval()
+    assert "piecewise" in lower_graph(model, (1, 2)).kinds
+    net, both, _ = lowered(model, ("<=", ("*", X0, Y0), Y1))
+    assert "piecewise" not in net.kinds and agrees(net, both, (1, 2), *BOX)
 
 
 def test_a_wrong_reading_is_noticed():
