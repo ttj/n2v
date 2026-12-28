@@ -72,6 +72,7 @@ sys.path.insert(0, _HERE)
 import n2v  # noqa: E402
 from n2v.nn import NeuralNetwork  # noqa: E402
 from n2v.utils import load_vnnlib, falsify  # noqa: E402
+from n2v.utils.attack import attack  # noqa: E402
 from n2v.utils.falsify import FalsifyConfig  # noqa: E402
 from n2v.utils.verify_specification import verify_specification  # noqa: E402
 from n2v.utils.model_loader import load_onnx  # noqa: E402
@@ -478,6 +479,11 @@ _PHASE_SHARE_SHALLOW, _PHASE_SHARE_DEEP = 0.8, 0.25
 # The share for the engine on the graphics card when another method follows it,
 # and the share of the last method, which leaves the time to report.
 _ENGINE_SHARE, _ALL_OF_THE_TIME = 0.6, 0.97
+# The same when only a search follows it.
+_ENGINE_SHARE_ALONE = 0.85
+# The search in batches on a graphics card (`n2v.utils.attack`): at first, up to these seconds and this share of the
+# time left, then the share after the engine, and at the end.
+_ATTACK_SECONDS, _ATTACK_SHARE, _ATTACK_SHARE_AFTER, _ATTACK_SHARE_LAST = 2.0, 0.1, 0.3, 0.9
 # The parts of a box of two networks that are bounded at once.
 _PAIR_WAVE = 256
 # Splits over the graph of operations (`verify_regions`): the share of the time
@@ -657,6 +663,11 @@ def _search_with_slopes(onnx_path, prop, pairs):
             width = 0.5 if start == step == 0 else 0.4 * 0.9 ** step
             x = np.clip(x - width * (ub - lb) * np.sign(slope.numpy()), lb, ub)
     return None
+
+
+def _card_for_the_search():
+    """Where the search in batches runs. Without a graphics card it is slower than the other searches."""
+    return "cuda" if torch.cuda.is_available() else None
 
 
 def _share_of_time(share):
@@ -945,9 +956,51 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
                              f"{len(open_pairs)} of {len(pairs)} regions not proved, {boxes} parts"))
         return None
 
+    def attack_stage(seconds):
+        """Search in all open regions from many starts at once, on a graphics card. Returns whether the network runs
+        on a batch, and the answer if there is a counterexample."""
+        began, name, numbers = time.time(), "batched search", list(open_pairs)
+        boxes = [(pair["lb"], pair["ub"], unsafe_groups(pair["prop"])) for pair in open_pairs.values()]
+        try:
+            forward = make_onnx_forward(onnx_path)
+            found, starts = attack(
+                model, boxes, input_shape, seconds,
+                lambda k, x: (checked := _replayed_witness(forward, prop, boxes[k][2], x, *boxes[k][:2]))
+                and (numbers[k], checked),
+                reference=lambda x: forward(np.asarray(x).reshape(1, -1))[0], device=card, seed=len(stages))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("error in the %s: %s", name, e)
+            stages.append(_stage(name, "error", began, f"{type(e).__name__}: {e}"))
+            return False, None
+        if found is None:
+            stages.append(_stage(name, "UNKNOWN", began, f"no counterexample from {starts} starts" if starts
+                                 else "the network does not run on a batch"))
+            return starts > 0, None
+        stages.append(_stage(name, "SAT", began, f"a counterexample in region {found[0]}"))
+        return True, _answer(RESULT_SAT, t0, stages, format_counterexample(*found[1], vnnlib_path))
+
     many = len(pairs) >= _MANY_REGIONS
     if many and (answer := graph_stage()) is not None:
         return answer
+
+    in_batches, engine_came = False, False
+    card = _card_for_the_search()
+    if open_pairs and card is not None:
+        in_batches, answer = attack_stage(min(_ATTACK_SECONDS, _share_of_time(_ATTACK_SHARE)))
+        if answer is not None:
+            return answer
+        methods = cfg["reach_methods"]
+        if in_batches and methods and methods[0][0] == "split":
+            # The search from single points below can take most of the time. The engine comes before it, then a
+            # longer search in batches.
+            engine_came, alone = True, len(methods) == 1
+            stages.append(_engine_stage("split", onnx_path, open_pairs, input_type, methods[0][1],
+                                        _ENGINE_SHARE_ALONE if alone else _ENGINE_SHARE))
+            if stages[-1]["outcome"] == "UNSAT":
+                return _answer(RESULT_UNSAT, t0, stages)
+            _, answer = attack_stage(_share_of_time(_ATTACK_SHARE_AFTER))
+            if answer is not None:
+                return answer
 
     # Stage 1: falsification (counterexample search) per pair. The sample
     # budget is shared across pairs so many-region specs (e.g. lindex_200
@@ -1084,6 +1137,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         if method == "forward":                         # it came first
             continue
         if method == "split":
+            if engine_came and number == 1:
+                continue
             share = _ALL_OF_THE_TIME if number == len(cfg["reach_methods"]) else _ENGINE_SHARE
             stages.append(_engine_stage(method, onnx_path, open_pairs, input_type, kwargs, share))
             if stages[-1]["outcome"] == "UNSAT":
@@ -1149,6 +1204,10 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         if outcome == "UNSAT":
             return _answer(RESULT_UNSAT, t0, stages)
 
+    if in_batches:                      # nothing decided the question, so the search gets the rest of the time
+        _, answer = attack_stage(_share_of_time(_ATTACK_SHARE_LAST))
+        if answer is not None:
+            return answer
     return _answer(RESULT_UNKNOWN, t0, stages)
 
 
