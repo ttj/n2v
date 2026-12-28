@@ -116,7 +116,7 @@ def _sums(rows: List[int], R: int) -> np.ndarray:
     return np.array([one[r] for r in rows] + (pairs if len(rows) <= 6 else []) + every)
 
 
-def _cut(margin, C, weights, box, boxes: int, rounds: int = 3):
+def _cut(margin, C, weights, box, boxes: int, loss=None, rounds: int = 3):
     """Refute sets by sums of their rows, and shrink the boxes.
 
     On box b and for a set with number i, the function of row r is
@@ -129,12 +129,13 @@ def _cut(margin, C, weights, box, boxes: int, rounds: int = 3):
         weights: The sums to try, (N, Q, R), with no negative entry.
         box: For each set the number of its box, (N,).
         boxes: The number of boxes.
+        loss: How far each row's function can be above the linear one, (N, R).
 
     Returns:
-        Which sets are refuted (N,), the weights (N, R) of the best sum of
-        each, and for each box the ends (boxes, k) of the part of it, from 0
-        to 1, that holds every point which is unsafe for a set that is not
-        refuted.
+        Which sets are refuted (N,), the weights (N, R) of the sum of each
+        that is closest to that, by the share of its range below 0, and for
+        each box the ends (boxes, k) of the part of it, from 0 to 1, that
+        holds every point which is unsafe for a set that is not refuted.
     """
     size = margin.abs() + C.abs().sum(-1)
     known = torch.isfinite(size)
@@ -158,7 +159,9 @@ def _cut(margin, C, weights, box, boxes: int, rounds: int = 3):
                   torch.maximum(lo, torch.where(A < 0, hi[:, None] - room, -np.inf).amax(1)))
         refuted |= (lo > hi).any(1)
         lo, hi = torch.where(refuted[:, None], 0.0, lo), torch.where(refuted[:, None], 1.0, hi)
-    best = weights[torch.arange(len(C), device=C.device), first.argmax(1)]
+    # A row that holds in the whole box has all of its range below 0, however small the box is: no halves can refute it.
+    span = A.abs().sum(-1) + (0.0 if loss is None else (weights @ torch.where(known, loss, 0.0)[..., None]).squeeze(-1))
+    best = weights[torch.arange(len(C), device=C.device), (first / (span + 1e-300)).argmax(1)]
     out = C.new_full((2, boxes, C.shape[-1]), np.inf)
     index = box[~refuted][:, None].expand(-1, C.shape[-1])
     out[0].scatter_reduce_(0, index, lo[~refuted], "amin")
@@ -314,7 +317,8 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         sums = rows.sums[region[box], number]
         sums = sums.gather(2, chosen[box][:, None].expand(-1, sums.shape[1], -1))
         mine = C.gather(2, batch.vary[:, None].expand(-1, C.shape[1], -1)) * width[:, None]
-        refuted, best, start, stop = _cut(margin[box], mine[box], sums, box, len(o))
+        loss = sum((x.sum(-1) for x in losses.values()), torch.zeros_like(margin))
+        refuted, best, start, stop = _cut(margin[box], mine[box], sums, box, len(o), loss[box])
         if search.clauses and not refuted.all():
             pair = torch.nonzero(~refuted).flatten()
             of = box[pair]
