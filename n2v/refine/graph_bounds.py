@@ -272,12 +272,17 @@ class GraphBatch:
             bad = (l < 1e-100) | (u > 1e100)
             self.valid &= ~bad.any(1)
             l, u = torch.where(bad, 1.0, l), torch.where(bad, 1.0, u)
-        slope, low, high = _lines(op.kind, l, u)
+        if op.kind == "piecewise":
+            outside = ~op.table.inside(l, u)
+            self.valid &= ~outside.any(1)
+            l, u = torch.where(outside, 0.0, l), torch.where(outside, 0.0, u)
+        slope, low, high = op.table.lines(l, u) if op.kind == "piecewise" else _lines(op.kind, l, u)
         first = _relu_relax(l, u)[0] if op.kind == "relu" else slope
         size = torch.maximum(first.abs(), slope.abs()) * self.size[s] + low.abs() + high.abs()
         self.lines[j] = first, slope, low, high, size
         self._store(slope * self.c[s] + (low + high) / 2, slope[:, None] * self.A[s],
-                    slope.abs() * self.r[s] + (high - low) / 2 + self.K * size, *_range(op.kind, l, u))
+                    slope.abs() * self.r[s] + (high - low) / 2 + self.K * size,
+                    *(op.table.range(l, u) if op.kind == "piecewise" else _range(op.kind, l, u)))
 
     def _product(self, j, op) -> None:
         a, b = op.of
@@ -405,6 +410,13 @@ class GraphBatch:
         (B, R), and the coefficients of the inputs."""
         low, C = self.backward(len(self.net.ops) - 1, rows, losses=losses)
         margin = low - g - 4 * _U * (low.abs() + g.abs())
+        # The lines of an operation can leave its range, so the intervals of the outputs decide some rows alone. The
+        # linear function belongs to the margin: here it is the constant one.
+        lo, hi = self.lo[-1][:, None], self.hi[-1][:, None]
+        ends = torch.where(rows > 0, rows * lo, rows * hi)
+        alone = ends.sum(-1) - g - self.K * (ends.abs().sum(-1) + g.abs())
+        better = (alone > 0) & ~(margin > 0)
+        margin, C = torch.where(better, alone, margin), torch.where(better[..., None], 0.0, C)
         return torch.where(self.valid[:, None], margin, -np.inf), C
 
     def effects(self, C: torch.Tensor, losses: dict, weights: torch.Tensor) -> torch.Tensor:

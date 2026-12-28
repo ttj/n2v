@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from n2v.sets.halfspace import HalfSpace
-from n2v.utils.falsify import _model_types
+from n2v.utils.falsify import model_types
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +112,7 @@ def attack(model, regions: Sequence[AttackRegion], shape, seconds: float, confir
         nothing was found or the network does not run on a batch.
     """
     end = time.monotonic() + seconds
-    dtype, np_type = _model_types(model)
+    dtype, np_type = model_types(model)
     lo, hi = (torch.as_tensor(np.stack([np.ravel(r[i]).astype(np_type) for r in regions]), device=device)
               for i in (0, 1))
     if not (torch.isfinite(lo).all() and torch.isfinite(hi).all()):

@@ -47,6 +47,7 @@ from onnx2torch.node_converters.split import OnnxSplit, OnnxSplit13
 from onnx2torch.node_converters.transpose import OnnxTranspose
 
 from n2v.refine.chain import _SAME_ENTRIES, _Values
+from n2v.refine.scalar import Piecewise, Table, usable
 from n2v.utils.onnx_modules import OnnxSlice
 
 # Each entry of the result is an entry of the first argument.
@@ -225,7 +226,8 @@ class Convolution(_Movable):
 class Op:
     """One operation. `kind` is "input", "affine" (the sum of maps of the
     values `of`, plus b), "relu", "square", "cube", "reciprocal", "sigmoid", "tanh",
-    "sin", "cos", "floor" or "product" (entry by entry, of two values)."""
+    "sin", "cos", "floor", "piecewise" (the functions of `table`) or "product"
+    (entry by entry, of two values)."""
 
     kind: str
     width: int
@@ -234,6 +236,7 @@ class Op:
     b: Optional[torch.Tensor] = None
     b_size: Optional[torch.Tensor] = None
     k: int = 0                      # the count of roundings behind the entries of the maps and of b
+    table: Optional[Table] = None
 
 
 class GraphNet(nn.Module):
@@ -250,6 +253,7 @@ class GraphNet(nn.Module):
         self.terms = 2 * self.inputs + sum(
             op.k + op.width + sum(m.terms + m.columns for m in op.maps) + 16 for op in ops)
         self.anchor = nn.Parameter(torch.zeros(1, dtype=torch.float64), requires_grad=False)
+        self.plain: Tuple[GraphNet, ...] = ()       # the same network before operations were merged
 
     @property
     def device(self) -> torch.device:
@@ -259,7 +263,8 @@ class GraphNet(nn.Module):
         """The same network with its tensors on another device."""
         net = GraphNet([replace(op, maps=tuple(m.on(device) for m in op.maps),
                                 b=None if op.b is None else op.b.to(device),
-                                b_size=None if op.b_size is None else op.b_size.to(device)) for op in self.ops])
+                                b_size=None if op.b_size is None else op.b_size.to(device),
+                                table=None if op.table is None else op.table.on(device)) for op in self.ops])
         net.anchor = nn.Parameter(self.anchor.detach().to(device), requires_grad=False)
         return net
 
@@ -282,6 +287,8 @@ def evaluate(op: Op, x: List[torch.Tensor], batch: int) -> torch.Tensor:
         return y
     if op.kind == "product":
         return x[0] * x[1]
+    if op.kind == "piecewise":
+        return op.table.values(x[0])
     return {"relu": torch.relu, "square": torch.square, "cube": lambda v: v * v * v,
             "reciprocal": torch.reciprocal, "sigmoid": torch.sigmoid, "tanh": torch.tanh, "sin": torch.sin,
             "cos": torch.cos, "floor": torch.floor}[op.kind](x[0])
@@ -334,17 +341,117 @@ def _constant(value) -> _Linear:
     return _Linear(value.shape, {}, value.reshape(-1), np.abs(value).reshape(-1))
 
 
-class _Reader:
-    """Goes through the nodes of a graph and writes the operations."""
+# The whole numbers that the floor of a line may be, where it becomes part of a function of one number.
+_FLOORS = range(-16, 16)
 
-    def __init__(self, model: fx.GraphModule, value: Dict[fx.Node, Any], x: fx.Node):
-        self.model, self.value = model, value
+
+class _Reader:
+    """Goes through the nodes of a graph and writes the operations.
+
+    With `curves`, a value that depends on one entry of an earlier operation,
+    through several ReLUs, products or jumps, becomes one operation."""
+
+    def __init__(self, model: fx.GraphModule, value: Dict[fx.Node, Any], x: fx.Node, curves: bool = False):
+        self.model, self.value, self.curves = model, value, curves
         shape = tuple(value[x].shape)
         n = int(np.prod(shape))
         self.ops = [Op("input", n)]
         one = sp.identity(n, format="csr")
         self.of: Dict[fx.Node, Any] = {x: _Linear(shape, {0: (one, one)}, np.zeros(n), np.zeros(n))}
         self.known: Dict[tuple, int] = {}           # nonlinear operations that exist already
+        # Operations whose entries are functions of one number: the operation, the entries and the functions.
+        self.curve: Dict[int, Tuple[int, np.ndarray, np.ndarray]] = {}
+        self.functions: List[Piecewise] = [Piecewise.identity()]
+        self.number: Dict[tuple, Optional[int]] = {}
+
+    # ---- functions of one number ----
+
+    def function(self, key: tuple, make) -> Optional[int]:
+        """The number of a function, None if there is none. The key says how it is made."""
+        if key not in self.number:
+            f = make()
+            self.number[key] = len(self.functions) if usable(f) else None
+            if usable(f):
+                self.functions.append(f)
+        return self.number[key]
+
+    def scalars(self, v: _Linear) -> Optional[Tuple[int, np.ndarray, np.ndarray]]:
+        """(j, entries, functions) if each entry of v is a function of one entry of operation j."""
+        row, source, entry, function, weight, size = [], [], [], [], [], []
+        for j, (W, M) in v.parts.items():
+            both = (M + abs(W)).tocoo()                 # each entry of W or M, once
+            at, rows, columns = self.curve.get(j), both.row, both.col
+            if not len(rows):
+                continue
+            row.append(rows)
+            source.append(np.full(len(rows), j if at is None else at[0]))
+            entry.append(columns if at is None else at[1][columns])
+            function.append(np.zeros(len(rows), int) if at is None else at[2][columns])
+            weight.append(np.asarray(W[rows, columns]).reshape(-1))
+            size.append(np.asarray(M[rows, columns]).reshape(-1))
+        if not row:
+            return None
+        row, source, entry, function, weight, size = map(np.concatenate, (row, source, entry, function, weight, size))
+        if (source != source[0]).any():
+            return None
+        order = np.argsort(row, kind="stable")
+        row, entry, function, weight, size = (a[order] for a in (row, entry, function, weight, size))
+        rows, starts = np.unique(row, return_index=True)
+        if len(rows) != v.b.size or (np.minimum.reduceat(entry, starts) != np.maximum.reduceat(entry, starts)).any():
+            return None
+        out = np.zeros(v.b.size, int)
+        for i, (a, z) in enumerate(zip(starts, [*starts[1:], len(row)])):
+            terms = tuple(sorted(zip(function[a:z].tolist(), weight[a:z].tolist(), size[a:z].tolist())))
+            key = ("sum", terms, float(v.b[i]), float(v.b_size[i]), v.k)
+            number = 0 if terms == ((0, 1.0, 1.0),) and not v.b_size[i] and not v.b[i] and not v.k else self.function(
+                key, lambda: Piecewise.combine([(self.functions[f], w, s) for f, w, s in terms], *key[2:]))
+            if number is None:
+                return None
+            out[i] = number
+        return int(source[0]), entry[starts], out
+
+    def entries(self, j: int, index: np.ndarray, shape) -> _Linear:
+        """Entries of the value of operation j."""
+        n = self.ops[j].width
+        one = sp.identity(n, format="csr")
+        return _Linear((n,), {j: (one, one)}, np.zeros(n), np.zeros(n)).rows(index, shape)
+
+    def piecewise(self, at: Tuple[int, np.ndarray, np.ndarray], shape) -> _Linear:
+        """An operation for functions of one number."""
+        of = self.operation(self.entries(at[0], at[1], (len(at[1]),)))
+        key = "piecewise", of, at[2].tobytes()
+        if key not in self.known:
+            self.add(Op("piecewise", len(at[2]), (of,), table=Table(self.functions, at[2])), shape)
+            self.known[key] = len(self.ops) - 1
+            self.curve[self.known[key]] = at
+        return self.entries(self.known[key], np.arange(len(at[2])), shape)
+
+    def composed(self, kind: str, values) -> Optional[Tuple[int, np.ndarray, np.ndarray]]:
+        """A nonlinear operation on functions of the same numbers."""
+        if not self.curves or kind not in ("relu", "floor", "square", "product"):
+            return None
+        parts = [self.scalars(v) for v in values]
+        if any(p is None for p in parts) or parts[0][0] != parts[-1][0] or (parts[0][1] != parts[-1][1]).any():
+            return None
+        make = {"relu": lambda f, _: f.relu(), "floor": lambda f, _: f.floor(_FLOORS)}.get(kind, Piecewise.times)
+        numbers = [self.function((kind, a, b), lambda: make(self.functions[a], self.functions[b]))
+                   for a, b in zip(parts[0][2].tolist(), parts[-1][2].tolist())]
+        return None if None in numbers else (*parts[0][:2], np.array(numbers))
+
+    def one_number(self, v: _Linear) -> _Linear:
+        """v, as the value of an operation if an entry of it depends on several numbers."""
+        if not self.curves or not v.parts or self.scalars(v) is not None:
+            return v
+        return self.entries(self.operation(v), np.arange(v.b.size), v.shape)
+
+    def merged(self, v: _Linear) -> _Linear:
+        """v, as one operation where it is a sum of several functions of the same number."""
+        if not self.curves or not any(j in self.curve for j in v.parts):
+            return v
+        if max(np.sum([np.diff(W.indptr) for W, _ in v.parts.values()], axis=0), default=0) < 2:
+            return v
+        at = self.scalars(v)
+        return v if at is None else self.piecewise(at, v.shape)
 
     # ---- values and operations ----
 
@@ -372,12 +479,18 @@ class _Reader:
         return len(self.ops) - 1
 
     def nonlinear(self, kind: str, *values: _Linear) -> _Linear:
+        at = self.composed(kind, values)
+        if at is not None and (kind not in ("relu", "floor") or not all(
+                self.functions[f].is_line for f in self.scalars(values[0])[2])):
+            return self.piecewise(at, values[0].shape)
         of = tuple(self.operation(v) for v in values)
         if kind == "product" and of[0] == of[1]:
             kind, of = "square", of[:1]
         if (kind, of) not in self.known:
             self.add(Op(kind, values[0].b.size, of), values[0].shape)
             self.known[kind, of] = len(self.ops) - 1
+            if at is not None:
+                self.curve[self.known[kind, of]] = at
         j = self.known[kind, of]
         one = sp.identity(self.ops[j].width, format="csr")
         return _Linear(values[0].shape, {j: (one, one)}, np.zeros(one.shape[0]), np.zeros(one.shape[0]))
@@ -394,16 +507,20 @@ class _Reader:
 
     def sum(self, first: _Linear, second: _Linear, sign: float) -> _Linear:
         shape = np.broadcast_shapes(first.shape, second.shape)
-        first, second = first.broadcast(shape), second.broadcast(shape)
+        first, second = self.repeated(first, shape), self.repeated(second, shape)
         parts = dict(first.parts)
         for j, (W, M) in second.parts.items():
             old = parts.get(j)
             parts[j] = (sign * W, M) if old is None else ((old[0] + sign * W).tocsr(), (old[1] + M).tocsr())
         return _Linear(shape, parts, first.b + sign * second.b, first.b_size + second.b_size, max(first.k, second.k) + 1)
 
+    def repeated(self, v: _Linear, shape) -> _Linear:
+        """v in a larger shape."""
+        return (self.one_number(v) if np.prod(shape) > v.b.size else v).broadcast(shape)
+
     def product(self, first: _Linear, second: _Linear) -> _Linear:
         shape = np.broadcast_shapes(first.shape, second.shape)
-        first, second = first.broadcast(shape), second.broadcast(shape)
+        first, second = self.repeated(first, shape), self.repeated(second, shape)
         if first.parts and second.parts:
             return self.nonlinear("product", first, second)
         if not second.parts:
@@ -588,7 +705,11 @@ class _Reader:
                 value = self.value[node]
                 self.of[node] = _constant(value) if torch.is_tensor(value) and value.is_floating_point() else None
             elif node.op == "call_module":
-                self.of[node] = self.call(node)
+                v = self.call(node)
+                if self.curves and isinstance(v, _Linear):
+                    v = self.merged(v)
+                    v = self.one_number(v) if len(node.users) > 1 else v
+                self.of[node] = v
             elif node.op == "call_function" and node.target is operator.getitem and isinstance(node.args[1], int):
                 self.of[node] = self.of[node.args[0]][node.args[1]]
             else:
@@ -623,24 +744,53 @@ def lower_graph(model: nn.Module, input_shape, reasons: Optional[list] = None) -
     try:
         with torch.no_grad():
             run.run(torch.zeros(tuple(input_shape), dtype=dtype))
-        reader = _Reader(model, run.of, inputs[0])
-        for n in nodes:
-            if n.op == "output":
-                if not isinstance(n.args[0], fx.Node):
-                    return refuse("several outputs")
-                end = reader.get(n.args[0])
-                if not end.parts:
-                    return refuse("the output is constant")
-                reader.add(Op("affine", end.b.size, tuple(sorted(end.parts)),
-                              tuple(Matrix(*end.parts[j]) for j in sorted(end.parts)), torch.as_tensor(np.array(end.b)),
-                              torch.as_tensor(np.array(end.b_size)), end.k), end.shape)
-            elif n is not inputs[0]:
-                reader.read(n)
+        ops = _operations(model, run.of, inputs[0], nodes)
     except _Unsupported as reason:
         return refuse(reason)
     except (RuntimeError, TypeError, ValueError, IndexError, NotImplementedError) as error:
         return refuse(f"{type(error).__name__}: {error}")
-    return GraphNet(_without_unused(reader.ops)).eval()
+    net = GraphNet(ops).eval()
+    if _has_curves(ops):
+        try:
+            merged = _operations(model, run.of, inputs[0], nodes, curves=True)
+        except (_Unsupported, RuntimeError, TypeError, ValueError, IndexError, NotImplementedError):
+            return net                                  # the operations one by one are right too
+        if any(op.kind == "piecewise" for op in merged):
+            net, plain = GraphNet(merged).eval(), net
+            net.plain = (plain,)
+    return net
+
+
+def _operations(model: fx.GraphModule, value: Dict[fx.Node, Any], x: fx.Node, nodes: List[fx.Node],
+                curves: bool = False) -> List[Op]:
+    reader = _Reader(model, value, x, curves)
+    for n in nodes:
+        if n.op == "output":
+            if not isinstance(n.args[0], fx.Node):
+                raise _Unsupported("several outputs")
+            end = reader.get(n.args[0])
+            if not end.parts:
+                raise _Unsupported("the output is constant")
+            reader.add(Op("affine", end.b.size, tuple(sorted(end.parts)),
+                          tuple(Matrix(*end.parts[j]) for j in sorted(end.parts)), torch.as_tensor(np.array(end.b)),
+                          torch.as_tensor(np.array(end.b_size)), end.k), end.shape)
+        elif n is not x:
+            reader.read(n)
+    return _without_unused(reader.ops)
+
+
+def _has_curves(ops: List[Op]) -> bool:
+    """Whether a floor is taken, or most ReLUs of an operation differ from another one only in their constant."""
+    for op in ops:
+        if op.kind == "floor":
+            return True
+        source = ops[op.of[0]] if op.kind == "relu" else None
+        if source is not None and source.kind == "affine" and all(type(m) is Matrix for m in source.maps):
+            rng = np.random.default_rng(0)
+            key = sum(m.forward(torch.as_tensor(rng.random((1, m.columns)))) for m in source.maps)[0]
+            if 2 * len(torch.unique(key)) <= len(key):
+                return True
+    return False
 
 
 def _without_unused(ops: List[Op]) -> List[Op]:
@@ -659,7 +809,8 @@ def _without_unused(ops: List[Op]) -> List[Op]:
 def agrees(net: GraphNet, model: nn.Module, input_shape, lb, ub, points: int = 8, tolerance: float = 1e-4) -> bool:
     """Whether the operations give the outputs of the loaded model at random
     points of a box. This checks how the graph was read, up to the float32
-    rounding of the model."""
+    rounding of the model. Merged operations are compared with the operations
+    one by one, which show the size of that rounding."""
     rng = np.random.default_rng(0)
     lb, ub = (np.asarray(end, dtype=np.float64).reshape(-1) for end in (lb, ub))
     kinds = {p.dtype for p in model.state_dict().values() if p.is_floating_point()}
@@ -667,6 +818,11 @@ def agrees(net: GraphNet, model: nn.Module, input_shape, lb, ub, points: int = 8
     x = np.vstack([(lb + ub) / 2, lb + (ub - lb) * rng.random((points - 1, lb.size))]).astype(np.float32)
     with torch.no_grad():
         mine = net(torch.as_tensor(x))
+        for plain in net.plain:
+            other, sizes = plain(torch.as_tensor(x)), net_sizes(plain, torch.as_tensor(x).double())
+            if not bool(((mine - other).abs() <= 1e-9 * (1.0 + sizes)).all()):
+                return False
+            net, mine = plain, other
         sizes = net_sizes(net, torch.as_tensor(x).double())
         for row, y, size in zip(x, mine, sizes):
             theirs = model(torch.as_tensor(row).reshape(tuple(input_shape)).to(dtype)).reshape(-1).double()
