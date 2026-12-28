@@ -474,16 +474,22 @@ class _Reader:
         x = self.get(node.args[0])
         if any(isinstance(a, fx.Node) and self.depends(a) for a in node.args[1:]):
             raise _Unsupported("positions that depend on the input")
-        numbers = torch.arange(x.b.size, dtype=torch.float64).reshape(x.shape)
+        others = [self.value[a] if isinstance(a, fx.Node) else a for a in node.args[1:]]
+        # A mean of numbers can be a number too, so the entries are compared with other values.
+        values = torch.rand(x.b.size, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
         with torch.no_grad():
-            out = module(numbers, *(self.value[a] if isinstance(a, fx.Node) else a for a in node.args[1:]))
+            out, again = (module(entries.reshape(x.shape), *others) for entries in (
+                torch.arange(x.b.size, dtype=torch.float64), values))
 
-        def read(index):
+        def read(index, moved):
             index = index.numpy()
             if (index != np.round(index)).any() or (index.size and (index.min() < 0 or index.max() >= x.b.size)):
                 raise _Unsupported("a module that calculates")
-            return x.rows(index.astype(np.int64), index.shape)
-        return tuple(map(read, out)) if isinstance(out, (tuple, list)) else read(out)
+            index = index.astype(np.int64)
+            if not np.array_equal(values.numpy()[index], moved.numpy()):
+                raise _Unsupported("a module that calculates")
+            return x.rows(index, index.shape)
+        return tuple(map(read, out, again)) if isinstance(out, (tuple, list)) else read(out, again)
 
     def concatenation(self, parts: List[_Linear], axis: int) -> _Linear:
         starts = np.cumsum([0] + [p.b.size for p in parts])

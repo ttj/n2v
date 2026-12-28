@@ -100,6 +100,18 @@ def test_the_search_sees_only_the_open_regions(net, tmp_path, only, monkeypatch)
     assert answer["result"] == "unknown" and seen == [3 / 20, 7 / 20]
 
 
+@pytest.mark.parametrize("splits,searched", [(True, 0), (False, 20)])
+def test_the_search_has_a_limit_only_after_the_splits(net, tmp_path, only, monkeypatch, splits, searched):
+    seen = []
+    monkeypatch.setattr(R, "falsify", lambda *a, **k: (seen.append(1), (2, None))[1])
+    monkeypatch.setattr(R, "_split_graph", lambda *a: ([], {}, 1))
+    monkeypatch.setattr(R, "_SPLIT_SECONDS_WITHOUT_ALARM", -1.0)
+    if not splits:
+        monkeypatch.setattr(R, "_graph_of", lambda *a: None)
+    R.verify_instance(net, _many(tmp_path, [-9.0] * 20), "any")
+    assert len(seen) == searched
+
+
 def test_a_candidate_that_the_replay_refuses_is_no_answer(net, tmp_path, only, monkeypatch):
     monkeypatch.setattr(R, "_replayed_witness", lambda *a, **k: None)
     for path in (_spec(tmp_path, "(assert (<= Y_0 -0.1))"), _many(tmp_path, [0.0] * 20)):

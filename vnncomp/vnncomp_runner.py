@@ -481,13 +481,15 @@ _PAIR_WAVE = 256
 # left, up to the given number of inputs that change in one region. With few of
 # them halving always converges, and the reach methods gain little after it.
 _GRAPH_SHARE = ((8, 0.9), (50, 0.5))
+# After this part of their time the splits stop if they would not end in time.
+_GRAPH_TRIAL = 0.25
 # A chain has its own splits, with dense matrices. It goes over the graph only
 # if that has this many times fewer entries, or for many regions.
 _GRAPH_SPARSER = 4
 # The most entries in the maps of a graph. More of them are too slow to split.
 _GRAPH_ENTRIES = 2**27
 # From this number of regions on, the splits come before the search, and the
-# search in all regions together gets a share of the time.
+# search in all regions that are left gets a share of the time.
 _MANY_REGIONS, _MANY_SHARE = 10, 0.3
 
 
@@ -764,7 +766,7 @@ def _split_graph(net, open_pairs, input_type, seconds):
                 for chosen in itertools.product(*groups)]))
     if not regions:
         return [], {}, 0
-    found = verify_regions(net, regions, seconds)
+    found = verify_regions(net, regions, seconds, trial=_GRAPH_TRIAL)
     return ([index for index, status in zip(numbers, found.status) if status is Status.UNSAT],
             {index: x for index, status, x in zip(numbers, found.status, found.points) if status is Status.SAT}, found.boxes)
 
@@ -918,10 +920,12 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
                  + np.asarray(pairs[0]["ub"], dtype=np.float64)) / 2)
         except Exception as e:  # noqa: BLE001
             logger.warning("falsify model probe failed: %s", e)
+    # After the splits over many regions the search is a last try, with a limit.
+    limited = many and bool(stages) and stages[-1]["method"] == "graph splits"
     search_end = time.monotonic() + _share_of_time(_MANY_SHARE)
     searched = 0
     for index, pair in open_pairs.items():
-        if many and time.monotonic() > search_end:
+        if limited and time.monotonic() > search_end:
             break
         searched += 1
         try:

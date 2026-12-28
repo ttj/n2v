@@ -37,6 +37,7 @@ _BYTES = 200_000_000        # for the numbers of one wave
 _MIN_WIDTH = 1e-9
 _SHARES = (0.1, 0.3, 0.5, 0.7, 0.9)     # the weights of the first of two rows in a sum
 _FAVOUR = 4.0               # how much more time the search gets that is expected to end first
+_HOPE = 2.0                 # a search may be expected to need this many times its limit
 _PAD = 1e-12                # more than the relative rounding of the sums in _cut
 
 
@@ -168,12 +169,16 @@ class _Search(_Tree):
         self.count = np.zeros(regions, dtype=np.int64)          # open parts of each region
         self.stuck = np.zeros(regions, dtype=bool)              # regions with a part too thin to halve
         self.wave, self.seconds = 1, 0.0
-        self.done = 0.0         # the closed parts, where a part at depth d counts 2^-d
+        self.closed = np.zeros(regions)     # the closed share of each region: a part at depth d counts 2^-d
+
+    @property
+    def rate(self) -> float:
+        return self.closed.sum() / max(self.seconds, 1e-9)
 
     def turn(self, fastest: float) -> float:
         """The search with the least number goes on: its time, which counts
         less for the fastest one."""
-        return self.seconds / (_FAVOUR if self.done / self.seconds >= fastest else 1.0)
+        return self.seconds / (_FAVOUR if self.rate >= fastest else 1.0)
 
     def keep(self, lb, ub, depth, sets, owner) -> None:
         """Add boxes as they are."""
@@ -191,7 +196,8 @@ def wave_size(net: GraphNet, inputs: int, rows: int) -> int:
 
 
 def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, sweep_only: bool = False,
-                   tighten: Tuple[bool, ...] = (False, True), max_boxes: Optional[int] = None) -> RegionsResult:
+                   tighten: Tuple[bool, ...] = (False, True), max_boxes: Optional[int] = None,
+                   trial: Optional[float] = None) -> RegionsResult:
     """Decide regions by splits of their boxes.
 
     Args:
@@ -202,13 +208,16 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         tighten: For each search whether it bounds the arguments of the
             nonlinear operations by backward passes.
         max_boxes: A limit on the number of boxes.
+        trial: After this share of the time the call ends early when the
+            closed share says that it would not end in time.
 
     Returns:
         UNSAT for a region is a proof, rounding included. SAT comes with an
         input whose float64 output is unsafe, which is still to be checked on
         the file. The rest is UNKNOWN.
     """
-    end = time.monotonic() + seconds
+    began = time.monotonic()
+    end = began + seconds
     LB, UB = (np.vstack([np.asarray(x, dtype=np.float64).reshape(1, -1) for x in side]) for side in (
         [r.lb for r in regions], [r.ub for r in regions]))
     status, points = [Status.UNKNOWN] * len(regions), [None] * len(regions)
@@ -290,7 +299,7 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
         start = time.monotonic()
         not_safe = bound(search, *chunk)
         search.seconds += (used := time.monotonic() - start)
-        search.done += float(np.ldexp(1.0, -chunk[2][~not_safe]).sum())
+        np.add.at(search.closed, chunk[4][~not_safe, 0], np.ldexp(1.0, -chunk[2][~not_safe]))
         full = len(chunk[0]) >= search.wave
         if used > 1.0:
             search.wave = max(1, min(search.wave, len(chunk[0])) // 2)
@@ -298,15 +307,30 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
             search.wave = min(largest, 2 * search.wave)
         return not_safe
 
+    def hopeless():
+        """Whether all regions together would take much more than the limit."""
+        used = time.monotonic() - began
+        if trial is None or used < trial * seconds:
+            return False
+        share = np.where(is_open, np.max([s.closed for s in searches], 0), 1.0).mean() if searches else 0.0
+        return used > _HOPE * share * seconds
+
     searches: List[_Search] = []
     with torch.no_grad():
-        while is_open.any() and time.monotonic() < end and (max_boxes is None or boxes < max_boxes):
+        while is_open.any() and time.monotonic() < end and (max_boxes is None or boxes < max_boxes) and not hopeless():
             if len(searches) < len(tighten) and not sweep_only and all(s.seconds > 1.0 or not s.pending for s in searches) or not searches:
-                # A new search first goes once over all open regions.
                 search = _Search(_largest_effect, tighten[len(searches)], len(regions))
                 search.wave = min(largest, 4 if search.tighten else 64)
                 searches.append(search)
                 todo, whole = np.flatnonzero(is_open), True
+                if len(searches) > 1:
+                    # It takes its turns with all open regions, the first one
+                    # first. The searches before it began with the last one.
+                    todo = todo[::-1]
+                    search.keep(np.take_along_axis(LB[todo], vary[todo], 1), np.take_along_axis(UB[todo], vary[todo], 1),
+                                np.zeros(len(todo), dtype=np.int64), rows.used[todo], todo[:, None])
+                    continue
+                # The first search goes once over all regions.
                 while len(todo):
                     if time.monotonic() > end:
                         whole = False
@@ -324,7 +348,7 @@ def verify_regions(net: GraphNet, regions: Sequence[Region], seconds: float, *, 
                 if len(searches) == len(tighten):
                     break
                 continue
-            fastest = max(s.done / s.seconds for s in alive)
+            fastest = max(s.rate for s in alive)
             search = min(alive, key=lambda s: s.turn(fastest))
             lb, ub, depth, sets, owner = search.take(min(search.wave, search.pending))
             np.subtract.at(search.count, owner[:, 0], 1)

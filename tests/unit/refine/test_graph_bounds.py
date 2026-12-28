@@ -13,7 +13,7 @@ import pytest
 import torch
 from onnx import TensorProto, helper, numpy_helper
 
-from n2v.refine.graph import GraphNet, Matrix, Op, agrees, lower_graph
+from n2v.refine.graph import Convolution, GraphNet, LastAxis, Matrix, Op, agrees, lower_graph
 from n2v.refine.graph_bounds import GraphBatch, _least_quadratic, _lines, _range
 from n2v.refine.graph_split import Region, _cut, _sums, verify_regions
 from n2v.refine.types import LinearSpec, Status
@@ -269,6 +269,58 @@ def test_exact_values_of_points_stay_inside(tighten):
             assert Fraction(low) <= e and float(e - Fraction(low)) < 1e-6 * (1 + abs(float(e))) * 1e3
 
 
+def structured_maps(rng):
+    """One map of each kind that is not a dense matrix, all from 72 numbers."""
+    import scipy.sparse as sp
+    W = sp.random(90, 72, 0.05, format="csr", random_state=int(rng.integers(1 << 30)), data_rvs=lambda n: rng.normal(size=n) * 1.1)
+    convolutions = []
+    for kind, extra in ((torch.nn.Conv2d, {}), (torch.nn.ConvTranspose2d, {"output_padding": 1})):
+        layer = kind(2, 4, 3, stride=2, padding=1, bias=False, dtype=torch.float64, **extra)
+        layer.weight.data = torch.as_tensor(rng.normal(size=tuple(layer.weight.shape)) * 1.1)
+        x = torch.zeros((1, 2, 6, 6), dtype=torch.float64)
+        convolutions.append(Convolution(layer, tuple(x.shape), tuple(layer(x).shape)))
+    maps = [Matrix(W, abs(W)), LastAxis(rng.normal(size=(8, 5)) * 1.1, 9), *convolutions]
+    assert not maps[0].dense
+    return maps
+
+
+def test_sizes_and_transposes_of_every_map():
+    """`size` covers |W x| for every choice of signs, and `adjoint` is the
+    transpose of `forward`."""
+    rng = np.random.default_rng(0)
+    for linear in structured_maps(rng):
+        x = torch.as_tensor(np.abs(rng.normal(size=(200, 72))) * 10.0 ** rng.integers(-3, 3, (200, 72)))
+        signs = torch.as_tensor(rng.choice([-1.0, 1.0], (200, 72)))
+        W = linear.forward(torch.eye(72, dtype=torch.float64)).T
+        assert torch.allclose(linear.size(x), x @ W.abs().T, rtol=1e-12)
+        assert (linear.forward(x * signs).abs() <= linear.size(x) * (1 + 1e-12)).all()
+        rows = torch.as_tensor(rng.normal(size=(7, linear.rows)))
+        assert torch.allclose(linear.adjoint(rows), rows @ W, rtol=1e-12, atol=1e-12)
+
+
+def test_exact_values_through_sparse_maps_and_convolutions():
+    """As above, for maps that are applied as functions, on boxes of a point."""
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        for linear in structured_maps(rng):
+            b = torch.as_tensor(rng.normal(size=linear.rows))
+            last = rng.normal(size=(2, linear.rows)) * 1.1
+            zero = torch.zeros(2, dtype=torch.float64)
+            import scipy.sparse as sp
+            net = GraphNet([Op("input", 72), Op("affine", linear.rows, (0,), (linear,), b, b.abs()), Op("square", linear.rows, (1,)),
+                            Op("affine", 2, (2,), (Matrix(sp.csr_matrix(last), sp.csr_matrix(np.abs(last))),), zero, zero)])
+            x = rng.normal(size=(1, 72)) * 10.0 ** rng.integers(-1, 3)
+            W = linear.forward(torch.eye(72, dtype=torch.float64)).T.numpy()
+            y = [Fraction(float(c)) + sum(Fraction(float(w)) * Fraction(float(v)) for w, v in zip(row, x[0]) if w != 0)
+                 for c, row in zip(b, W)]
+            out = [sum(Fraction(float(w)) * v * v for w, v in zip(row, y)) for row in last]
+            batch = GraphBatch(net, x, x, vary=np.arange(2)[None])
+            assert all(Fraction(float(l)) <= e <= Fraction(float(u)) for l, e, u in zip(batch.lo[1][0], y, batch.hi[1][0]))
+            margin, _ = batch.outputs(torch.as_tensor([[[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]]).double(),
+                                      torch.zeros((1, 4), dtype=torch.float64))
+            assert all(Fraction(float(l)) <= e for l, e in zip(margin[0], out + [-e for e in out]))
+
+
 def test_error_of_every_step_is_counted():
     """The slack is at least the error that each kind of step can make."""
     rng = np.random.default_rng(1)
@@ -322,6 +374,20 @@ def test_unknown_parts_are_refused(tmp_path):
         net, reasons = Net(np.random.default_rng(0)), []
         path = net.save(tmp_path / "n.onnx", *build(net))
         assert lower_graph(load_onnx(path).eval(), (1, N), reasons) is None and len(reasons) == 1
+
+
+def test_a_mean_of_rows_is_not_taken_for_a_move(tmp_path, monkeypatch):
+    """The mean of the entries 0 and 2 of a tensor has the number 1, but it is
+    not entry 1."""
+    import n2v.refine.graph as module
+    net = Net(np.random.default_rng(0))
+    out = net("Flatten", net("Transpose", net("Reshape", "x", net.constant([1, 3, 2], np.int64)), perm=[0, 1, 2]), axis=1)
+    model = load_onnx(net.save(tmp_path / "n.onnx", out, 6)).eval()
+    assert lower_graph(model, (1, N)) is not None
+    kind = next(type(m) for m in model.modules() if "Transpose" in type(m).__name__)
+    monkeypatch.setattr(kind, "forward", lambda self, x, *a: (x + x.flip(1)) / 2)      # rows 0 and 2 to row 1
+    assert kind in module._MOVES
+    assert lower_graph(model, (1, N)) is None
 
 
 def test_agrees_notices_another_network(tmp_path):
@@ -538,3 +604,67 @@ def test_a_time_limit_of_zero_and_open_ends_prove_nothing(tmp_path):
     assert verify_regions(graph, [Region(np.zeros(N), np.ones(N), spec)], 0.0).status == [Status.UNKNOWN]
     assert verify_regions(graph, [Region(np.zeros(N), np.full(N, np.inf), spec)], 5.0).status == [Status.UNKNOWN]
     assert verify_regions(graph, [Region(np.zeros(N), np.ones(N), spec)], 5.0, sweep_only=True).status == [Status.UNSAT]
+
+
+class Clock:
+    """Seconds that pass only while a wave is bounded: a slow and a fast search."""
+
+    def __init__(self, monkeypatch, cheap, tight):
+        import n2v.refine.graph_split as module
+        self.now, self.waves, old = 0.0, [], module.GraphBatch
+
+        def bounded(net, lb, ub, vary=None, tighten=False):
+            self.now += len(lb) * (tight if tighten else cheap)
+            self.waves.append((bool(tighten), len(lb)))
+            return old(net, lb, ub, vary, tighten)
+        monkeypatch.setattr(module, "GraphBatch", bounded)
+        monkeypatch.setattr(module.time, "monotonic", lambda: self.now)
+
+
+def hard_regions(tmp_path, count):
+    """True regions, with the largest threshold of a few that is proved."""
+    rng = np.random.default_rng(1)
+    graph, _ = lowered(tmp_path, dense, 1)
+    lb, ub = boxes(rng, count, 0.8)
+    rows, regions = rng.normal(size=(count, graph.outputs)), []
+    for l, u, row in zip(lb, ub, rows):
+        v = least(graph, row, l, u, rng)
+        tried = [Region(l, u, [LinearSpec(row[None], np.array([v - gap * (1 + abs(v))]))]) for gap in (0.3, 0.1, 0.03, 0.01)]
+        proved = verify_regions(graph, tried, 60.0, tighten=(False,), max_boxes=4000).status
+        regions.append([r for r, status in zip(tried, proved) if status is Status.UNSAT][-1])
+    return graph, regions
+
+
+def test_a_slow_second_search_takes_a_small_part_of_the_time(tmp_path, monkeypatch):
+    """It must not go over all regions before the faster one goes on."""
+    graph, regions = hard_regions(tmp_path, 40)
+    clock = Clock(monkeypatch, 0.01, 0.5)
+    found = verify_regions(graph, regions, 1e6)
+    assert found.status == [Status.UNSAT] * 40
+    slow = sum(count * 0.5 for tight, count in clock.waves if tight)
+    assert 0 < slow < 0.5 * clock.now
+
+
+def test_a_search_that_would_not_end_in_time_stops_early(tmp_path, monkeypatch):
+    graph, regions = hard_regions(tmp_path, 8)
+    clock = Clock(monkeypatch, 0.01, 1e9)
+    assert verify_regions(graph, regions, 1e6, tighten=(False,)).status == [Status.UNSAT] * 8
+    needed = clock.now
+    for limit, ends in ((10 * needed, True), (needed / 5, False)):
+        clock.now = 0.0
+        found = verify_regions(graph, regions, limit, tighten=(False,), trial=0.25)
+        assert (found.status == [Status.UNSAT] * 8) == ends
+        assert ends or 0.25 * limit <= clock.now < 0.9 * limit
+
+
+def test_stopping_early_proves_nothing(tmp_path, monkeypatch):
+    """The unsafe set begins just above the least sampled output."""
+    rng = np.random.default_rng(3)
+    graph, _ = lowered(tmp_path, products, 3)
+    lb, ub = boxes(rng, 6, 0.3)
+    rows = rng.normal(size=(6, graph.outputs))
+    regions = [Region(l, u, [LinearSpec(row[None], np.array([least(graph, row, l, u, rng) + 1e-9]))])
+               for l, u, row in zip(lb, ub, rows)]
+    for limit in (3.0, 30.0, 300.0):
+        Clock(monkeypatch, 0.1, 0.3)
+        assert Status.UNSAT not in verify_regions(graph, regions, limit, trial=0.1).status
