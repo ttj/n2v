@@ -340,7 +340,8 @@ class GraphBatch:
             hi[box, entry] = torch.minimum(hi[box, entry], -low[:, 1])
         self.lo[source], self.hi[source] = lo, hi
 
-    def backward(self, last: int, rows: torch.Tensor, box: Optional[torch.Tensor] = None, losses: Optional[dict] = None):
+    def backward(self, last: int, rows: torch.Tensor, box: Optional[torch.Tensor] = None, losses: Optional[dict] = None,
+                 above: Optional[dict] = None):
         """Lower bounds of rows of operation `last`.
 
         Args:
@@ -349,6 +350,9 @@ class GraphBatch:
             box: For each of the N the number of its box. None for all boxes in order.
             losses: Receives for each nonlinear operation how far each row
                 can lie above the line in use, entry by entry, (N, R, width).
+            above: Receives for each ReLU operation the positive coefficients
+                (N, R, width). A row is at least its bound plus such a
+                coefficient times what one ReLU lies above its lower line.
 
         Returns:
             The bounds (N, R), and the coefficients of the inputs (N, R, n) in
@@ -406,6 +410,8 @@ class GraphBatch:
                     l, u = of(self.lo[op.of[0]]), of(self.hi[op.of[0]])
                     gap = torch.where(positive, torch.minimum(-l, u).clamp_min(0.0), high)
                 losses[j] = size * gap
+            if above is not None and op.kind == "relu":
+                above[j] = C.clamp_min(0.0)
             total = total + (C * torch.where(positive, low, high)).sum(-1)
             add(op.of[0], C * torch.where(positive, first, slope))
         if products:
@@ -420,10 +426,10 @@ class GraphBatch:
         total = total + (C * of(self.c[0]) - C.abs() * of(self.radius)).sum(-1)
         return total - 1.01 * self.K * cost - 1e-290, C
 
-    def outputs(self, rows: torch.Tensor, g: torch.Tensor, losses: Optional[dict] = None):
+    def outputs(self, rows: torch.Tensor, g: torch.Tensor, losses: Optional[dict] = None, above: Optional[dict] = None):
         """Lower bounds of rows y - g over each box, for rows (B, R, m) and g
         (B, R), and the coefficients of the inputs."""
-        low, C = self.backward(len(self.net.ops) - 1, rows, losses=losses)
+        low, C = self.backward(len(self.net.ops) - 1, rows, losses=losses, above=above)
         margin = low - g - 4 * _U * (low.abs() + g.abs())
         # The lines of an operation can leave its range, so the intervals of the outputs decide some rows alone. The
         # linear function belongs to the margin: here it is the constant one.

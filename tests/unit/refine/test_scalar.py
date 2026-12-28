@@ -86,6 +86,31 @@ def test_lines_and_ranges_of_a_table_hold(jumps):
     assert checked > 5000
 
 
+@pytest.mark.parametrize("jumps", [False, True])
+def test_the_inverse_has_every_point_and_not_many_more(jumps):
+    rng, lines, tight = np.random.default_rng(2), 0, 0
+    functions = [f for f in (random_function(rng, jumps=jumps)[0] for _ in range(60)) if f.start is None]
+    table = Table(functions, np.arange(len(functions)))
+    for _ in range(40):
+        l = torch.as_tensor(rng.uniform(-3, 2, (1, len(functions))))
+        u = l + torch.as_tensor(rng.uniform(0, 2, l.shape))
+        x = l + (u - l) * torch.linspace(0, 1, 2001, dtype=torch.float64)[:, None]
+        y = table.values(x)
+        a, b = torch.sort(y[torch.as_tensor(rng.integers(0, 2001, 2))], dim=0).values
+        low, high = table.preimage(l, u, a[None], b[None])
+        hit = (y >= a) & (y <= b)
+        assert (low >= l).all() and (high <= u).all()
+        assert (~hit | ((low <= x) & (x <= high))).all()
+        first = torch.where(hit, x, np.inf).amin(0)
+        last = torch.where(hit, x, -np.inf).amax(0)
+        straight = torch.as_tensor([f.degree <= 1 for f in functions])
+        lines += int(straight.sum())
+        tight += int((((first - low[0]) + (high[0] - last) < 4e-3) & straight).sum())
+        none = table.preimage(l, u, y.amax(0)[None] + 1, y.amax(0)[None] + 2)
+        assert (none[0] > none[1])[0][straight].float().mean() > 0.9        # the greatest value can lie between points
+    assert tight > 0.9 * lines > 100
+
+
 def test_flat_pieces_below_zero_become_zero():
     """min(max(x, 0), 1) - 1/2, cut at 0 from below, is flat on both sides."""
     h = BEND.relu()

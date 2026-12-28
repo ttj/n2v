@@ -98,7 +98,7 @@ class Matrix(_Movable):
         self.row_terms = torch.as_tensor(np.maximum(np.diff(W.indptr), np.diff(M.indptr)).astype(np.float64))
         dense = max(W.nnz, M.nnz) > _DENSE * self.rows * self.columns or self.rows * self.columns <= 4096
         self.entries = self.rows * self.columns if dense else 2 * W.nnz
-        self.dense = dense
+        self.dense, self._list = dense, None
         if dense:
             self.W, self.M = torch.as_tensor(W.toarray()), torch.as_tensor(M.toarray())
             self.same = False
@@ -116,6 +116,14 @@ class Matrix(_Movable):
     def adjoint(self, rows):
         """L W for rows L."""
         return rows @ self.W if self.dense else (self.WT @ rows.T).T
+
+    def entry_list(self):
+        """The row, the column, the value and the magnitude of each entry that is not 0."""
+        if self._list is None or self._list[0].device != self.W.device:
+            W, M = (x if self.dense else x.to_dense() for x in (self.W, self.M))
+            row, column = torch.nonzero(M != 0, as_tuple=True)
+            self._list = row, column, W[row, column], M[row, column]
+        return self._list
 
 
 def _most(W) -> int:

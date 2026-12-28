@@ -232,3 +232,26 @@ class Table:
     def range(self, l: torch.Tensor, u: torch.Tensor):
         """The least and the greatest value on [l, u], outward."""
         return self._extremes(l, u, False)[1:]
+
+    def preimage(self, l: torch.Tensor, u: torch.Tensor, low: torch.Tensor, high: torch.Tensor):
+        """The ends of an interval with every x in [l, u] whose value is in [low, high], outward. Without such an x
+        the first end is the greater one."""
+        at_once = max(1, _AT_ONCE // self.pieces[..., 0].numel())
+        parts = [self._preimage_of(*part) for part in zip(*(x.split(at_once) for x in (l, u, low, high)))]
+        return tuple(map(torch.cat, zip(*parts))) if parts else (l, u)
+
+    def _preimage_of(self, l, u, low, high):
+        far = torch.maximum(l.abs(), u.abs())
+        pad = _RESERVE * (self.size[:, 0] + far * (self.size[:, 1] + far * self.size[:, 2]))
+        low, high = (low - pad - _RESERVE * low.abs())[..., None], (high + pad + _RESERVE * high.abs())[..., None]
+        a, z = torch.maximum(l[..., None], self.left), torch.minimum(u[..., None], self.right)
+        c0, c1, c2 = self.pieces.unbind(-1)
+        # Where a line enters and leaves the values. A parabola is kept whole.
+        line = (c2 == 0) & (c1 != 0)
+        steep = torch.where(line, c1, 1.0)
+        first, last = (low - c0) / steep, (high - c0) / steep
+        first, last = torch.minimum(first, last), torch.maximum(first, last)
+        near = _RESERVE * (1 + first.abs() + last.abs())
+        a, z = torch.where(line, torch.maximum(a, first - near), a), torch.where(line, torch.minimum(z, last + near), z)
+        some = (a <= z) & ((c1 != 0) | (c2 != 0) | ((c0 >= low) & (c0 <= high)))
+        return torch.where(some, a, torch.inf).amin(-1), torch.where(some, z, -torch.inf).amax(-1)
