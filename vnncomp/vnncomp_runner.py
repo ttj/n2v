@@ -1105,8 +1105,11 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         net = graphs[0][0].plain[0] if graphs[0][0].plain else graphs[0][0]
         try:
             for index, pair in list(open_pairs.items()):
+                groups = unsafe_groups(pair["prop"])
+                if math.prod(len(group) for group in groups) > _GRAPH_CHOICES:
+                    continue
                 sets = [LinearSpec(np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen]))
-                        for chosen in itertools.product(*unsafe_groups(pair["prop"]))]
+                        for chosen in itertools.product(*groups)]
                 proved = prove_by_signs(net, *_proof_box(pair["lb"], pair["ub"], input_type), sets,
                                         seconds - (time.time() - began))
                 if proved is None:                  # a property of another form

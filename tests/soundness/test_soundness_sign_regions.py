@@ -57,18 +57,25 @@ def ellipsoid(P, rho, count, seed=0):
     return u @ torch.linalg.inv(torch.linalg.cholesky(P)) * rho ** 0.5
 
 
-def largest(net, P, rho, box, row, steps=300):
-    """The largest value of an output that gradient ascent finds in the ellipsoid and the box."""
-    x = ellipsoid(P, rho, 2000, 1).clamp(-box, box)
-    best = -np.inf
-    for step in range(steps):
-        x.requires_grad_(True)
+def largest(net, P, rho, box, row, steps=200):
+    """The largest value of an output that sampling and gradient ascent find in the ellipsoid and the box."""
+    def value(x):
         y = net(x)
-        best = max(best, float(y[y[:, 0] <= rho, row].max().detach()))
-        slope, = torch.autograd.grad(y[:, row].sum(), x)
-        x = (x.detach() + 0.1 * 0.98 ** step * slope / (slope.norm(dim=1, keepdim=True) + 1e-12)).clamp(-box, box)
-        with torch.no_grad():                                           # back into the ellipsoid
-            x = x * (rho / net(x)[:, :1].clamp_min(1e-12)).sqrt().clamp_max(1.0) * (1 - 1e-12)
+        return torch.where((y[:, 0] <= rho) & (x.abs() <= box).all(1), y[:, row], -torch.inf)
+    back = torch.linalg.inv(torch.linalg.cholesky(P)) * rho ** 0.5 * (1 - 1e-12)        # from the unit ball
+    x = ellipsoid(P, rho, 50000, 1).clamp(-box, box)
+    with torch.no_grad():
+        best, first = value(x).topk(200)
+    best, u = float(best[0]), x[first] @ torch.linalg.inv(back)
+    for step in range(steps):
+        u.requires_grad_(True)
+        x = u @ back
+        slope, = torch.autograd.grad(net(x)[:, row].sum(), u)
+        with torch.no_grad():
+            best = max(best, float(value(x).max()))
+            u = u + 0.1 * 0.96 ** step * slope / (slope.norm(dim=1, keepdim=True) + 1e-12)
+            u = u / u.norm(dim=1, keepdim=True).clamp_min(1.0)
+            u = (u @ back).clamp(-box, box) @ torch.linalg.inv(back)
     return best
 
 

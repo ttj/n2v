@@ -70,3 +70,11 @@ def test_an_error_of_the_stage_is_no_answer(net, tmp_path, monkeypatch):
     answer = R.verify_instance(net, _spec(tmp_path, 0.01, 0.76), "any")
     assert answer["result"] == "unknown"
     assert ("signs of the ReLUs", "error") in [(s["method"], s["outcome"]) for s in answer["stages"]]
+
+
+def test_a_region_with_too_many_choices_stays_open(net, tmp_path, monkeypatch):
+    monkeypatch.setattr(R, "_GRAPH_CHOICES", 1)
+    monkeypatch.setattr(R, "prove_by_signs", lambda *a: pytest.fail("more choices than the limit"))
+    answer = R.verify_instance(net, _spec(tmp_path, 0.01, 0.76), "any")
+    assert answer["result"] == "unknown"
+    assert "signs of the ReLUs" not in [s["method"] for s in answer["stages"]]
