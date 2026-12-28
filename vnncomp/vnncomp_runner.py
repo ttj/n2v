@@ -488,8 +488,9 @@ _ENGINE_SHARE_ALONE = 0.85
 # first search, up to the last share here.
 _ATTACK_SECONDS, _ATTACK_SHARE, _ATTACK_SHARE_AFTER, _ATTACK_SHARE_LAST = 2.0, 0.1, 0.3, 0.9
 _ATTACK_SHARE_LONG = 0.3
-# The parts of a box of two networks that are bounded at once.
-_PAIR_WAVE = 256
+# The parts of a box of two networks that are bounded at once, and the share of
+# the time left for their splits. Only a joint reach set comes after them.
+_PAIR_WAVE, _PAIR_WAVE_ON_A_CARD, _PAIR_SHARE = 256, 4096, 0.9
 # Splits over the graph of operations (`verify_regions`): the share of the time
 # left, up to the given number of inputs that change in one region. With few of
 # them halving always converges, and the reach methods gain little after it.
@@ -788,12 +789,12 @@ def _split_wave(chain, conditions=0):
     return max(1, min(_SPLIT_WAVE, _SPLIT_WAVE_BYTES // (8 * entries)))
 
 
-def _split_inputs(chain, lb, ub, groups, seconds, rows=None, bounds=None):
+def _split_inputs(chain, lb, ub, groups, seconds, rows=None, bounds=None, wave=None):
     """Decide one region by splits of its box, with linear bounds of the
     network on each part (`verify_refine_input_crown`). `rows` are linear
     constraints (C, d) on the input, C x <= d. A candidate satisfies them,
     and a proof holds for the whole box. `bounds` replaces the bounds of the
-    parts, see there.
+    parts, see there, and `wave` is how many of these it takes at once.
 
     An unsafe output lies in one HalfSpace of every group. So the region is
     safe when no choice of one HalfSpace per group has an output in all of
@@ -817,7 +818,7 @@ def _split_inputs(chain, lb, ub, groups, seconds, rows=None, bounds=None):
                  for chosen in batch]
         result = verify_refine_input_crown(
             box, chain, specs, time_budget=max(0.0, end - time.monotonic()) / left,
-            wave=_split_wave(chain, sum(spec.g.size for spec in specs)) if bounds is None else _PAIR_WAVE,
+            wave=wave or _split_wave(chain, sum(spec.g.size for spec in specs)),
             bounds=bounds)
         if result.status is Status.SAT:
             return "SAT", np.asarray(result.counterexample_x, dtype=np.float64).reshape(-1)
@@ -1747,8 +1748,16 @@ def _split_pair(networks, paths, spec):
     if pair is None:
         return None, None
     groups = unsafe_groups(spec["prop"])
-    outcome, z = _split_inputs(pair.chain, pair.lb, pair.ub, groups, _share_of_time(_input_share(pair.lb.size)),
-                               (pair.C, pair.d), pair.bounds())
+    end, card = time.monotonic() + _share_of_time(_PAIR_SHARE), _card_for_the_search()
+    for device, wave in ((card, _PAIR_WAVE_ON_A_CARD), ("cpu", _PAIR_WAVE))[card is None:]:
+        try:
+            outcome, z = _split_inputs(pair.chain, pair.lb, pair.ub, groups, end - time.monotonic(),
+                                       (pair.C, pair.d), pair.bounds(device), wave)
+            break
+        except RuntimeError as e:       # as when the memory of the card is full
+            if device == "cpu":
+                raise
+            logger.warning("the splits go on without the graphics card: %s", e)
     return outcome, None if z is None else pair.joint(_further_inside(pair, z, groups))
 
 

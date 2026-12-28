@@ -174,6 +174,19 @@ def test_the_bounds_hold_on_each_part_of_a_box(kind, seed):
             (lb if upper else ub)[box, i] = middle[box, i]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no graphics card")
+@pytest.mark.parametrize("kind", ["near", "wider"])
+def test_the_bounds_on_a_card_are_those_of_the_processor(kind):
+    pair, g = _pair(kind), 0.1 * np.arange(len(ROWS))
+    rng = np.random.default_rng(0)
+    ends = np.sort(rng.uniform(pair.lb, pair.ub, (2, 300, pair.lb.size)), axis=0)
+    (margin, vertices, smear), (margin2, vertices2, smear2) = (
+        make(*ends, None).margin_report(ROWS, g) for make in (pair.bounds(), pair.bounds("cuda")))
+    np.testing.assert_allclose(margin2, margin, rtol=1e-9, atol=1e-11)
+    np.testing.assert_allclose(smear2, smear, rtol=1e-9, atol=1e-11)
+    np.testing.assert_array_equal(pair.bounds("cuda")(*ends, None).state, pair.bounds()(*ends, None).state)
+
+
 @pytest.mark.parametrize("kind", ["near", "far"])
 def test_the_rounding_of_a_pass_is_that_of_the_pass_on_magnitudes(kind):
     """The vectors of _Magnitudes against M |x| + mb of crown_bounds._backward

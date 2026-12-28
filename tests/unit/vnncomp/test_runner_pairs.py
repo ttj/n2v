@@ -107,6 +107,32 @@ def test_an_error_in_the_splits_leaves_the_other_stages(tmp_path, monkeypatch):
     assert out["result"] == R.RESULT_UNSAT
 
 
+@pytest.mark.parametrize("memory", [True, False], ids=["memory", "no memory"])
+def test_a_card_gets_the_splits_and_the_processor_when_it_fails(tmp_path, monkeypatch, memory):
+    devices, waves = [], []
+
+    class Pair:
+        def __init__(self, pair):
+            self.pair = pair
+
+        def __getattr__(self, name):
+            return getattr(self.pair, name)
+
+        def bounds(self, device):
+            devices.append(device)
+            if device == "cuda" and not memory:
+                raise RuntimeError("no memory")
+            return self.pair.bounds()
+    split = R.verify_refine_input_crown
+    monkeypatch.setattr(R, "coupled_chain", lambda *a, **k: Pair(coupled_chain(*a, **k)))
+    monkeypatch.setattr(R, "verify_refine_input_crown", lambda *a, **k: (waves.append(k["wave"]), split(*a, **k))[1])
+    monkeypatch.setattr(R, "_card_for_the_search", lambda: "cuda")
+    out = R.verify_relational_instance(*_instance(tmp_path, _FAR.format(0.03), shift=0.02), "any")
+    assert out["result"] == R.RESULT_UNSAT and out["stages"][-1]["method"] == "input splits"
+    assert devices == (["cuda"] if memory else ["cuda", "cpu"])
+    assert waves[0] == (R._PAIR_WAVE_ON_A_CARD if memory else R._PAIR_WAVE)
+
+
 @pytest.mark.parametrize("coupling", [
     "(<= (+ X_f[0,0] X_f[0,1]) X_g[0,0]) (== X_f[0,1] X_g[0,1])",        # no order of two inputs
     "(<= X_f[0,0] X_g[0,0]) (== X_f[0,1] X_g[0,1])"])

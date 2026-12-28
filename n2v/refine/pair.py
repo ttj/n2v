@@ -58,12 +58,12 @@ class CoupledChain:
         """The joint input that belongs to z."""
         return np.asarray(z, dtype=np.float64).reshape(-1)[self.source]
 
-    def bounds(self):
+    def bounds(self, device="cpu"):
         """The `bounds` of verify_refine_input_crown for two networks, or None
-        for another number of them."""
+        for another number of them. `device` does the work."""
         if len(self.members) != 2:
             return None
-        f, g = (prepare_layers(extract_layers(member)) for member in self.members)
+        f, g = (prepare_layers(extract_layers(member), device) for member in self.members)
         return lambda lb, ub, state: PairBatch(f, g, lb, ub, state)
 
 
@@ -275,8 +275,9 @@ def _slack(size: torch.Tensor, ops: int) -> torch.Tensor:
     return _SAFETY * _gamma(ops) * size
 
 
-# The number of rows that are bounded at once. Their matrices fit in the cache.
-_ROWS = 2048
+# The number of rows that are bounded at once. On a processor their matrices fit
+# in the cache.
+_ROWS, _ROWS_ON_A_CARD = 2048, 2**17
 
 
 class _OfRows:
@@ -303,7 +304,7 @@ class PairBatch(CrownBatch):
     are open there get new bounds.
 
     Args:
-        f: The first network, from prepare_layers.
+        f: The first network, from prepare_layers. Its device does the work.
         g: The second network, from prepare_layers.
         lb: The lower ends of the boxes, (B, n).
         ub: The upper ends of the boxes, (B, n).
@@ -316,7 +317,8 @@ class PairBatch(CrownBatch):
 
     def __init__(self, f: list, g: list, lb: np.ndarray, ub: np.ndarray, state: Optional[np.ndarray] = None):
         self.f, self.g = f, g
-        self.lb, self.ub = (torch.as_tensor(end, dtype=torch.float64) for end in (lb, ub))
+        device = next(entry[0].device for entry in f if entry is not None)
+        self.lb, self.ub = (torch.as_tensor(end, dtype=torch.float64, device=device) for end in (lb, ub))
         relus = [idx for idx, entry in enumerate(f) if entry is None]
         self.size = _Magnitudes(f, g, self.lb, self.ub)
         parts = [[net[idx - 1][0].shape[0] for idx in relus] for net in (f, g)]
@@ -324,7 +326,7 @@ class PairBatch(CrownBatch):
         if state is None:
             state = np.zeros((len(self.lb), total), dtype=np.int8)
         known = [part.split(width, dim=1) for part, width in zip(
-            torch.as_tensor(state).split([sum(p) for p in parts], dim=1), parts)]
+            torch.as_tensor(state, device=device).split([sum(p) for p in parts], dim=1), parts)]
         found = [[], []]
         # For each ReLU the share of each input in the range of each open neuron.
         self.shares = {}
@@ -355,18 +357,18 @@ class PairBatch(CrownBatch):
                                                torch.zeros_like(D), D), _slack(self.size.d[idx], self._ops(idx)))
                 self.d_relax[idx] = _difference_relax(*both, change)
             self.size.step(idx, self.f_relax[idx], self.g_relax[idx], self.d_relax[idx])
-        self.state = torch.cat([*found[0], *found[1]], dim=1).numpy() if relus else state
+        self.state = torch.cat([*found[0], *found[1]], dim=1).cpu().numpy() if relus else state
 
     def _open_bounds(self, is_open: torch.Tensor, backward, slack: torch.Tensor):
         """The bounds of the marked neurons by a backward pass, outward by the
         slack, and the slope of each input in them against their range. 0 for
         the other neurons."""
-        low, high = torch.zeros((2, *is_open.shape), dtype=torch.float64)
-        share = torch.zeros((*is_open.shape, self.lb.shape[1]), dtype=torch.float64)
-        for block in torch.nonzero(is_open).split(_ROWS):
+        low, high = self.lb.new_zeros((2, *is_open.shape))
+        share = self.lb.new_zeros((*is_open.shape, self.lb.shape[1]))
+        for block in torch.nonzero(is_open).split(_ROWS if self.lb.device.type == "cpu" else _ROWS_ON_A_CARD):
             rows, neurons = block.unbind(1)
-            C = torch.zeros((len(rows), 1, is_open.shape[1]), dtype=torch.float64)
-            C[torch.arange(len(rows)), 0, neurons] = 1.0
+            C = self.lb.new_zeros((len(rows), 1, is_open.shape[1]))
+            C[torch.arange(len(rows), device=C.device), 0, neurons] = 1.0
             Al, bl, Au, bu = backward(C, rows)
             lb, ub, e = self.lb[rows], self.ub[rows], slack[rows, neurons]
             low[rows, neurons] = _lower_concretize(Al, bl, lb, ub)[:, 0] - e
