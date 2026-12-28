@@ -1,0 +1,34 @@
+name: Check of the stages
+
+on:
+  push:
+    branches: ["ci/next-check"]
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [next/1-start-and-time-limit, next/2-verify-samples, next/3-operators-and-properties, next/4-smooth-layers-and-backward, next/5-splits-for-layers, next/6-splits-over-graphs, next/7-search-and-runner, next/8-function-calls]
+        select: ["tests/unit", "tests/soundness", "tests --ignore=tests/unit --ignore=tests/soundness"]
+    name: ${{ matrix.ref }} (${{ matrix.select }})
+    env:
+      OMP_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install torch==2.8.0+cpu torchvision==0.23.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev,gnn]"
+          pip install -e third_party/onnx2torch
+      - name: Run the tests
+        run: pytest ${{ matrix.select }} -n auto --dist worksteal
