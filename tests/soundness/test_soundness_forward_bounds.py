@@ -356,6 +356,14 @@ def test_few_symbols_are_coarser_but_sound(tmp_path):
     assert coarse < fine <= _least(net, lb, ub, row[0]) and tight.count < free.count
 
 
+def test_a_box_with_too_many_changes_is_left_alone(tmp_path):
+    net = cb.load_conv_onnx(_net(tmp_path, 4))
+    lb, ub = _box(4, 100, 0.01)
+    search = fb.ForwardSearch(net, most=99)
+    assert not search.prove(lb, ub, [[1.0, 0.0, 0.0]], [-1e6]) and search.parts == 0
+    assert fb.ForwardSearch(net, most=100).prove(lb, ub, [[1.0, 0.0, 0.0]], [-1e6])
+
+
 def test_the_limit_stops_the_search(tmp_path):
     net = cb.load_conv_onnx(_net(tmp_path, 4))
     lb, ub = _box(4, 5, 0.4)

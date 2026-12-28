@@ -74,14 +74,14 @@ class ForwardSearch:
     """Proofs for the outputs y of a network over a box. ``net`` comes from ``load_conv_onnx``.
 
     ``memory`` limits the bytes of all symbols of one value. ReLUs and maxima beyond it go into r, the largest ones
-    last. After ``prove``, ``parts`` is the number of boxes and ``witness`` an input that seems to be a counterexample.
+    last. A box in which more than ``most`` inputs change is left alone. After ``prove``, ``parts`` is the number of boxes and ``witness`` an input that seems to be a counterexample.
     """
 
-    def __init__(self, net: ConvNet, device="cpu", log=None, memory=None):
+    def __init__(self, net: ConvNet, device="cpu", log=None, memory=None, most=2000):
         self.net, self.log = net.to(device, torch.float64), log or (lambda *_: None)
         if memory is None:
             memory = 0.55 * torch.cuda.mem_get_info(device)[0] if torch.device(device).type == "cuda" else 2 ** 31
-        self.memory, self.end = memory, math.inf
+        self.memory, self.most, self.end = memory, most, math.inf
         self.parts, self.witness, self.count = 0, None, 0
         self.room: Callable[[int, int], int] = lambda entries, used: int(self.memory // (8 * entries)) - used
         self.last_reader = {k: j for j, op in enumerate(self.net.ops) for k in op.inputs}
@@ -303,6 +303,9 @@ class ForwardSearch:
         members = [torch.as_tensor(np.flatnonzero(cases == k), device=net.device) for k in np.unique(cases)]
         lb, ub = (np.array(z, dtype=np.float64).reshape(-1) for z in (lb, ub))
         if not (np.isfinite(lb).all() and np.isfinite(ub).all() and (lb <= ub).all()):
+            return False
+        if np.count_nonzero(ub > lb) > self.most:
+            self.log("too many inputs change")
             return False
         todo = [(lb, ub, list(range(len(members))))]
         with torch.no_grad():
