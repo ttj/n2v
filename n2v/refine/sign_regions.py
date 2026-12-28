@@ -26,7 +26,9 @@ What is proved
 Rounding
     The network stands for its function over the real numbers. Each number comes with a magnitude, a sum of absolute
     values, and is wrong by at most E times it, where E covers more roundings than any number here has behind it.
-    All bounds that count are in 64 bits and pay for that.
+    All bounds that count are in 64 bits and pay for that. A product that is too small for a float would have the
+    magnitude 0. While the network is read a later weight could make it large again, so `_read` refuses tiny numbers.
+    After that nothing is multiplied by more than _HUGE squared, and _TINY pays for what gets lost.
 """
 
 import time
@@ -44,6 +46,7 @@ _MOST_REGIONS = 25_000
 _MOST_PARTS = 10_000            # of regions and unsafe sets that stay open together
 _TINY = 1e-100                  # more than all numbers lose that are too small for a normal float
 _HUGE = 1e40
+_LEAST = 1e-150                 # smaller magnitudes are refused, so no product of two of them becomes 0
 
 
 class Loop(NamedTuple):
@@ -54,6 +57,11 @@ class Loop(NamedTuple):
     Q: torch.Tensor             # (outputs, m, m), symmetric
     Q_size: torch.Tensor
     E: float                    # the share of its magnitude by which a number may be wrong
+
+
+def _small(*sizes) -> bool:
+    """Whether one of the magnitudes is so small that its products may become 0."""
+    return any(bool(((x > 0) & (x < _LEAST)).any()) for x in sizes)
 
 
 def _read(net: GraphNet) -> Optional[Loop]:
@@ -82,6 +90,9 @@ def _read(net: GraphNet) -> Optional[Loop]:
             if op.b is not None:
                 A[0][:, -1], A[1][:, -1] = op.b, op.b_size
             for part, j in zip(op.maps, op.of):
+                weights = part.weight.abs() if hasattr(part, "weight") else part.M
+                if _small(weights if weights.layout == torch.strided else weights.values()):
+                    return None
                 for total, one, times in zip(A, linear[j], (part.forward, part.size)):
                     total += times(one.T).T
                 if square[j] is not None:
@@ -95,6 +106,8 @@ def _read(net: GraphNet) -> Optional[Loop]:
                 return None
             Q = tuple((x[:, :, None] * y[:, None] + y[:, :, None] * x[:, None]) / 2
                       for x, y in zip(linear[a], linear[b]))
+        if _small(A[1], *(() if Q is None else Q[1:])):
+            return None
         linear.append(A)
         square.append(Q)
     out = [zero(net.outputs, m, m) if square[-1] is None else square[-1][i].clone() for i in range(2)]
@@ -112,7 +125,7 @@ def _ball(Q, size, n: int, E: float) -> Optional[torch.Tensor]:
     inside[:n, :n] = 0.0
     inside[-1, -1] = 0.0
     P, rho = -Q[:n, :n], float(Q[-1, -1] + 2 * E * size[-1, -1])
-    if bool(inside.any()) or not rho > 0:
+    if bool(inside.any()) or not rho > _TINY:
         return None
     root, failed = torch.linalg.cholesky_ex(P)
     if int(failed):
@@ -278,7 +291,7 @@ def prove_by_signs(net: GraphNet, lb, ub, specs: Sequence[LinearSpec], seconds: 
     end = time.monotonic() + seconds
     sets = [np.unique(np.column_stack([spec.G, np.reshape(spec.g, -1)]), axis=0) for spec in specs]
     common = [row for row in sets[0] if all((rows == row).all(1).any() for rows in sets)] if sets else []
-    loop = _read(net) if common else None
+    loop = _read(net) if common and not _small(*(torch.as_tensor(rows).abs() for rows in sets)) else None
     if loop is None:
         return None
     n, E = net.inputs, loop.E

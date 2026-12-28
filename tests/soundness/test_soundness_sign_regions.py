@@ -4,6 +4,8 @@ The networks are small closed loops: a state x, a controller with ReLUs, the nex
 both. Every region, every bound and every answer is compared with values that the network really takes: at random
 points of the ellipsoid, and at points that gradient ascent pushes toward the bound.
 """
+from fractions import Fraction
+
 import numpy as np
 import pytest
 import torch
@@ -279,3 +281,41 @@ def test_questions_of_another_form(closed_loop, tmp_path):
 def test_the_time_is_a_limit(closed_loop):
     box = np.full(N, 9.0)
     assert sr.prove_by_signs(closed_loop(1)[0], -box, box, unsafe(1.5, (1, 9.0)), 0.0) is False
+
+
+def times(net, x, *numbers):
+    for number in numbers:
+        x = net("Mul", x, net.constant([number]))
+    return x
+
+
+# x is at most 2^reach. The square of x times the first numbers, times the others, is about (x / 2^reach)^2.
+@pytest.mark.parametrize("reach,first,then,answer", [
+    (120, [2.0 ** -120] * 5, [2.0 ** 120] * 8, None),                              # the square is 2^-1200, 0 in float64
+    (57, [2.0 ** -120] * 4 + [1.2145 * 2.0 ** -57], [2.0 ** 120] * 8, None),        # 1.475 times the least float64
+    (20, [2.0 ** -40], [2.0 ** 40], True)])
+def test_a_square_that_float64_cannot_hold(tmp_path, reach, first, then, answer):
+    """The unsafe set is V(x) <= 1 and y >= t, with V(x) = (x / 2^reach)^2 and t just below or above the largest y."""
+    net = Net(np.random.default_rng(0), 1)
+    small, level = times(net, "x", *first), times(net, "x", 2.0 ** -reach)
+    y = times(net, net("Mul", small, small), *then)
+    graph = lower_graph(load_onnx(net.save(tmp_path / "tiny.onnx", net("Concat", net("Mul", level, level), y, axis=1),
+                                           2)).eval(), (1, 1)).eval()
+    top = Fraction(2) ** (2 * reach)
+    for number in first * 2 + then:
+        top *= Fraction(float(np.float32(number)))
+    assert 0.5 < top < 2
+
+    def ask(t):
+        sets = [LinearSpec(np.array([[1.0, 0.0], [0.0, -1.0]]), np.array([1.0, -t]))]
+        return sr.prove_by_signs(graph, [-2.0 ** (reach + 1)], [2.0 ** (reach + 1)], sets, 5.0)
+    assert ask(float(top) * 0.999) in (False, None)
+    assert ask(float(top) * 1.01) is answer
+
+
+def test_a_tiny_factor_of_the_property_is_refused(closed_loop):
+    (net, _), box = closed_loop(1), np.full(N, 9.0)
+    good, = unsafe(1.5, (2, 1e3))
+    bad = LinearSpec(np.vstack([good.G, 1e-200 * good.G[-1:]]), np.append(good.g, 0.0))
+    assert sr.prove_by_signs(net, -box, box, [good], 5.0) is True
+    assert sr.prove_by_signs(net, -box, box, [bad], 5.0) is None
