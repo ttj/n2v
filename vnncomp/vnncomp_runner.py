@@ -84,7 +84,7 @@ from n2v.refine import LinearSpec, Status, verify_refine_input_crown, verify_ref
 from n2v.nn.relational import coupling_holds  # noqa: E402
 from n2v.refine.chain import linear_relu_chain  # noqa: E402
 from n2v.refine.formula import TooManySets, lower_rows, unsafe_sets  # noqa: E402
-from n2v.refine.graph import agrees, lower_graph  # noqa: E402
+from n2v.refine.graph import GraphNet, _Unsupported, agrees, lower_graph, with_errors_of_a_run  # noqa: E402
 from n2v.refine.graph_split import Region, verify_regions  # noqa: E402
 from n2v.refine.pair import box_of_equal_inputs, coupled_chain  # noqa: E402
 from n2v.refine.sign_regions import prove_by_signs  # noqa: E402
@@ -518,6 +518,7 @@ _GRAPH_SPARSER = 2
 _GRAPH_ENTRIES = 2**27
 # Seconds for the splits of a property with products. The proofs that are known take less than one.
 _FORMULA_SECONDS = 10.0
+_NOT_IN_32_BITS = "no proof for this kind of question covers a run in 32 bits"
 # The share of the time left for the proofs over the signs of all ReLUs.
 _SIGNS_SHARE = 0.4
 # From this number of regions on, the splits come before the search, and the
@@ -858,11 +859,13 @@ def _few_inputs_of_convolutions(onnx_path, pairs):
         np.count_nonzero(np.ravel(pair["ub"]) > np.ravel(pair["lb"])) <= _FORWARD_INPUTS for pair in pairs)
 
 
-def _graph_of(model, raw_dims, pairs, input_type, chain):
+def _graph_of(model, raw_dims, pairs, input_type, chain, runs_in_32_bits=False):
     """The operations of the network for splits over its graph, and the share
     of the time left they get, or None when such splits would not pay: many
     inputs change in a region, a part has no bounds, the maps are large, or
-    the splits of a chain do the same."""
+    the splits of a chain do the same. With `runs_in_32_bits` the bounds also
+    hold for a run of the network in 32 bits; an operation whose error in such
+    a run is not known raises `_Unsupported`."""
     boxes = [_proof_box(pair["lb"], pair["ub"], input_type) for pair in pairs]
     changing = max((int(np.count_nonzero(np.ravel(high) > np.ravel(low))) for low, high in boxes), default=0)
     share = next((share for most, share in _GRAPH_SHARE if changing <= most), None)
@@ -886,6 +889,8 @@ def _graph_of(model, raw_dims, pairs, input_type, chain):
         if not (np.isfinite(low).all() and np.isfinite(high).all() and agrees(net, model, dims, low, high)):
             logger.warning("no splits over the graph: its values differ from those of the network")
             return None
+    if runs_in_32_bits:             # merged operations have no error of their own
+        return GraphNet(with_errors_of_a_run((net.plain[0] if net.plain else net).ops)).eval(), _ALL_OF_THE_TIME
     return net, share
 
 
@@ -949,7 +954,13 @@ def _split_phases(chain, lb, ub, groups, seconds):
 
 
 @_restores_global_config
-def verify_instance(onnx_path, vnnlib_path, category, workers=None):
+def verify_instance(onnx_path, vnnlib_path, category, workers=None, runs_in_32_bits=False):
+    """Decide one question: "sat" with a counterexample, "unsat" with a proof, or "unknown".
+
+    A proof is about the network in exact numbers. With ``runs_in_32_bits`` it also covers every run of the
+    network in 32 bits, with the sums in any order. Only the splits over the graph count these errors, so no
+    other method may prove anything then, and fewer questions get an answer. The search stays the same.
+    """
     t0 = time.time()
     stages = []
     prop = load_vnnlib(vnnlib_path)
@@ -987,6 +998,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     # ViTCrown): reconstruct ViT_BN from the ONNX initializers, lower to the CROWN
     # op DAG, and prove robustness with backward linear bounds + refinement + α.
     if category and "vit" in category.lower():
+        if runs_in_32_bits:
+            return _answer(RESULT_UNKNOWN, t0, stages, reason=_NOT_IN_32_BITS)
         return verify_vit_instance(onnx_path, prop, get_input_shape(onnx_path),
                                    category, t0, vnnlib_path, workers=workers)
 
@@ -1008,7 +1021,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     # Forward passes take seconds where few inputs change. The search, and even
     # loading the network for the other methods, can take longer.
     forward = dict(get_config(category, onnx_path, vnnlib_path)["reach_methods"]).get("forward")
-    if prop.get("format") != "nonlinear" and forward is not None:
+    if prop.get("format") != "nonlinear" and forward is not None and not runs_in_32_bits:
         answer = forward_stage(dict(enumerate(prop["pairs"])), _onnx_input(onnx_path)[1], forward, 0.6)
         if answer is not None:
             return answer
@@ -1022,7 +1035,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     if prop.get("format") == "nonlinear":
         return verify_nonlinear_instance(model, onnx_path, prop, input_shape,
                                          input_type, category, vnnlib_path, t0,
-                                         workers=workers)
+                                         workers=workers, runs_in_32_bits=runs_in_32_bits)
 
     # Normalized (region, prop) pairs: a counterexample exists iff SOME
     # pair has an input in its region whose output satisfies that pair's
@@ -1031,6 +1044,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     pairs = prop["pairs"]
 
     cfg = get_config(category, onnx_path, vnnlib_path)
+    if runs_in_32_bits:
+        cfg = {**cfg, "reach_methods": []}
     n_rand = cfg.get("n_rand", 100)
     falsify_method = cfg.get("falsify_method", "random+pgd")
     # Per-method falsify budgets from config (e.g. {'n_iters': 20000} for square,
@@ -1056,7 +1071,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     # Splits over the graph of operations. A region that is proved needs no
     # other stage.
     open_pairs = dict(enumerate(pairs))
-    chain = linear_relu_chain(model, [max(d, 1) for d in raw_dims]) if pairs else None
+    chain = linear_relu_chain(model, [max(d, 1) for d in raw_dims]) if pairs and not runs_in_32_bits else None
 
     graphs = []
 
@@ -1066,7 +1081,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
         try:
             if not graphs:
                 graphs.append(None)
-                graphs[0] = _graph_of(model, raw_dims, list(open_pairs.values()), input_type, chain)
+                graphs[0] = _graph_of(model, raw_dims, list(open_pairs.values()), input_type, chain, runs_in_32_bits)
             if graphs[0] is None:
                 return None
             net, share = graphs[0]
@@ -1080,13 +1095,17 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
                     return _answer(RESULT_SAT, t0, stages, format_counterexample(*checked, vnnlib_path))
             for index in proved:
                 del open_pairs[index]
+        except _Unsupported as e:
+            stages.append(_stage(name, "unsupported", began, str(e)))
+            return None
         except Exception as e:  # noqa: BLE001
             graphs[0] = None
             logger.warning("error in the %s: %s", name, e)
             stages.append(_stage(name, "error", began, f"{type(e).__name__}: {e}"))
             return None
         if not open_pairs:
-            stages.append(_stage(name, "UNSAT", began, f"every region proved ({len(pairs)}), {boxes} parts"))
+            stages.append(_stage(name, "UNSAT", began, f"every region proved ({len(pairs)}), {boxes} parts"
+                                 + (", also for a run in 32 bits" if runs_in_32_bits else "")))
             return _answer(RESULT_UNSAT, t0, stages)
         stages.append(_stage(name, "UNKNOWN", began,
                              f"{len(open_pairs)} of {len(pairs)} regions not proved, {boxes} parts"))
@@ -1166,7 +1185,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     # A question that a few parts decide needs neither the long searches nor the engine.
     if open_pairs and not many and (answer := graph_stage(("easy",))) is not None:
         return answer
-    if open_pairs and not many and graphs[0] is not None and (answer := signs_stage()) is not None:
+    if (open_pairs and not many and graphs[0] is not None and not runs_in_32_bits
+            and (answer := signs_stage()) is not None):
         return answer
     if open_pairs and card is not None:
         methods = cfg["reach_methods"]
@@ -1260,7 +1280,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     # many cases, and all of them are calculated.
     began = time.time()
     try:
-        whole = _whole_cases(model, onnx_path, raw_dims, input_type, prop, list(open_pairs.values()))
+        whole = None if runs_in_32_bits else _whole_cases(
+            model, onnx_path, raw_dims, input_type, prop, list(open_pairs.values()))
     except Exception as e:  # noqa: BLE001
         logger.warning("error in the whole-number cases: %s", e)
         whole = None
@@ -1274,7 +1295,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
 
     # Splits over the graph bound all of a large image in every part. With few
     # changing inputs most ReLUs have one sign, and one pass can use that.
-    if open_pairs and not many and forward is None and _few_inputs_of_convolutions(onnx_path, open_pairs.values()):
+    if (open_pairs and not many and forward is None and not runs_in_32_bits
+            and _few_inputs_of_convolutions(onnx_path, open_pairs.values())):
         answer = forward_stage(open_pairs, input_type, {}, _FORWARD_SHARE)
         if answer is not None:
             return answer
@@ -1444,7 +1466,7 @@ def _split_formula(model, forward, prop, raw_dims, input_type, seconds):
 
 
 def verify_nonlinear_instance(model, onnx_path, prop, input_shape, input_type,
-                              category, vnnlib_path, t0, workers=None):
+                              category, vnnlib_path, t0, workers=None, runs_in_32_bits=False):
     """Verify a ``format='nonlinear'`` single-network instance.
 
     Stage 1 (falsify): sample inputs in the box and test the resolved
@@ -1461,7 +1483,8 @@ def verify_nonlinear_instance(model, onnx_path, prop, input_shape, input_type,
     (:func:`_proof_box`) through the network and
     evaluate the assertion conjunction over the reach set with three-valued
     affine/interval arithmetic -> ``unsat`` when provably violation-free,
-    else ``unknown``.
+    else ``unknown``. The proofs of stage 2 also cover a run in 32 bits, those
+    of stage 3 do not, so ``runs_in_32_bits`` leaves it out.
     """
     from n2v.utils.verify_nonlinear import (
         verify_nonlinear_reach, falsify_nonlinear,
@@ -1537,6 +1560,8 @@ def verify_nonlinear_instance(model, onnx_path, prop, input_shape, input_type,
         return _answer(RESULT_SAT, t0, stages, format_counterexample(checked[0], checked[1], vnnlib_path))
     if outcome == "UNSAT":
         return _answer(RESULT_UNSAT, t0, stages)
+    if runs_in_32_bits:
+        return _answer(RESULT_UNKNOWN, t0, stages)
 
     # Stage 3: sound reachability. Each configured sound method is tried in
     # turn; an op unsupported in one method (NotImplementedError) skips to the
@@ -2011,9 +2036,13 @@ def main():
         at = args.index("--log")
         log_file = args[at + 1]
         del args[at:at + 2]
+    options = {}
+    if "--runs-in-32-bits" in args:
+        args.remove("--runs-in-32-bits")
+        options["runs_in_32_bits"] = True
     if len(args) < 5:
         print("usage: vnncomp_runner.py CATEGORY ONNX VNNLIB RESULTS_FILE TIMEOUT "
-              "[--log FILE]", file=sys.stderr)
+              "[--log FILE] [--runs-in-32-bits]", file=sys.stderr)
         return 2
 
     category, onnx_arg, vnnlib_arg, results_file = args[:4]
@@ -2026,7 +2055,9 @@ def main():
     onnx_arg = onnx_arg.strip()
     if onnx_arg.startswith('"') and onnx_arg.endswith('"'):
         onnx_arg = onnx_arg[1:-1]
-    if onnx_arg.strip().startswith("["):
+    if onnx_arg.strip().startswith("[") and options:
+        result = _answer(RESULT_UNKNOWN, time.time(), [], reason=_NOT_IN_32_BITS)
+    elif onnx_arg.strip().startswith("["):
         result = _decided_in_time(
             lambda: verify_relational_instance(onnx_arg, vnnlib_arg, category),
             timeout, "relational verification")
@@ -2035,7 +2066,7 @@ def main():
         vnnlib_path, vnnlib_tmp = _maybe_decompress(vnnlib_arg)
         try:
             result = _decided_in_time(
-                lambda: verify_instance(onnx_path, vnnlib_path, category),
+                lambda: verify_instance(onnx_path, vnnlib_path, category, **options),
                 timeout, "verification")
         finally:
             if onnx_tmp and os.path.exists(onnx_path):
