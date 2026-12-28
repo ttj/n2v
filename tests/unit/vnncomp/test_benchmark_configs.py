@@ -181,7 +181,7 @@ class TestGetConfig:
             # whose only sound reach option was dropped). The runner's Stage-2
             # loop simply skips an empty list -> unknown.
             for method, kwargs in cfg['reach_methods']:
-                assert method in ('exact', 'approx', 'split'), \
+                assert method in ('exact', 'approx', 'split', 'forward'), \
                     f"{category} has invalid method: {method}"
                 assert isinstance(kwargs, dict)
 
@@ -272,8 +272,8 @@ def test_every_configured_reach_option_is_one_the_relaxation_reads():
     option would change nothing without this check."""
     for name, cfg in _resolved():
         for method, kwargs in cfg['reach_methods']:
-            assert method in ('approx', 'exact', 'split'), (name, method)
-            assert method != 'split' or not kwargs, name
+            assert method in ('approx', 'exact', 'split', 'forward'), (name, method)
+            assert method not in ('split', 'forward') or not kwargs, name
             assert set(kwargs) <= {'relax_factor', 'relax_method'}, name
             if 'relax_method' in kwargs:
                 assert kwargs['relax_method'] in ('area', 'range', 'bound'), \

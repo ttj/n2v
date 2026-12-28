@@ -768,7 +768,8 @@ def _split_graph(net, open_pairs, input_type, seconds):
         return [], {}, 0
     found = verify_regions(net, regions, seconds, trial=_GRAPH_TRIAL)
     return ([index for index, status in zip(numbers, found.status) if status is Status.UNSAT],
-            {index: x for index, status, x in zip(numbers, found.status, found.points) if status is Status.SAT}, found.boxes)
+            {index: x for index, status, x in zip(numbers, found.status, found.points) if status is Status.SAT},
+            found.boxes)
 
 
 def _split_phases(chain, lb, ub, groups, seconds):
@@ -1037,8 +1038,8 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None):
     net = NeuralNetwork(model)
     for method, kwargs in cfg["reach_methods"]:
         began, open_regions = time.time(), 0
-        if method == "split":
-            stages.append(_split_stage(onnx_path, pairs, input_type, kwargs))
+        if method in ("split", "forward"):
+            stages.append(_engine_stage(method, onnx_path, pairs, input_type, kwargs))
             if stages[-1]["outcome"] == "UNSAT":
                 return _answer(RESULT_UNSAT, t0, stages)
             continue
@@ -1299,27 +1300,29 @@ def _open_pairs(prove, pairs, input_type):
     return open_pairs
 
 
-def _split_stage(onnx_path, pairs, input_type, options):
-    """The proof attempt with bounds and splits of the ReLUs, on the network as the file holds it."""
+def _engine_stage(method, onnx_path, pairs, input_type, options):
+    """The proof attempt on the network as the file holds it, on the graphics card if there is one: with bounds and
+    splits of the ReLUs ("split"), or with forward passes for boxes in which few inputs change ("forward")."""
     from n2v.nn.conv_bounds import Search, load_conv_onnx, property_rows
+    from n2v.nn.forward_bounds import ForwardSearch
     began, end = time.time(), time.monotonic() + _share_of_time(0.97)      # so that the stage can still report
     try:
-        search = _on_a_card(Search, load_conv_onnx(onnx_path))
+        search = _on_a_card({"split": Search, "forward": ForwardSearch}[method], load_conv_onnx(onnx_path))
     except NotImplementedError as e:
-        logger.warning("the bounds with splits do not cover this network: %s", e)
-        return _stage("split", "unsupported", began, str(e))
+        logger.warning("the method %s does not cover this network: %s", method, e)
+        return _stage(method, "unsupported", began, str(e))
     for index, pair in enumerate(pairs):
         try:
             proved = search.prove(*_proof_box(pair["lb"], pair["ub"], input_type), *property_rows(pair["prop"]),
                                   **{"seconds": end - time.monotonic(), **options})
         except Exception as e:  # noqa: BLE001
             logger.warning("the proof stopped with an error: %s", e)
-            return _stage("split", "error", began, f"{type(e).__name__}: {e}")
+            return _stage(method, "error", began, f"{type(e).__name__}: {e}")
         if not proved:
-            return _stage("split", "UNKNOWN", began, f"region {index} of {len(pairs)} not proved")
+            return _stage(method, "UNKNOWN", began, f"region {index} of {len(pairs)} not proved")
     if not pairs:
-        return _stage("split", "UNKNOWN", began, "the property has no region")
-    return _stage("split", "UNSAT", began, f"every region proved ({len(pairs)})")
+        return _stage(method, "UNKNOWN", began, "the property has no region")
+    return _stage(method, "UNSAT", began, f"every region proved ({len(pairs)})")
 
 
 def verify_vit_instance(onnx_path, prop, input_shape, category, t0,

@@ -1,5 +1,5 @@
-"""The reach method "split" of the VNN-COMP runner: it hands the network of the file, the proof box and the property
-to ``n2v.nn.conv_bounds``, and says unsat only on a proof of every region."""
+"""The reach methods "split" and "forward" of the VNN-COMP runner: they hand the network of the file, the proof box and
+the property to ``n2v.nn.conv_bounds`` or ``n2v.nn.forward_bounds``, and say unsat only on a proof of every region."""
 import os
 import sys
 
@@ -12,7 +12,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))), "vnncomp"))
 import vnncomp_runner as R  # noqa: E402
 
-from n2v.nn import conv_bounds  # noqa: E402
+from n2v.nn import conv_bounds, forward_bounds  # noqa: E402
+
+ENGINES = {"split": conv_bounds.Search, "forward": forward_bounds.ForwardSearch}
 
 A = np.array([[1.0, -1.0], [0.5, 1.0], [-1.0, 0.25]], dtype=np.float32)
 B = np.array([[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]], dtype=np.float32)
@@ -41,12 +43,14 @@ def _spec(path, unsafe, boxes=((0.1, 0.3),)):
     return str(path)
 
 
-@pytest.fixture
-def split_only(monkeypatch):
-    """No splits of layer chains before the reach method."""
+@pytest.fixture(params=sorted(ENGINES))
+def engine(monkeypatch, request):
+    """The name of the method. No splits of layer chains or over the graph come before it."""
     monkeypatch.setattr(R, "_split_stages", lambda chain: ())
+    monkeypatch.setattr(R, "_graph_of", lambda *a: None)
     monkeypatch.setattr(R, "get_config", lambda *a, **k: {
-        "reach_methods": [("split", {"seconds": 5})], "n_rand": 50, "falsify_method": "random"})
+        "reach_methods": [(request.param, {"seconds": 5})], "n_rand": 50, "falsify_method": "random"})
+    return request.param
 
 
 def _values(boxes=((0.1, 0.3),), n=201):
@@ -56,15 +60,15 @@ def _values(boxes=((0.1, 0.3),), n=201):
 
 
 @pytest.mark.parametrize("shift,result", [(0.01, "unsat"), (-0.01, "sat")])
-def test_the_answer_follows_the_largest_output(tmp_path, split_only, shift, result):
+def test_the_answer_follows_the_largest_output(tmp_path, engine, shift, result):
     top = _values()[:, 0].max() + shift
     answer = R.verify_instance(_net(tmp_path / "n.onnx"), _spec(tmp_path / "s.vnnlib", [f"(>= Y_0 {top})"]), "any",
                                workers=1)
     assert answer["result"] == result
-    assert [s["method"] for s in answer["stages"]] == ["falsify", "split"][:2 if result == "unsat" else 1]
+    assert [s["method"] for s in answer["stages"]] == ["falsify", engine][:2 if result == "unsat" else 1]
 
 
-def test_an_and_of_two_outputs(tmp_path, split_only):
+def test_an_and_of_two_outputs(tmp_path, engine):
     """Each output reaches its threshold somewhere, but never both at once."""
     y = _values()
     t = (y[:, 0].min() + y[:, 0].max()) / 2
@@ -75,7 +79,7 @@ def test_an_and_of_two_outputs(tmp_path, split_only):
     assert answer["result"] == R.RESULT_UNSAT
 
 
-def test_every_region_has_to_be_proved(tmp_path, split_only, monkeypatch):
+def test_every_region_has_to_be_proved(tmp_path, engine, monkeypatch):
     """Two boxes. The engine says yes to the first and no to the second."""
     boxes = ((0.1, 0.2), (0.3, 0.4))
     spec, calls = _spec(tmp_path / "s.vnnlib", [f"(>= Y_0 {_values(boxes)[:, 0].max() + 1})"], boxes), []
@@ -85,31 +89,32 @@ def test_every_region_has_to_be_proved(tmp_path, split_only, monkeypatch):
         return len(calls) % 2 == 1
     net = _net(tmp_path / "n.onnx")
     assert R.verify_instance(net, spec, "any", workers=1)["result"] == R.RESULT_UNSAT
-    monkeypatch.setattr(conv_bounds.Search, "prove", prove)
+    monkeypatch.setattr(ENGINES[engine], "prove", prove)
     answer = R.verify_instance(net, spec, "any", workers=1)
     assert answer["result"] == R.RESULT_UNKNOWN and len(calls) == 2
     # the ends of the box are the 32-bit numbers that the checker reads
     assert calls[0][0].ravel().tolist() == [float(np.float32(0.1))] * 2
 
 
-def test_an_error_or_an_unknown_layer_is_no_proof(tmp_path, split_only, monkeypatch):
+def test_an_error_or_an_unknown_layer_is_no_proof(tmp_path, engine, monkeypatch):
     spec = _spec(tmp_path / "s.vnnlib", ["(>= Y_0 100.0)"])
     answer = R.verify_instance(_net(tmp_path / "t.onnx", "Tanh"), spec, "any", workers=1)
     assert answer["result"] == R.RESULT_UNKNOWN and answer["stages"][-1]["outcome"] == "unsupported"
 
     def fail(self, *args, **more):
         raise RuntimeError("no memory")
-    monkeypatch.setattr(conv_bounds.Search, "prove", fail)
+    monkeypatch.setattr(ENGINES[engine], "prove", fail)
     answer = R.verify_instance(_net(tmp_path / "n.onnx"), spec, "any", workers=1)
     assert answer["result"] == R.RESULT_UNKNOWN and answer["stages"][-1]["outcome"] == "error"
 
 
-@pytest.mark.parametrize("category", ["cifar100_2024", "tinyimagenet_2024"])
-def test_the_categories_use_it(category):
-    assert ("split", {}) in R.get_config(category, "x.onnx", "y.vnnlib")["reach_methods"]
+@pytest.mark.parametrize("category,method", [
+    ("cifar100_2024", "split"), ("tinyimagenet_2024", "split"), ("vggnet16_2022", "forward")])
+def test_the_categories_use_it(category, method):
+    assert (method, {}) in R.get_config(category, "x.onnx", "y.vnnlib")["reach_methods"]
 
 
-def test_the_time_left_limits_the_search(tmp_path, split_only, monkeypatch):
+def test_the_time_left_limits_the_search(tmp_path, engine, monkeypatch):
     """The search ends before the alarm of the runner, also in the second of two regions."""
     seen = []
 
@@ -117,8 +122,8 @@ def test_the_time_left_limits_the_search(tmp_path, split_only, monkeypatch):
         seen.append(seconds)
         return True
     monkeypatch.setattr(R, "get_config", lambda *a, **k: {
-        "reach_methods": [("split", {})], "n_rand": 50, "falsify_method": "random"})
-    monkeypatch.setattr(conv_bounds.Search, "prove", prove)
+        "reach_methods": [(engine, {})], "n_rand": 50, "falsify_method": "random"})
+    monkeypatch.setattr(ENGINES[engine], "prove", prove)
     spec = _spec(tmp_path / "s.vnnlib", ["(>= Y_0 100)"], boxes=((0.1, 0.3), (0.5, 0.6)))
     R._arm_timeout(40)
     try:

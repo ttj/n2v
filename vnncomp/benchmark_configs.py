@@ -14,7 +14,7 @@ only run exact-star despite seemingly intending approx->exact).
 
 Each config has:
     reach_methods: Ordered list of (method, kwargs) tuples.
-        method is one of: 'exact', 'approx', 'split'
+        method is one of: 'exact', 'approx', 'split', 'forward'
         kwargs are passed to net.reach() — e.g. relax_factor, relax_method
     n_rand: Number of random falsification samples.
     falsify_method: Falsification method ('random', 'pgd', 'random+pgd').
@@ -323,8 +323,9 @@ BENCHMARK_CONFIGS = {
     },
 
     'vggnet16_2022': {
-        # ZERO-RISK: was probabilistic. 150k-dim ImageNet scale -> falsify-only.
-        'reach_methods': [],
+        # 150,528 inputs, but in most questions only 1 to 100 of them change: forward passes with one
+        # symbol for each of them. Without a graphics card a pass takes minutes.
+        'reach_methods': [('forward', {})],
         'n_rand': 100,
     },
 
