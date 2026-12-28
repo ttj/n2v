@@ -194,6 +194,51 @@ def test_numbers_that_cancel_are_not_trusted(closed_loop):
         assert sr.prove_by_signs(closed_loop(1, big)[0], -box, box, unsafe(rho, (2, top + 0.05)), 5.0) is answer
 
 
+def test_every_rounded_number_comes_with_its_error(closed_loop):
+    """The magnitudes of products keep the terms that cancel, and each output of a ReLU has an error."""
+    small, large = (sr._read(closed_loop(1, big)[0]) for big in (0.0, 1e6))
+    assert torch.allclose(small.Q, large.Q, atol=1e-3)
+    assert large.Q_size[1, :N, :N].diagonal().min() > 1e11 > 1e6 * small.Q_size.max()
+    _, _, search = searched(closed_loop(1)[0], 1.5, 9.0)
+    assert search.split()
+    on = search.T.abs().sum(2)[:, N:-1] > 0
+    assert (search.wrong[:, N:-1][on] >= 2.0 ** -53 * search.T.abs().sum(2)[:, N:-1][on]).all() and on.any()
+
+
+def test_the_functions_pay_for_the_errors_of_the_relus(closed_loop):
+    """z = T (u, 1) + e with errors e that are as large as allowed, here far larger than those of rounding."""
+    loop, _, search = searched(closed_loop(1)[0], 1.5, 9.0)
+    assert search.split()
+    search.wrong[:, N:-1] += 0.01
+    H = search.outputs(loop.Q, loop.Q_size)
+    rng = torch.Generator().manual_seed(0)
+    u = torch.randn(500, N, dtype=F64, generator=rng)
+    w = torch.cat([u / u.norm(dim=1, keepdim=True), torch.ones(500, 1)], 1)
+    sign = torch.randint(2, (len(H), 500, loop.Q.shape[1]), generator=rng) * 2.0 - 1.0
+    z = torch.einsum("bin,pn->bpi", search.T, w) + sign * search.wrong[:, None]
+    assert (torch.einsum("pn,bknm,pm->bkp", w, H, w) >= torch.einsum("bpi,kij,bpj->bkp", z, loop.Q, z)).all()
+
+
+def test_a_bad_factor_of_the_ellipsoid_is_refused(monkeypatch):
+    """x' P x <= 1 holds a point with |x| = 3.1, and the factor 0.9 I would say |x| <= 1.12."""
+    Q = torch.tensor([[-1.0, 0.9, 0.0], [0.9, -1.0, 0.0], [0.0, 0.0, 1.0]], dtype=F64)
+    L = sr._ball(Q, Q.abs(), 2, 1e-12)
+    assert (torch.linalg.solve(L, torch.tensor([1.0, 1.0], dtype=F64) * 5 ** 0.5).norm() - 1).abs() < 1e-3
+    assert sr._ball(Q, 1e13 * Q.abs(), 2, 1e-12) is None
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", lambda P: (0.9 * torch.eye(2, dtype=F64), torch.tensor(0)))
+    assert sr._ball(Q, Q.abs(), 2, 1e-12) is None
+
+
+def test_halving_without_an_end_is_no_proof(closed_loop, monkeypatch):
+    """One half is always empty and the other one stays open, so the number of parts does not grow."""
+    _, _, search = searched(closed_loop(1)[0], 1.5, 9.0)
+    never = torch.tensor([[0.0] * N + [-1.0]], dtype=F64)
+    calls = []
+    monkeypatch.setattr(search, "_quadratic", lambda C, H, steps: (calls.append(1), (torch.ones(1), never))[1])
+    assert search.negative(search.C, torch.eye(N + 1, dtype=F64)[None]) is False
+    assert len(calls) == 35
+
+
 def test_questions_of_another_form(closed_loop, tmp_path):
     (net, _), box, sets = closed_loop(1), np.full(N, 9.0), unsafe(1.5, (1, 9.0), (2, 9.0))
     assert sr.prove_by_signs(net, -box, box, sets, 20.0) is True
