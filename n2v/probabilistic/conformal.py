@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
-from scipy.stats import beta
 
 
 @dataclass
@@ -56,6 +55,7 @@ def compute_confidence(m: int, ell: int, epsilon: float) -> float:
         >>> compute_confidence(m=8000, ell=7999, epsilon=0.001)
         0.9970...
     """
+    from scipy.stats import beta  # here, because it takes long to load
     return 1 - beta.cdf(1 - epsilon, ell, m + 1 - ell)
 
 
