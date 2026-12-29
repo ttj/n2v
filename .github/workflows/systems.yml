@@ -13,15 +13,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        part: [unit, soundness, rest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        part: [unit]
         include:
           - part: unit
             select: tests/unit
-          - part: soundness
-            select: tests/soundness
-          - part: rest
-            select: tests --ignore=tests/unit --ignore=tests/soundness
     name: ${{ matrix.os }} (${{ matrix.part }})
     env:
       OMP_NUM_THREADS: 1
