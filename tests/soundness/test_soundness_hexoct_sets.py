@@ -304,6 +304,8 @@ def _in_child(fn, limit):
     """``fn()`` computed in a forked child process. ``TimeoutError`` when it
     gives no answer within ``limit`` seconds (the child is killed); a
     ``RuntimeError`` naming the child's exception when it raised."""
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return fn()               # Windows: no limit
     ctx = multiprocessing.get_context("fork")
     answers = ctx.Queue()
 

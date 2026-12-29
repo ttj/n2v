@@ -101,8 +101,9 @@ The sound set types support: `from_bounds()`, `affine_map()`, `bounds()`, `estim
 |--------|-------------|
 | `random` | Uniform sampling from input bounds |
 | `pgd` | Projected Gradient Descent with multiple restarts |
-| `random+pgd` | Random first, PGD if no counterexample found |
 | `apgd` | PGD with a step that halves on a plateau |
+| `random+apgd` | The default: random first, `apgd` if no counterexample found |
+| `random+pgd` | Random first, PGD if no counterexample found |
 | `square` | Gradient-free random search over blocks of coordinates |
 | `strong` | Random, then `apgd`, then `square` |
 
@@ -110,7 +111,7 @@ The sound set types support: `from_bounds()`, `affine_map()`, `bounds()`, `estim
 
 | Feature | Description |
 |---------|-------------|
-| Direct HiGHS API (highspy) | Batch LP solving via `solve_lp_batch()`; builds HiGHS model once for all objectives. Install: `pip install n2v[highs]` |
+| Direct HiGHS API (highspy) | Batch LP solving via `solve_lp_batch()`; builds HiGHS model once for all objectives. Install: `pip install -e ".[highs]"` |
 | HiGHS | Default solver (`'highs'`), called through scipy and highspy |
 | Dimension-level batching | `bounds()` batches all min/max LPs into a single `solve_lp_batch()` call |
 | Cone LPs | Each star query is solved over the predicate variables it depends on, with the same bounds; see `docs/overview/cone-linear-programs.md` |
