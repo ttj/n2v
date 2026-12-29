@@ -15,7 +15,6 @@ jobs:
       matrix:
         include:
           - {os: windows-latest, part: soundness, select: "tests/soundness -n auto --dist worksteal"}
-          - {os: windows-latest, part: processes, select: "tests/soundness/test_soundness_volume.py tests/soundness/test_soundness_parallel.py tests/soundness/test_soundness_scenario_verify.py tests/soundness/test_soundness_graph_walk.py -n 0"}
     name: ${{ matrix.os }} (${{ matrix.part }})
     env:
       OMP_NUM_THREADS: 1
