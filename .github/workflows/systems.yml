@@ -1,0 +1,47 @@
+name: Other systems
+
+# The same tests as tests.yml on macOS (Apple silicon) and Windows. Only on this branch and by hand.
+on:
+  push:
+    branches: [ci/systems]
+  workflow_dispatch:
+
+jobs:
+  part:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        part: [unit, soundness, rest]
+        include:
+          - part: unit
+            select: tests/unit
+          - part: soundness
+            select: tests/soundness
+          - part: rest
+            select: tests --ignore=tests/unit --ignore=tests/soundness
+    name: ${{ matrix.os }} (${{ matrix.part }})
+    env:
+      OMP_NUM_THREADS: 1
+      PYTHONUTF8: 1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.8.0 torchvision==0.23.0
+          python -m pip install -e ".[dev,gnn]"
+          python -m pip install -e third_party/onnx2torch
+      - name: Run the tests of this part
+        run: python -m pytest ${{ matrix.select }} -n auto --dist worksteal -q --no-header -p no:cacheprovider -rfE
