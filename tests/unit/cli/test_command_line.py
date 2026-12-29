@@ -136,7 +136,7 @@ def test_a_system_without_fork(monkeypatch, capfd, command):
         vnnlib_cli.main(command)
     printed = capfd.readouterr()
     assert stopped.value.code == 2 and printed.out == ""
-    assert "needs Linux or macOS" in printed.err and "n2v.verify" in printed.err
+    assert "needs Linux" in printed.err and "n2v.verify" in printed.err
 
 
 def _alive(pid):

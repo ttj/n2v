@@ -278,7 +278,7 @@ def main(argv=None) -> int:
             print(line)
         return 0
     if args.command in ("verify", "batch") and "fork" not in multiprocessing.get_all_start_methods():
-        parser.error(f"n2v {args.command} needs Linux or macOS. On Windows, call n2v.verify from Python.")
+        parser.error(f"n2v {args.command} needs Linux. Call n2v.verify from Python instead.")
     if args.command == "verify":
         if args.serialise_assignments == "":
             parser.error("--serialise-assignments needs a folder")
