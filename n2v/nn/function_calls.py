@@ -371,6 +371,9 @@ def calls_as_layers(graph_module: fx.GraphModule, constants: set, shape_values: 
     dtype = next((t.dtype for t in [*graph_module.parameters(), *graph_module.buffers()] if t.is_floating_point()),
                  torch.float64)
     layers, stored = nn.ModuleDict(), []
+    # A graph that went through here before keeps its layers and numbers, so the new ones need names of their own.
+    turn = sum(name.startswith('_call_layers') for name, _ in graph_module.named_children())
+    numbers, home = f'_call_number_{turn}_', f'_call_layers_{turn}' if turn else '_call_layers'
     graph, copies = fx.Graph(), {}
     for node in graph_module.graph.nodes:
         if node.name not in found:
@@ -382,11 +385,11 @@ def calls_as_layers(graph_module: fx.GraphModule, constants: set, shape_values: 
             if isinstance(operand, fx.Node):
                 args.append(copies[operand])
             else:
-                args.append(graph.get_attr(f'_call_number_{len(stored)}'))
+                args.append(graph.get_attr(f'{numbers}{len(stored)}'))
                 stored.append(torch.tensor(operand, dtype=dtype))
         name = f'{len(layers)}_{node.name}'
         layers[name] = module
-        copies[node] = graph.create_node('call_module', f'_call_layers.{name}', tuple(args), {}, name=node.name)
+        copies[node] = graph.create_node('call_module', f'{home}.{name}', tuple(args), {}, name=node.name)
 
     root = nn.Module()
     root.training = graph_module.training
@@ -396,9 +399,9 @@ def calls_as_layers(graph_module: fx.GraphModule, constants: set, shape_values: 
         root.register_parameter(name, value)
     for name, value in graph_module.named_buffers(recurse=False):
         root.register_buffer(name, value)
-    root.add_module('_call_layers', layers.train(graph_module.training))
+    root.add_module(home, layers.train(graph_module.training))
     for index, value in enumerate(stored):
-        root.register_buffer(f'_call_number_{index}', value)
+        root.register_buffer(f'{numbers}{index}', value)
     result = fx.GraphModule(root, graph, type(graph_module).__name__)
     result.meta.update(getattr(graph_module, 'meta', {}))
     return result
