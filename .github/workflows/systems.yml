@@ -9,15 +9,14 @@ on:
 jobs:
   part:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-        part: [rest]
         include:
-          - part: rest
-            select: tests --ignore=tests/unit --ignore=tests/soundness
+          - {os: windows-latest, part: soundness, select: "tests/soundness -v"}
+          - {os: windows-latest, part: unit, select: tests/unit}
+          - {os: macos-latest, part: unit, select: tests/unit}
     name: ${{ matrix.os }} (${{ matrix.part }})
     env:
       OMP_NUM_THREADS: 1
