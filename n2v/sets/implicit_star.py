@@ -84,6 +84,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from n2v._budget import check_time
 from n2v.sets.structured_maps import DiagonalMap, GroupedMap, SelectMap, identity
 from n2v.sets.base import affine_operands, float64_copy, refuse_unordered_bounds
 from n2v.utils.ns_certificate import _U, _add_dir, _gamma, _mul_dir, outward_center_radius
@@ -151,6 +152,7 @@ class _Step:
                  error: Optional[np.ndarray] = None, kept: Optional[np.ndarray] = None,
                  low: Optional[np.ndarray] = None, high: Optional[np.ndarray] = None,
                  sums: Optional[Tuple[np.ndarray, float]] = None):
+        check_time()
         self.number = next(_numbers)
         self.constant = np.asarray(constant, dtype=np.float64).reshape(-1)
         m = self.dim = self.constant.size
@@ -229,6 +231,7 @@ def _go_back(seeds: Sequence[Tuple[_Step, np.ndarray]], visit, lines=None) -> Tu
         for step, g in waiting.values():
             lost += _U * (np.abs(g) @ step.size)
     while waiting:
+        check_time()
         step, g = waiting.pop(max(waiting))
         visited, longest = visited + 1, max(longest, step.dim)
         if step.sums is not None:
