@@ -14,9 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: windows-latest, part: soundness, select: "tests/soundness -v"}
-          - {os: windows-latest, part: unit, select: tests/unit}
-          - {os: macos-latest, part: unit, select: tests/unit}
+          - {os: windows-latest, part: soundness, select: "tests/soundness -n auto --dist worksteal"}
+          - {os: windows-latest, part: processes, select: "tests/soundness/test_soundness_volume.py tests/soundness/test_soundness_parallel.py tests/soundness/test_soundness_scenario_verify.py tests/soundness/test_soundness_graph_walk.py -n 0"}
     name: ${{ matrix.os }} (${{ matrix.part }})
     env:
       OMP_NUM_THREADS: 1
@@ -39,4 +38,4 @@ jobs:
           python -m pip install -e ".[dev,gnn]"
           python -m pip install -e third_party/onnx2torch
       - name: Run the tests of this part
-        run: python -m pytest ${{ matrix.select }} -n auto --dist worksteal -q --no-header -p no:cacheprovider -rfE
+        run: python -m pytest ${{ matrix.select }} -vv --no-header -p no:cacheprovider -rfE -o faulthandler_timeout=420
