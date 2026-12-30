@@ -47,7 +47,6 @@ import pytest
 from n2v.nn import crown_reach as cr
 from n2v.nn import vit_crown
 from tests._oracles.rational import dot, frac, matrix, vector, vertices
-from tests.known_bugs import known_bug
 
 
 # --------------------------------------------------------------------------- #
@@ -497,21 +496,6 @@ def _forward_of(name):
     return _built(name)[1]
 
 
-def _through_softmax_only(ops, k):
-    """Does op k depend on the input only through softmax ops? Then its
-    backward pass reaches no input coefficient (registered as new here)."""
-    @functools.cache
-    def reaches(j):
-        op = ops[j]
-        if op["type"] == "input":
-            return True
-        if op["type"] == "softmax":
-            return False
-        srcs = op["in"] if isinstance(op["in"], (list, tuple)) else [op["in"]]
-        return any(reaches(s) for s in srcs)
-    return not reaches(k)
-
-
 def _both_sides(dim):
     return np.vstack([np.eye(dim), -np.eye(dim)])
 
@@ -604,14 +588,12 @@ def test_crown_bounds_hold_every_intermediate_value(name):
     """``crown_bounds`` of every op (a backward pass from ``start_op`` with +I
     for the lower and -I for the upper side) holds every true value of that
     op. Catches an upper pass run with +I, a start op that is ignored, and
-    every relaxation error of the ops before it. Ops that reach the input
-    only through a softmax op are left to the marked case below."""
+    every relaxation error of the ops before it, and an op that reaches the
+    input only through a softmax."""
     case = _case(name)
     cl, cu = cr.forward_ibp(case.ops, case.lb, case.ub)
     mmaps = cr.precompute_maps(case.ops, cl, cu)
     for k in range(1, len(case.ops)):
-        if _through_softmax_only(case.ops, k):
-            continue
         lo, hi = cr.crown_bounds(case.ops, case.lb, case.ub, cl, cu, k, mmaps)
         case.assert_box(k, lo, hi, "crown_bounds")
 
@@ -1097,15 +1079,9 @@ def test_bmatmul_both_modes_mccormick_sound():
         _assert_bmatmul_bounds(case, C)
 
 
-_ROWS = ("bmm_maps addresses the second operand with the row count of the "
-         "first (N = ra), so a bmatmul whose operands have different row counts "
-         "gets McCormick planes on the wrong entries: the backward bound misses "
-         "true products, or bmm_maps raises IndexError for the other orientation")
-
-
 @pytest.mark.parametrize("mode, shape", [
-    pytest.param("abt", (2, 2, 3, 2), marks=known_bug(19, _ROWS), id="abt-more-key-rows"),
-    pytest.param("ab", (2, 3, 3, 2), marks=known_bug(19, _ROWS), id="ab-wide-first-operand"),
+    pytest.param("abt", (2, 2, 3, 2), id="abt-more-key-rows"),
+    pytest.param("ab", (2, 3, 3, 2), id="ab-wide-first-operand"),
 ])
 def test_bmatmul_bounds_hold_when_the_operands_have_different_row_counts(mode, shape):
     """Cross-attention shapes: Q with 2 rows against K with 3 rows ('abt'),
@@ -1115,20 +1091,7 @@ def test_bmatmul_bounds_hold_when_the_operands_have_different_row_counts(mode, s
     _assert_bmatmul_bounds(case, C)
 
 
-# --------------------------------------------------------------------------- #
-#  defects of today's library on legal op lists                                 #
-# --------------------------------------------------------------------------- #
-_SOFTMAX_ONLY = ("backward_crown leaves the coefficient of the input unset when "
-                 "the bounded value reaches the input only through softmax ops, "
-                 "and the concretisation fails with TypeError on None; "
-                 "refine_bounds (the default of crown_margins) reaches it for a "
-                 "softmax op that feeds a bmatmul")
-
-
-@pytest.mark.parametrize("route", [
-    pytest.param("backward_crown", marks=known_bug(19, _SOFTMAX_ONLY, raises=TypeError)),
-    pytest.param("crown_margins", marks=known_bug(19, _SOFTMAX_ONLY, raises=TypeError)),
-])
+@pytest.mark.parametrize("route", ["backward_crown", "crown_margins"])
 def test_a_value_reached_only_through_softmax_is_bounded(route):
     """'backward_crown': the bounds of a softmax op of an affine map of the
     input (both sides). 'crown_margins': a softmax op that feeds a bmatmul

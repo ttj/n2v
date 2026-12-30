@@ -292,11 +292,11 @@ def bmm_maps(op, cl, cu):
             if op["mode"] == "abt":           # Y(i,j) = sum_d A(i,d) B(j,d)
                 i, j = a1, a2; m = j * N + i
                 pl = clA[i, :]; pu = cuA[i, :]; idxA = np.arange(ca) * N + i
-                ql = clB[j, :]; qu = cuB[j, :]; idxB = np.arange(cb) * N + j
+                ql = clB[j, :]; qu = cuB[j, :]; idxB = np.arange(cb) * rb + j
             else:                             # Y(i,e) = sum_n A(i,n) B(n,e)
                 e, i = a1, a2; m = e * N + i
                 pl = clA[i, :]; pu = cuA[i, :]; idxA = np.arange(ca) * N + i
-                ql = clB[:, e]; qu = cuB[:, e]; idxB = e * N + np.arange(rb)
+                ql = clB[:, e]; qu = cuB[:, e]; idxB = e * rb + np.arange(rb)
             PL, PU, mid = mc_corners(pl, pu, ql, qu)
             AL1[m, idxA] = PL["ap1"]; AL2[m, idxA] = PL["ap2"]
             AU1[m, idxA] = PU["ap1"]; AU2[m, idxA] = PU["ap2"]
@@ -521,7 +521,8 @@ def backward_crown(ops, lb, ub, cl, cu, C, alpha=None, mmaps=None, battn=None,
             raise ValueError(f"backward_crown: unknown op {t}")
         if not tensor:
             error = error + _step_error(op, L, cl, cu, k) + rounded_sum_error(np.abs(bL), 0, 4)
-    Lin = Lam[0]
+    # No path reaches the input when a box of constants (a softmax) cuts them all.
+    Lin = Lam[0] if Lam[0] is not None else zeros((S, len(lb)))
     lbnd = _pos(Lin) @ cast(lb) + _neg(Lin) @ cast(ub) + bL
     if not tensor:
         terms = 2 * Lin.shape[1] + 2
