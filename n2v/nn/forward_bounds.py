@@ -77,8 +77,8 @@ class ForwardSearch:
 
     ``memory`` limits the bytes of all symbols of one value. ReLUs and maxima beyond it go into r, the largest ones
     last. A box in which more than ``most`` inputs change is left alone. If inputs that move by no more than about the
-    rounding to 32 bits make it so many, they get no symbol, and their widths go into r. After ``prove``, ``parts`` is the number of
-    boxes and ``witness`` an input that seems to be a counterexample.
+    rounding to 32 bits make it so many, they get no symbol, and their widths go into r. After ``prove``, ``parts`` is
+    the number of boxes and ``witness`` an input that seems to be a counterexample.
     """
 
     def __init__(self, net: ConvNet, device="cpu", log=None, memory=None, most=2000):

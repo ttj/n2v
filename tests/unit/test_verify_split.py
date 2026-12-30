@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 import n2v
 from n2v import HalfSpace, InputRegion, Spec
+from n2v._api import verify as api
 from n2v.refine import decide
 
 
@@ -104,6 +105,33 @@ def test_the_proof_box_holds_the_inputs_of_a_float32_network():
     assert _split(_hat(torch.float32), spec).verdict == "UNKNOWN"
     assert _split(_hat(torch.float32), spec, proof_box="as_written").verdict == "UNSAT"
     assert _split(_hat(torch.float32), spec, counterexample_box="input_type").verdict == "SAT"
+
+
+@pytest.mark.parametrize("method", ["split", "backward", "approx"])
+def test_the_proof_box_can_be_the_one_of_the_input_type(method):
+    """float16(0.3) lies above 0.3, and y = float16(0.3) - x falls. So the exact number 0.3 has a positive output, and
+    every 16-bit input that the comparison in 16 bits accepts has one of at most 0."""
+    rounded = float(np.float16(0.3))
+    net, spec = nn.Linear(1, 1).half(), Spec.from_box([0.3], [0.4], _at_least((rounded - 0.3) / 2))
+    with torch.no_grad():
+        net.weight.fill_(-1.0)
+        net.bias.fill_(rounded)
+    answers = {box: n2v.verify(net.eval(), spec, methods=method, proof_box=box).verdict
+               for box in ("outer", "as_written", "input_type")}
+    assert answers == {"outer": "UNKNOWN", "as_written": "UNKNOWN", "input_type": "UNSAT"}
+
+
+@pytest.mark.parametrize("low, high", [(0.1, 0.1), (0.3, 0.7), (-1e300, 1e300), (0.5, 0.5)])
+def test_the_box_of_the_input_type_is_the_one_that_a_counterexample_may_use(low, high):
+    lb, ub = api._proof_box(np.array([low]), np.array([high]), np.float32, "input_type")
+    if abs(low) > 1e38:
+        assert (lb, ub) == (low, high)          # no 32-bit number is as large, so the end stays
+    else:
+        assert (lb, ub) == (float(np.float32(low)), float(np.float32(high)))
+    assert (lb == ub) == (low == high)
+    outer = api._proof_box(np.array([low]), np.array([high]), np.float32, "outer")
+    assert outer[0] <= lb and ub <= outer[1]
+    assert api._proof_box(np.array([low]), np.array([high]), np.float64, "input_type") == (low, high)
 
 
 def test_a_proof_reads_the_outward_numbers_of_a_region():

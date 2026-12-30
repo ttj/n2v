@@ -18,7 +18,7 @@ from n2v.nncs.results import NNCSReachResult, NNCSVerifyResult, Trajectory
 from n2v.sets import Star
 from n2v.sets.base import ReachableSet
 from n2v.specs.types import in_unsafe_region, unsafe_groups
-from n2v.utils.model_preprocessing import model_number_type
+from n2v.utils.model_preprocessing import model_device, model_number_type
 from n2v.utils.verify_specification import verify_specification
 
 
@@ -145,7 +145,8 @@ class NNCS:
     def _answer(self, given: np.ndarray, dtype: torch.dtype) -> np.ndarray:
         """The control for one input vector of the network, given in the network's own number type."""
         try:
-            out = self.controller.forward(torch.as_tensor(given[None, :], dtype=dtype))
+            x = torch.as_tensor(given[None, :], dtype=dtype, device=model_device(self.controller.model))
+            out = self.controller.forward(x)
         except RuntimeError as error:
             raise ValueError(f"The controller does not take a vector of {_count(given.size, 'entry')} "
                              f"({self._input_words(given.size)}): {error}") from error

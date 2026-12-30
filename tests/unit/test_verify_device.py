@@ -9,6 +9,7 @@ import torch.nn as nn
 
 import n2v
 from n2v.refine.graph import GraphNet
+from tests.unit.test_verify_split_formula import HOLDS, VIOLATED, _net, write  # noqa: F401 (a fixture)
 from tests.unit.test_verify_split_pair import _EQUAL, _FAR, _network, _spec
 
 CARD = pytest.param("cuda", marks=[
@@ -119,3 +120,26 @@ def test_the_input_size_of_a_network_that_is_elsewhere():
 def test_falsify_takes_a_device():
     spec = n2v.Spec.from_box([-0.5, -0.5], [1, 0.3], n2v.HalfSpace([[-1.0]], [-0.5]))
     assert n2v.falsify(_network(), spec, device="cpu").verdict == "SAT"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("assertion, verdict", [(HOLDS, "UNSAT"), (VIOLATED, "SAT")])
+def test_a_property_with_products_of_a_network_that_is_there(device, assertion, verdict, write):  # noqa: F811
+    path = write(assertion)
+    result = n2v.verify(_net().to(device), path)
+    assert result.verdict == verdict and all("device" not in stage.note for stage in result.stages)
+    if verdict == "SAT":
+        x = torch.as_tensor(np.asarray(result.counterexample.x)).reshape(1, 2)
+        np.testing.assert_allclose(_net()(x).detach().numpy().ravel(), np.ravel(result.counterexample.y), atol=1e-12)
+        assert n2v.verify(_net().to(device), path, methods="falsify").verdict == "SAT"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("limit, verdict", [(0.03, "UNSAT"), (0.015, "SAT")])
+def test_two_networks_that_are_there(tmp_path, device, limit, verdict):
+    models = {"f": _network().to(device), "g": _network(0.02).to(device)}
+    result = n2v.verify(models, _spec(tmp_path, _FAR.format(limit), _EQUAL))
+    assert result.verdict == verdict and all("device" not in stage.note for stage in result.stages)
+    if verdict == "SAT":
+        path = _spec(tmp_path, _FAR.format(limit), _EQUAL)
+        assert n2v.verify(models, path, methods="falsify").verdict == "SAT"

@@ -26,8 +26,9 @@ The docstring of `n2v.verify` states the promise precisely. No input of the proo
 
 - `'outer'` (the default): each end of the box of the specification is moved to its rounding in the input type of the network, where that rounding lies outside the box. For a float32 network and an upper end 0.1, the end moves to 0.100000001490116..., the float32 number nearest to 0.1. A lower end 0.1 stays, since its rounding lies inside the box. The proof then also covers every input that a comparison in float32 accepts as lying in the box.
 - `'as_written'`: the box of the specification, exactly.
+- `'input_type'`: both ends of the box are rounded to the input type of the network. The proof covers every float32 input that a comparison in float32 accepts, which is the rule of the VNN-COMP 2026 checker and the box of `counterexample_box='input_type'`. An input fixed at 0.1 stays a single number. The proof does not cover the real numbers between 0.1 and its rounding.
 
-For a network whose input is not float32 or float16, the two boxes are the same.
+For a network whose input is not float32 or float16, the three boxes are the same.
 
 A VNN-LIB file can state its specification over real numbers (the type `real` of version 2.0, and every file of version 1.0). Most decimals, such as 0.1, are no float64 number. n2v then searches with the nearest float64 and proves with the decimal rounded outward, in the box and in the unsafe region, so the proof covers every real number that the file accepts. An input fixed at 0.1 becomes an interval between two neighboring float64 numbers. A specification that holds with no room to spare can come out as `UNKNOWN` for this reason. To have a file read as float64 numbers, declare the variables as `float64`.
 

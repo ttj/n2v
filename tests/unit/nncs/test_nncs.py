@@ -31,6 +31,13 @@ def test_the_controller_reads_the_reference_first_and_then_the_output():
     np.testing.assert_allclose([lb[1, 0], ub[1, 0]], [22.0, 22.0], atol=1e-5)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a graphics card")
+@pytest.mark.filterwarnings("ignore:TRITON_DEFAULT_FP_FUSION")
+def test_a_controller_on_a_graphics_card_gives_the_same_run():
+    here, there = (NNCS(linear([[-0.5]]).to(device), INTEGRATOR).simulate([1.0], steps=3) for device in ("cpu", "cuda"))
+    np.testing.assert_array_equal(here.states, there.states)
+
+
 def test_delayed_outputs_are_zero_before_the_start():
     """u[k] = y[k-1]: the controller must see 0 at step 0 and then y[0]."""
     system = NNCS(linear([[0.0, 1.0]]), INTEGRATOR, delays=(0, 1))

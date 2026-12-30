@@ -176,14 +176,17 @@ def _proof_box(lb: np.ndarray, ub: np.ndarray, input_type: type, rule: str):
     'as_written' is `[lb, ub]`. 'outer' moves each end to its rounding in
     the input type of the network where that rounding lies outside the box,
     so the proof also covers every input that a comparison in that type
-    accepts. For a network whose input is not float32 or float16 the two
-    are the same box.
+    accepts. 'input_type' is the box of these inputs alone, from one rounded
+    end to the other, so an input that is fixed stays one number. For a
+    network whose input is not float32 or float16 they are the same box.
     """
     if rule == 'as_written' or input_type not in (np.float32, np.float16):
         return lb, ub
     with np.errstate(over='ignore'):
         low = lb.astype(input_type).astype(np.float64)
         high = ub.astype(input_type).astype(np.float64)
+    if rule == 'input_type':
+        return np.where(np.isfinite(low), low, lb), np.where(np.isfinite(high), high, ub)
     return (np.where(np.isfinite(low), np.minimum(lb, low), lb),
             np.where(np.isfinite(high), np.maximum(ub, high), ub))
 
@@ -540,7 +543,7 @@ class _Nonlinear:
             return 'UNKNOWN', "no counterexample", None
         model = self.net.model
         with torch.no_grad():
-            fed = torch.tensor(x, dtype=model_number_type(model)).reshape(1, *shape)
+            fed = torch.tensor(x, dtype=model_number_type(model), device=model_device(model)).reshape(1, *shape)
             y = model(fed).detach().cpu().numpy().reshape(-1)
         return 'SAT', "a counterexample", Counterexample(x, y)
 
@@ -746,7 +749,11 @@ def verify(model, spec, *,
             'as_written': the box of the property. Under both, a decimal of
             a VNN-LIB text over real numbers that is no float64 number is
             first rounded outward, so the box holds every real number that
-            the text accepts.
+            the text accepts. 'input_type': the ends of the box are rounded
+            to the input type of the network, as in `counterexample_box`. The
+            proof then covers every input of that type that a comparison in
+            that type accepts, and not the real numbers between a rounded
+            end and the one of the text.
         counterexample_box: The box in which a counterexample is accepted.
             'as_written' (the default): the point that is fed to the model
             lies in the box of the property. 'input_type': the ends of the
@@ -790,8 +797,8 @@ def verify(model, spec, *,
             a `timeout` that is not positive, a property that cannot be read, or models that are not those
             the property declares.
     """
-    if proof_box not in ('outer', 'as_written'):
-        raise ValueError(f"proof_box must be 'outer' or 'as_written', got {proof_box!r}")
+    if proof_box not in ('outer', 'as_written', 'input_type'):
+        raise ValueError(f"proof_box must be 'outer', 'as_written' or 'input_type', got {proof_box!r}")
     if counterexample_box not in ('as_written', 'input_type'):
         raise ValueError(
             f"counterexample_box must be 'as_written' or 'input_type', got {counterexample_box!r}")

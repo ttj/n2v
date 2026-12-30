@@ -102,9 +102,10 @@ def verify_options(entries: Mapping[str, Any], *, timeout: Optional[float] = Non
     start = options.get("seed", 0)
     if isinstance(start, bool) or not isinstance(start, int) or start < 0:
         raise UsageError(f"seed is a whole number of at least 0, got {start!r}")
-    for name, rules in (("proof_box", ("outer", "as_written")), ("counterexample_box", ("as_written", "input_type"))):
+    for name, rules in (("proof_box", ("outer", "as_written", "input_type")),
+                        ("counterexample_box", ("as_written", "input_type"))):
         if options.get(name, rules[0]) not in rules:
-            raise UsageError(f"{name} is {rules[0]!r} or {rules[1]!r}, got {options[name]!r}")
+            raise UsageError(f"{name} is one of {', '.join(map(repr, rules))}, got {options[name]!r}")
     if not isinstance(options.get("device", ""), str):
         raise UsageError(f"device is a name such as \"cuda\", got {options['device']!r}")
     return options

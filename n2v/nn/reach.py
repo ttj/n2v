@@ -788,8 +788,9 @@ def trace_and_check(model: nn.Module) -> Tuple[fx.GraphModule, Callable[[Iterabl
     if isinstance(model, fx.GraphModule):
         _refuse_changed_layers(model)
         return model, functools.partial(_require_same_calls, model, model)
-    # torch traces through the outermost module, whatever its class.
-    root = nn.Sequential(model) if isinstance(model, KANLinear) else model
+    # torch traces through the outermost module, whatever its class. A network of one layer is that layer.
+    one = isinstance(model, KANLinear) or (fx.Tracer().is_leaf_module(model, "") and not any(model.children()))
+    root = nn.Sequential(model) if one else model
     # The trace runs the forward on the buffers themselves, and with the random numbers of torch.
     buffers = {name: value.clone() for name, value in root.named_buffers() if value.layout is torch.strided}
     drawn, written, changing = torch.get_rng_state(), [], False

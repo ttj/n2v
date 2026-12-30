@@ -60,7 +60,7 @@ from n2v.results import ProvenEmpty
 from n2v.sets import Star
 from n2v.nn import NeuralNetwork
 from n2v.specs.types import in_unsafe_region, unsafe_groups
-from n2v.utils.model_preprocessing import model_number_type
+from n2v.utils.model_preprocessing import model_device, model_number_type
 from n2v.utils.onnx_validate import check_witness
 from n2v.utils.verify_nonlinear import network_keeps_input_predicates
 from n2v.utils.verify_specification import verify_specification
@@ -407,11 +407,11 @@ def _joint_run(model_f, model_g, spec, box):
 
     def forward(fed):
         with torch.no_grad():
-            yf = model_f(torch.as_tensor(fed[:nf], dtype=dtype).reshape(shape_f))
-            yg = model_g(torch.as_tensor(fed[nf:nf + ng], dtype=dtype).reshape(shape_g))
+            yf = model_f(torch.as_tensor(fed[:nf], dtype=dtype, device=model_device(model_f)).reshape(shape_f))
+            yg = model_g(torch.as_tensor(fed[nf:nf + ng], dtype=dtype, device=model_device(model_g)).reshape(shape_g))
         _checked_output_size(net_f, yf.numel())
         _checked_output_size(net_g, yg.numel())
-        return np.concatenate([yf.numpy().ravel(), yg.numpy().ravel()])
+        return np.concatenate([yf.cpu().numpy().ravel(), yg.cpu().numpy().ravel()])
 
     def replay(x):
         checked = check_witness(forward, x, spec['lb'], spec['ub'], groups,

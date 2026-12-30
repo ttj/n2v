@@ -44,7 +44,7 @@ import torch
 from n2v._budget import check_time
 from n2v.sets import Star
 from n2v.sets._rounding import abs_times, sum_rounding_error
-from n2v.utils.model_preprocessing import model_number_type
+from n2v.utils.model_preprocessing import model_device, model_number_type
 from n2v.utils.ns_certificate import (_add_dir_scalar, _div_dir, _mul_dir,
                                       outward_interval_bounds,
                                       require_gradual_underflow, rounded_sum_error)
@@ -427,12 +427,12 @@ def _torch_forward(model, input_shape):
     model's own number type, which its attribute `input_type` names. A model
     that refuses a batch, such as a graph with a fixed Reshape, gets one
     input at a time."""
-    dtype = model_number_type(model)
+    dtype, device = model_number_type(model), model_device(model)
 
     def forward(X):
         check_time()
         X = np.atleast_2d(np.asarray(X))
-        batch = torch.as_tensor(X, dtype=dtype).reshape((X.shape[0],) + tuple(input_shape))
+        batch = torch.as_tensor(X, dtype=dtype, device=device).reshape((X.shape[0],) + tuple(input_shape))
         with torch.no_grad():
             try:
                 return model(batch).detach().cpu().numpy().reshape(X.shape[0], -1)

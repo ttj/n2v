@@ -59,6 +59,11 @@ def test_the_device_comes_from_the_flag_or_from_the_file(toml):
         verify_options({"device": 1})
 
 
+def test_both_boxes_can_be_those_of_the_input_type(toml):
+    entries = read_config(toml('proof_box = "input_type"\n'), {"proof_box"})
+    assert verify_options(entries)["proof_box"] == verify_options(entries)["counterexample_box"] == "input_type"
+
+
 def test_a_flag_overrides_the_file(toml):
     path = toml('timeout = 60\nseed = 3\nmethods = ["approx", "exact"]\nproof_box = "as_written"\n')
     options = verify_options(read_config(path, {"timeout", "seed", "methods", "proof_box"}), timeout=5.0, seed=None,
