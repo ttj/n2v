@@ -174,6 +174,35 @@ def coupled_chain(chains: Sequence[Optional[nn.Sequential]], lb, ub, coupling=No
     return CoupledChain(nn.Sequential(*layers).eval(), tuple(members), low, high, C, np.zeros(len(C)), source)
 
 
+def further_inside(pair: CoupledChain, z, groups, steps: int = 100) -> np.ndarray:
+    """
+    A point near the counterexample z of a pair whose outputs lie deeper in
+    the unsafe set, by gradient steps, or z when none is found. The splits
+    can end at the border of the set, where the rounding of a run decides.
+    """
+    low, high = torch.tensor(pair.lb), torch.tensor(pair.ub)
+    rows = [[(torch.tensor(part.G), torch.tensor(part.g).reshape(-1)) for part in group] for group in groups]
+    start = torch.tensor(z).reshape(1, -1)
+    spread = torch.linspace(-1, 1, 32, dtype=torch.float64)[:, None] * torch.cos(torch.arange(
+        32 * low.numel(), dtype=torch.float64)).reshape(32, -1)
+    x = torch.cat([start, start + 0.01 * (high - low) * spread]).clamp(low, high)
+    best, depth = start[0], np.inf
+    for step in range(steps):
+        x.requires_grad_(True)
+        y = pair.chain(x)
+        # Below 0 inside: every group has a part with all of its rows held.
+        outside = torch.stack([torch.stack([(y @ G.T - g).amax(1) for G, g in group]).amin(0)
+                               for group in rows]).amax(0)
+        slope, = torch.autograd.grad(outside.sum(), x)
+        x = x.detach()
+        allowed = torch.as_tensor(np.all(x.numpy() @ pair.C.T <= pair.d, axis=1))
+        value, index = torch.where(allowed, outside.detach(), torch.inf).min(0)
+        if value < depth:
+            best, depth = x[index], float(value)
+        x = (x - 0.02 * 0.95 ** step * (high - low) * slope.sign()).clamp(low, high)
+    return best.numpy()
+
+
 def _bias(layer: nn.Linear) -> torch.Tensor:
     if layer.bias is None:
         return torch.zeros(layer.out_features, dtype=torch.float64)
@@ -236,6 +265,11 @@ def _difference_backward(f, g, upto, relax_u, relax_d, U, D, losses=None):
     return lower[0], lower[2], upper[0], upper[2]
 
 
+def _same_widths(f, g) -> bool:
+    """Whether every layer of g has the width of the layer of f, as the difference of the two needs."""
+    return all(p is None or p[0].shape == q[0].shape for p, q in zip(f, g))
+
+
 class _Magnitudes:
     """The sums behind the rounding bounds of the backward passes.
 
@@ -254,12 +288,10 @@ class _Magnitudes:
     """
 
     def __init__(self, f, g, lb, ub):
-        self.f, self.g = f, g
+        self.f, self.g, self.same_widths = f, g, _same_widths(f, g)
         x = torch.maximum(lb.abs(), ub.abs())
         self.u, self.v, self.d = [x], [x], [torch.zeros_like(x)]
         self.lost = [x.new_zeros(len(x))]
-        # The difference has a bound only when every layer has the same width in both networks.
-        self.same_widths = all(p is None or p[0].shape == q[0].shape for p, q in zip(f, g))
 
     def step(self, idx, f_lines, g_lines, d_lines):
         """Go through layer idx, with the lines of a ReLU. d_lines is None
@@ -342,7 +374,7 @@ class PairBatch(CrownBatch):
         found = [[], []]
         # For each ReLU the share of each input in the range of each open neuron.
         self.shares = {}
-        self.same_widths = self.size.same_widths
+        self.same_widths = _same_widths(f, g)
         self.f_relax, self.g_relax, self.d_relax = ([None] * len(f) for _ in range(3))
         for idx in range(len(f)):
             if f[idx] is not None:

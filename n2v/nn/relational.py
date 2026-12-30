@@ -359,12 +359,37 @@ def falsify_relational(model_f, model_g, spec, n_samples=500, seed=42,
         ValueError: A model's input or output size is not the declared one,
             or the joint input set has no proven finite box.
     """
-    net_f, net_g = _two_networks(spec)
+    _two_networks(spec)
     S, empty = build_joint_input_star(spec)
     if empty:
         return None
     plb = S.predicate_lb.flatten()
     pub = S.predicate_ub.flatten()
+    forward, replay, np_type = _joint_run(model_f, model_g, spec, box)
+    rng = np.random.default_rng(seed)
+    for _ in range(n_samples):
+        check_time()
+        x = _sample_coupled(spec, plb, pub, rng)
+        if not _is_unsafe(forward(x.astype(np_type)), spec['prop'], margin=margin):
+            continue
+        checked = replay(x)
+        if checked is not None:
+            return checked
+    return None
+
+
+def replayed_pair(model_f, model_g, spec, x, box='as_written'):
+    """The candidate `x`, a joint input of the query, as a counterexample
+    `(x_joint, y_joint)`, when the two models confirm it as those of
+    `falsify_relational` are confirmed, else None. It raises what that
+    raises."""
+    return _joint_run(model_f, model_g, spec, box)[1](x)
+
+
+def _joint_run(model_f, model_g, spec, box):
+    """Three things: the two models as one function of the joint input that
+    is fed, the check of a candidate, and the number type of the models."""
+    net_f, net_g = _two_networks(spec)
     nf, ng = net_f['input_size'], net_g['input_size']
     handle_f, handle_g = _handle(model_f), _handle(model_g)
     model_f, model_g = handle_f.model, handle_g.model
@@ -388,17 +413,13 @@ def falsify_relational(model_f, model_g, spec, n_samples=500, seed=42,
         _checked_output_size(net_g, yg.numel())
         return np.concatenate([yf.numpy().ravel(), yg.numpy().ravel()])
 
-    rng = np.random.default_rng(seed)
-    for _ in range(n_samples):
-        check_time()
-        x = _sample_coupled(spec, plb, pub, rng)
-        if not _is_unsafe(forward(x.astype(np_type)), spec['prop'], margin=margin):
-            continue
+    def replay(x):
         checked = check_witness(forward, x, spec['lb'], spec['ub'], groups,
                                 assertions=kept, input_type=np_type, box=box)
-        if checked is not None and coupling_holds(coupling, checked[0].astype(np_type)):
-            return checked
-    return None
+        if checked is None or not coupling_holds(coupling, checked[0].astype(np_type)):
+            return None
+        return checked
+    return forward, replay, np_type
 
 
 def solve_relational(model_f, model_g, spec, method='approx',

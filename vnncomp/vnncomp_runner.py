@@ -87,10 +87,10 @@ from n2v.refine import LinearSpec, Status  # noqa: E402
 from n2v.nn.relational import coupling_holds  # noqa: E402
 from n2v.refine.chain import linear_relu_chain  # noqa: E402
 from n2v.refine.decide import (GRAPH_CHOICES, GRAPH_TRIAL, MANY_REGIONS, graph_of, graph_region,  # noqa: E402
-                               searches, split_formula, split_inputs, split_phases)
+                               searches, split_formula, split_inputs, split_pair, split_phases)
 from n2v.refine.graph import GraphNet, Unsupported, with_errors_of_a_run  # noqa: E402
 from n2v.refine.graph_split import verify_regions  # noqa: E402
-from n2v.refine.pair import box_of_equal_inputs, coupled_chain  # noqa: E402
+from n2v.refine.pair import box_of_equal_inputs  # noqa: E402
 from n2v.refine.sign_regions import prove_by_signs  # noqa: E402
 from n2v.specs import in_unsafe_region, unsafe_groups  # noqa: E402
 from n2v.sets import Star  # noqa: E402
@@ -1789,7 +1789,7 @@ def _relational_witness(paths, spec, x, vnnlib_path):
 
 
 def _split_pair(networks, paths, spec):
-    """Splits of the shared input box of two networks (`coupled_chain`):
+    """Splits of the shared input box of two networks (`split_pair`):
     ('UNSAT', None), ('SAT', the joint input of a candidate) or
     ('UNKNOWN', None). (None, None) when the networks or their coupling have
     another form."""
@@ -1798,48 +1798,18 @@ def _split_pair(networks, paths, spec):
         return None, None
     chains = [linear_relu_chain(networks[network["name"]], [max(d, 1) for d in _onnx_input_dims(path)])
               for network, path in zip(spec["networks"], paths)]
-    pair = coupled_chain(chains, *_proof_box(spec["lb"], spec["ub"], input_type), spec.get("input_coupling"))
-    if pair is None:
-        return None, None
-    groups = unsafe_groups(spec["prop"])
+    box = _proof_box(spec["lb"], spec["ub"], input_type)
     end, card = time.monotonic() + _share_of_time(_PAIR_SHARE), _card_for_the_search()
     for device, wave in ((card, _PAIR_WAVE_ON_A_CARD), ("cpu", _PAIR_WAVE))[card is None:]:
         try:
-            outcome, z = _split_inputs(pair.chain, pair.lb, pair.ub, groups, end - time.monotonic(),
-                                       (pair.C, pair.d), pair.bounds(device), wave)
-            break
+            return split_pair(chains, *box, spec.get("input_coupling"), unsafe_groups(spec["prop"]),
+                              end - time.monotonic(), device, wave)
+        except UnsupportedError:
+            return None, None
         except RuntimeError as e:       # as when the memory of the card is full
             if device == "cpu":
                 raise
             logger.warning("the splits go on without the graphics card: %s", e)
-    return outcome, None if z is None else pair.joint(_further_inside(pair, z, groups))
-
-
-def _further_inside(pair, z, groups, steps=100):
-    """A point near the counterexample z of a pair whose outputs lie deeper
-    in the unsafe set, by gradient steps. The splits can end at its border,
-    where the rounding of the replay decides. Returns z when none is found."""
-    low, high = torch.tensor(pair.lb), torch.tensor(pair.ub)
-    rows = [[(torch.tensor(part.G), torch.tensor(part.g).reshape(-1)) for part in group] for group in groups]
-    start = torch.tensor(z).reshape(1, -1)
-    spread = torch.linspace(-1, 1, 32, dtype=torch.float64)[:, None] * torch.cos(torch.arange(
-        32 * low.numel(), dtype=torch.float64)).reshape(32, -1)
-    x = torch.cat([start, start + 0.01 * (high - low) * spread]).clamp(low, high)
-    best, depth = start[0], np.inf
-    for step in range(steps):
-        x.requires_grad_(True)
-        y = pair.chain(x)
-        # Below 0 inside: every group has a part with all of its rows held.
-        outside = torch.stack([torch.stack([(y @ G.T - g).amax(1) for G, g in group]).amin(0)
-                               for group in rows]).amax(0)
-        slope, = torch.autograd.grad(outside.sum(), x)
-        x = x.detach()
-        allowed = torch.as_tensor(np.all(x.numpy() @ pair.C.T <= pair.d, axis=1))
-        value, index = torch.where(allowed, outside.detach(), torch.inf).min(0)
-        if value < depth:
-            best, depth = x[index], float(value)
-        x = (x - 0.02 * 0.95 ** step * (high - low) * slope.sign()).clamp(low, high)
-    return best.numpy()
 
 
 @_restores_global_config

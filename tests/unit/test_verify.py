@@ -99,10 +99,7 @@ def test_verify_decides_a_property_of_each_kind(tmp_path, kind):
         result = n2v.verify(models, path)
     assert result.verdict == "UNSAT", str(result)
     assert result.counterexample is None
-    # 'split' and 'backward' take one network, so a property over two goes on to the approximate method.
-    assert [(stage.method, stage.outcome) for stage in result.stages] == [("falsify", "UNKNOWN")] + (
-        [("split", "unsupported"), ("backward", "unsupported"), ("approx", "UNSAT")]
-        if kind == "two-networks-unsat" else [("split", "UNSAT")])
+    assert [(stage.method, stage.outcome) for stage in result.stages] == [("falsify", "UNKNOWN"), ("split", "UNSAT")]
 
 
 def test_the_default_methods_and_the_default_attack():

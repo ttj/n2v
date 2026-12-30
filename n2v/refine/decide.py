@@ -22,6 +22,9 @@ same way. Two more searches read the same graph. `layers_of` and
 `split_layers` split the ReLUs of a network where many inputs change, as in an
 image, and `prove_in_ellipsoid` uses the signs of all ReLUs for unsafe inputs
 in an ellipsoid. They only prove, and never return a candidate.
+
+`split_pair` decides a property over two networks by splits of the inputs
+that they share.
 """
 
 import itertools
@@ -39,6 +42,7 @@ from n2v.refine.graph import GraphNet, agrees, lower_graph
 from n2v.refine.graph_split import Region, verify_regions
 from n2v.refine.input_split import verify_refine_input_crown
 from n2v.refine.layers import conv_net
+from n2v.refine.pair import coupled_chain, further_inside
 from n2v.refine.phase_split import verify_refine_phases
 from n2v.refine.sign_regions import prove_by_signs
 from n2v.refine.types import LinearSpec, Status
@@ -52,6 +56,8 @@ Answer = Tuple[str, Optional[np.ndarray]]
 CHOICES = 256
 # The parts of the box that are bounded at once, and the memory their largest coefficient array may take.
 _WAVE, _WAVE_BYTES = 1024, 2**29
+# The parts of the shared box of two networks that are bounded at once.
+_PAIR_WAVE = 256
 # The share of the time left that the input splits may use, up to the given number of inputs. With many inputs a split
 # of one of them changes little, and the first bounds decide or nothing does.
 _INPUT_SHARE = ((50, 0.5), (float("inf"), 0.1))
@@ -131,6 +137,37 @@ def split_inputs(chain: torch.nn.Sequential, box: Star, groups: Groups, seconds:
         if not proved and time.monotonic() > end:
             break
     return ("UNSAT" if proved else "UNKNOWN"), None
+
+
+def split_pair(chains: Sequence[Optional[torch.nn.Sequential]], lb: np.ndarray, ub: np.ndarray,
+               coupling: Optional[HalfSpace], groups: Groups, seconds: float, device="cpu",
+               wave: int = _PAIR_WAVE) -> Answer:
+    """Decide a property over several networks by splits of the inputs that they share (`n2v.refine.pair`).
+
+    Args:
+        chains: Each network, as `n2v.refine.chain.linear_relu_chain` returns it.
+        lb: The lower bounds of the joint input, the inputs of the networks one after the other.
+        ub: The upper bounds.
+        coupling: The rows that couple inputs, or None.
+        groups: The unsafe set over the joint output.
+        seconds: The time.
+        device: Where the bounds are computed.
+        wave: The number of parts that are bounded at once.
+
+    Returns:
+        As for `split_inputs`. The candidate is a joint input.
+
+    Raises:
+        UnsupportedError: The networks or their coupling have another form.
+    """
+    pair = coupled_chain(chains, lb, ub, coupling)
+    if pair is None:
+        raise UnsupportedError("it takes networks with the same Linear and ReLU layers in a row, whose inputs have "
+                               "finite bounds and are coupled by equalities or by an order of two inputs")
+    n = pair.lb.size
+    box = Star(np.eye(n, n + 1, 1), pair.C, pair.d.reshape(-1, 1), pair.lb.reshape(-1, 1), pair.ub.reshape(-1, 1))
+    outcome, z = split_inputs(pair.chain, box, groups, seconds, bounds=pair.bounds(device), wave=wave)
+    return outcome, None if z is None else pair.joint(further_inside(pair, z, groups))
 
 
 def split_phases(chain: torch.nn.Sequential, box: Star, groups: Groups, seconds: float) -> Answer:

@@ -120,7 +120,7 @@ Some queries run and end in `unknown` more often than others:
 
 - An input without a finite lower and upper bound is searched for a counterexample, and no proof is tried.
 - A strict comparison is proved as its closed form, so a query that only its boundary satisfies stays `unknown`.
-- A query over two networks runs, but a proof loses the link between their inputs for most graphs, and no counterexample is searched when one file is float32 and the other float64. `supports --multiple-network-theories` claims one network only.
+- For a query over two networks, `split` keeps the link between their inputs if both are the same Linear and ReLU layers in a row. The reach methods lose it for most graphs. No counterexample is searched when one file is float32 and the other float64. `supports --multiple-network-theories` claims one network only.
 
 ## Related pages
 

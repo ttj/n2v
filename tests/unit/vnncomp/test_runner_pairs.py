@@ -14,7 +14,7 @@ from onnx import helper
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..', 'vnncomp'))
 import vnncomp_runner as R  # noqa: E402
 from n2v.refine import decide  # noqa: E402
-from n2v.refine.pair import coupled_chain  # noqa: E402
+from n2v.refine.pair import coupled_chain, further_inside  # noqa: E402
 from n2v.sets.halfspace import HalfSpace  # noqa: E402
 from tests.cell_support import save_onnx  # noqa: E402
 
@@ -125,8 +125,9 @@ def test_a_card_gets_the_splits_and_the_processor_when_it_fails(tmp_path, monkey
                 raise RuntimeError("no memory")
             return self.pair.bounds()
     split = decide.verify_refine_input_crown
-    monkeypatch.setattr(R, "coupled_chain", lambda *a, **k: Pair(coupled_chain(*a, **k)))
-    monkeypatch.setattr(decide, "verify_refine_input_crown", lambda *a, **k: (waves.append(k["wave"]), split(*a, **k))[1])
+    monkeypatch.setattr(decide, "coupled_chain", lambda *a, **k: Pair(coupled_chain(*a, **k)))
+    monkeypatch.setattr(decide, "verify_refine_input_crown",
+                        lambda *a, **k: (waves.append(k["wave"]), split(*a, **k))[1])
     monkeypatch.setattr(R, "_card_for_the_search", lambda: "cuda")
     out = R.verify_relational_instance(*_instance(tmp_path, _FAR.format(0.03), shift=0.02), "any")
     assert out["result"] == R.RESULT_UNSAT and out["stages"][-1]["method"] == "input splits"
@@ -155,7 +156,7 @@ def test_gradient_steps_lead_from_the_border_into_the_unsafe_set(tmp_path):
     pair = coupled_chain(chains, np.full(4, -1.0), np.ones(4), HalfSpace(rows, np.zeros((4, 1))))
     unsafe = [[HalfSpace(np.array([[-1.0, 0.0]]), np.array([[-1.0]]))]]       # Y_f >= 1
     start = np.array([0.5, -0.5 / 1.1 * 1.0])
-    deeper = R._further_inside(pair, start, unsafe)
+    deeper = further_inside(pair, start, unsafe)
     value = [abs(z[0] - z[1]) + 0.1 * z[1] for z in (start, deeper)]
     assert value[1] > max(1.5, value[0]) and np.all(np.abs(deeper) <= 1)
 

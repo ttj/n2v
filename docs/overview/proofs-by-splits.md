@@ -176,6 +176,8 @@ $$
 
 holds, since it is monotone and changes by at most the change of its argument. So the error of the lines has the size of $d$ and not of $u$. Bounding the difference of two networks directly is known from [13].
 
+`n2v.verify` uses this when both networks have the same Linear and ReLU layers in a row, and when the property couples their inputs by equalities or by an order of two inputs. `n2v.refine.pair.coupled_chain` then writes them as one network of the shared inputs.
+
 ### Signs inside an ellipsoid
 
 A property of a closed loop often asks only about states with $V(x) \le \rho$ for a quadratic function $V$, and its unsafe outputs are linear or quadratic functions of the next state. `n2v.refine.sign_regions` maps the ellipsoid to the unit ball and goes through the signs of the ReLUs. With fixed signs every value is an affine function of the input, and each output a quadratic one.

@@ -27,7 +27,7 @@ from n2v._budget import TimeIsUp, check_time, out_of_memory, time_limit
 from n2v.errors import UnsupportedError
 from n2v.nn.neural_network import NeuralNetwork
 from n2v.nn.reach import ReachConfig, reach, sample_shape, trace_model
-from n2v.nn.relational import falsify_relational, verify_relational
+from n2v.nn.relational import falsify_relational, replayed_pair, verify_relational
 from n2v.reachability.registry import RULES, layer_word
 from n2v.refine import decide
 from n2v.refine.chain import linear_relu_chain
@@ -577,16 +577,41 @@ class _Relational:
             return 'UNKNOWN', "no counterexample", None
         return 'SAT', "a counterexample", Counterexample(*found)
 
-    def prove(self, config: ReachConfig) -> Outcome:
+    def prove(self, config: Union[ReachConfig, str]) -> Outcome:
+        if config == 'backward':
+            raise UnsupportedError("'backward' takes linear properties of one network only")
         spec = _read_outward(self.spec)
-        lb, ub = _proof_box(np.asarray(spec['lb'], dtype=np.float64),
-                            np.asarray(spec['ub'], dtype=np.float64),
-                            _input_type(self.nets[0].model), self.proof_box)
+        lb, ub = (np.asarray(spec[end], dtype=np.float64) for end in ('lb', 'ub'))
+        boxes = [_proof_box(lb, ub, _input_type(net.model), self.proof_box) for net in self.nets]
+        lb, ub = np.min([low for low, _ in boxes], axis=0), np.max([high for _, high in boxes], axis=0)
+        if config == 'split':
+            return self._by_splits(spec, lb, ub)
         verdict = verify_relational(*self.nets, dict(spec, lb=lb, ub=ub),
                                     method=config.method, config=config).verdict
         if verdict == 'UNSAT':
             return verdict, "the joint reach set is free of the unsafe set", None
         return verdict, "the joint reach set does not exclude the unsafe set", None
+
+    def _by_splits(self, spec: dict, lb: np.ndarray, ub: np.ndarray) -> Outcome:
+        """Splits of the inputs that the networks share."""
+        graphs = [_as_graph(net, network['input_size']) for net, network in zip(self.nets, spec['networks'])]
+        left, time_note = _time_of_splits()
+        try:
+            outcome, x = decide.split_pair([linear_relu_chain(traced, dims) for traced, dims, _ in graphs], lb, ub,
+                                           spec.get('input_coupling'), unsafe_groups(spec['prop']), left,
+                                           device=graphs[0][2])
+        except UnsupportedError as reason:
+            raise UnsupportedError(f"'split' does not take these networks: {reason}") from reason
+        check_time()
+        if outcome == 'UNSAT':
+            return outcome, "the box of the shared inputs is proved", None
+        if outcome == 'UNKNOWN':
+            return outcome, f"the box of the shared inputs is not proved{time_note}", None
+        if len({_input_type(net.model) for net in self.nets}) == 1:
+            found = replayed_pair(*self.nets, self.spec, x, box=self.box)
+            if found is not None:
+                return 'SAT', "a counterexample", Counterexample(*found)
+        return 'UNKNOWN', "a candidate that the networks do not confirm", None
 
 
 class _SampleBySample(nn.Module):
@@ -669,10 +694,12 @@ def verify(model, spec, *,
             for Linear and ReLU layers in a row with one linear program per
             case, and for other networks of linear operations and ReLUs, such
             as those with convolutions, if more than 8 inputs change. It
-            takes properties of one network, also those kept as expression
-            trees, and most networks without attention layers
-            (`n2v.refine.graph` lists the operations). It answers SAT, UNSAT
-            or UNKNOWN and has no options. Without a `timeout` it ends after
+            takes most networks without attention layers
+            (`n2v.refine.graph` lists the operations), and also properties
+            kept as expression trees. For a property over two networks it
+            takes the same Linear and ReLU layers in a row for both, and
+            halves the box of the inputs that they share. It answers SAT,
+            UNSAT or UNKNOWN and has no options. Without a `timeout` it ends after
             20 seconds. With one, it uses its whole share. The default runs
             all of these but 'exact'. For a property kept as expression trees
             and for a property over two networks the search draws `n_samples`
@@ -767,8 +794,6 @@ def _verify(model, spec, configs: list, proof_box: str, counterexample_box: str,
         began, stopped = time.perf_counter(), "stopped"
         try:
             left = check_time()
-            if name in _PLAIN and isinstance(backend, _Relational):
-                raise UnsupportedError(f"{name!r} takes properties of one network only")
             share = None if position == len(configs) else left / 2
             if share == float('inf'):
                 share = _OWN_SECONDS if name == 'backward' else None
