@@ -31,13 +31,15 @@ certified group prune, which proves a wave's stars disjoint from the unsafe
 region with NS-certified GPU bounds (``certified_prune_wave``); zero-tolerance
 counterexample validation, an exact float64 forward pass plus exact input
 membership, with box corners snapped into the user's raw float64 box
-(``is_true_counterexample``, ``clip_to_raw_box``); and branching guidance from
+(``is_true_counterexample``, ``clip_to_raw_box``, ``into_input_set``); and branching guidance from
 a witness (``make_witness``, ``preactivation``, ``epsilon_vector``,
 ``score_vector``).
 """
 
 from __future__ import annotations
 
+import math
+from fractions import Fraction
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -48,6 +50,22 @@ from n2v.refine.types import LinearSpec, NeuronMeta, Witness
 from n2v.utils.lpsolver import (LPFailure, _solve_lp_careful,
                                 confirm_infeasible, solve_lp)
 from n2v.utils.ns_certificate import _add_dir, outward_spec_rows
+
+
+def _raw_box(input_star) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """The bounds that the user gave for a plain box, or None for another star."""
+    lb = getattr(input_star, "_raw_lb", None)
+    ub = getattr(input_star, "_raw_ub", None)
+    if lb is None or ub is None:
+        return None
+    # The attribute exists only on the object ``Box.to_star`` built, whose
+    # C/d rows are exactly the box rows (2 * nVar of them); a star that gained
+    # rows is a different object (every intersection/affine op returns a new
+    # Star), but guard the row count anyway.
+    C = getattr(input_star, "C", None)
+    if C is not None and C.size and C.shape[0] > 2 * lb.size:
+        return None
+    return lb, ub
 
 
 def clip_to_raw_box(x: np.ndarray, input_star) -> np.ndarray:
@@ -61,21 +79,88 @@ def clip_to_raw_box(x: np.ndarray, input_star) -> np.ndarray:
     when the star carries raw bounds and has no polytope rows (a plain box),
     where the clip is a no-op on membership; otherwise ``x`` is returned as is.
     """
-    lb = getattr(input_star, "_raw_lb", None)
-    ub = getattr(input_star, "_raw_ub", None)
-    if lb is None or ub is None:
+    raw = _raw_box(input_star)
+    if raw is None:
         return x
-    # The attribute exists only on the object ``Box.to_star`` built, whose
-    # C/d rows are exactly the box rows (2 * nVar of them); a star that gained
-    # rows is a different object (every intersection/affine op returns a new
-    # Star), but guard the row count anyway.
-    C = getattr(input_star, "C", None)
-    if C is not None and C.size and C.shape[0] > 2 * lb.size:
-        return x
+    lb, ub = raw
     x = np.asarray(x, dtype=np.float64)
     if x.shape[-1] != lb.size and x.size != lb.size:
         return x
     return np.clip(x, lb.reshape(x.shape), ub.reshape(x.shape))
+
+
+# How often a point that rounding put beyond a row of the input set may move, by one float64 number each time.
+_ROW_MOVES = 16
+
+
+def _entry_inside(value: float, center: float, slope: float, lb: float, ub: float) -> Optional[Tuple[float, Fraction]]:
+    """An entry ``center + slope * a`` of a point and its ``a`` in ``[lb, ub]``, over the rationals. An entry outside
+    moves to the next float64 number inside. None when there is none next to that end."""
+    shift, slope = Fraction(center), Fraction(slope)
+    a = (Fraction(value) - shift) / slope
+    if a >= lb and a <= ub:
+        return value, a
+    end = float(shift + slope * Fraction(lb if a < lb else ub))
+    for near in (end, math.nextafter(end, math.inf), math.nextafter(end, -math.inf)):
+        a = (Fraction(near) - shift) / slope
+        if a >= lb and a <= ub:
+            return near, a
+    return None
+
+
+def into_input_set(x: np.ndarray, alpha: np.ndarray, input_star: Star) -> Optional[np.ndarray]:
+    """The input point ``x`` of a candidate as a point of the stored input set
+    over the rationals, or None when the candidate has to be dropped.
+
+    ``x`` is ``c + G alpha`` as float64 rounds it, and it can lie outside the
+    set although ``alpha`` satisfies every constraint. An entry beyond its end
+    of the predicate box moves to the next float64 number inside. While the
+    variables that give the point exactly violate a row of the set, the entry
+    with the largest effect on that row moves by one float64 number, at most
+    ``_ROW_MOVES`` times. A point of a plain box is clipped into the box of
+    the user (``clip_to_raw_box``), which is the set that was asked about.
+
+    This needs a map with at most one variable per entry and one entry per
+    variable. With another map ``x`` is returned as it is, so it can still lie
+    outside the set by the rounding of ``c + G alpha``.
+    """
+    if _raw_box(input_star) is not None:
+        return clip_to_raw_box(x, input_star)
+    G = input_star.V[:, 1:]
+    entries, variables = np.nonzero(G)
+    if np.unique(entries).size < entries.size or np.unique(variables).size < variables.size:
+        return x
+    if not np.isfinite(x).all():
+        return None
+    x, center = np.array(x, dtype=np.float64), input_star.V[:, 0]
+    a = [Fraction(value) for value in np.asarray(alpha, dtype=np.float64).tolist()]
+    lb, ub = (np.full(len(a), end) if bound is None else bound.reshape(-1) for bound, end in (
+        (input_star.predicate_lb, -np.inf), (input_star.predicate_ub, np.inf)))
+
+    def move(i, j, value):
+        """Whether entry i can take the value, or one next to it, with its variable j in the predicate box."""
+        inside = _entry_inside(float(value), float(center[i]), float(G[i, j]), float(lb[j]), float(ub[j]))
+        if inside is not None:
+            x[i], a[j] = inside
+        return inside is not None
+
+    if not all(move(i, j, x[i]) for i, j in zip(entries, variables)):
+        return None
+    rows = [(row, [(Fraction(float(row[j])), j) for j in np.flatnonzero(row)], end)
+            for row, end in zip(input_star.C, input_star.d.reshape(-1).tolist())]
+    slopes = G[entries, variables]
+    for _ in range(_ROW_MOVES + 1):
+        broken = next((row for row, terms, end in rows if sum(c * a[j] for c, j in terms) > end), None)
+        if broken is None:
+            return x
+        effect = broken[variables] / slopes
+        if not effect.any():
+            return None
+        k = int(np.argmax(np.abs(effect) * np.spacing(np.abs(x[entries]))))
+        i = entries[k]
+        if not move(i, variables[k], np.nextafter(x[i], -np.inf if effect[k] > 0 else np.inf)):
+            return None
+    return None
 
 
 def _big_M(S: Star, spec: LinearSpec) -> float:
@@ -384,7 +469,8 @@ def is_true_counterexample(
     additionally requires ``alpha``'s input components to satisfy the input
     star's own box AND ``C alpha <= d`` rows exactly (``_is_input_member``:
     zero tolerance, matching the output test). Exact-LP witnesses pass this
-    trivially.
+    trivially. A candidate that is unsafe is also put into the set over the
+    rationals (``into_input_set``), and the model runs again where that moved it.
 
     ``tol`` defaults to 0.0: a SAT claim requires the exact output to lie inside
     the (closed) unsafe region ``{margin <= 0}``. A positive tol would accept
@@ -398,16 +484,22 @@ def is_true_counterexample(
     in_set = _is_input_member(a_in, input_star)
     x_in = input_star.V[:, 0] + input_star.V[:, 1:] @ a_in
     x_in = clip_to_raw_box(x_in, input_star)     # 1-ulp corner snap (see helper)
-    # Feed a batched (1, n_in) input so models with a leading nn.Flatten
-    # (start_dim=1) forward correctly; squeeze the batch dim back off.
-    with torch.no_grad():
-        y = (
-            model(torch.tensor(x_in, dtype=torch.float64).unsqueeze(0))
-            .cpu()
-            .numpy()
-            .flatten()
-        )
-    return in_set and spec.is_unsafe(y, tol=tol), x_in, y
+
+    def run(x):
+        # Feed a batched (1, n_in) input so models with a leading nn.Flatten
+        # (start_dim=1) forward correctly; squeeze the batch dim back off.
+        with torch.no_grad():
+            return model(torch.tensor(x, dtype=torch.float64).unsqueeze(0)).cpu().numpy().flatten()
+
+    y = run(x_in)
+    if not (in_set and spec.is_unsafe(y, tol=tol)):
+        return False, x_in, y
+    inside = into_input_set(x_in, a_in, input_star)
+    if inside is None:
+        return False, x_in, y
+    if not np.array_equal(inside, x_in):
+        x_in, y = inside, run(inside)
+    return spec.is_unsafe(y, tol=tol), x_in, y
 
 
 def make_witness(

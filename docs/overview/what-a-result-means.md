@@ -49,6 +49,8 @@ A VNN-LIB file can state its specification over real numbers (the type `real` of
 
 A `SAT` comes from the search of the `'falsify'` stage ([Falsification](falsification.md)), from the `'split'` stage or from the `'exact'` stage, with a counterexample attached, which holds its input `x`, its output `y`, and the index of the input region it lies in. Before n2v reports it, the input is fed to the model once more, at batch size 1 and in the model's own number type, and the output of that run must be finite and lie in the unsafe region at tolerance 0 (a row with a strict inequality, which a VNN-LIB file can state, must hold strictly). The output `y` is the output of that run.
 
+Where a VNN-LIB file states its specification over real numbers, the output is compared with each decimal as the file writes it. With `(assert (>= Y_0 1.00000000000000001))` an output 1 is no counterexample, although 1 is the float64 number nearest to that decimal. For an input there is one convention: where the file compares inputs alone, a value that is the float64 number nearest to a decimal counts as that decimal. Without it, an input that the file fixes at 0.1 would have no value, and so no counterexample. A comparison that also reads an output takes the number that the network got.
+
 The argument `counterexample_box` sets where the input must lie:
 
 - `'as_written'` (the default): the point fed to the model lies in the box of the specification. A float32 network with an input fixed at a value that is no float32 number, such as 0.1, then has no counterexample.

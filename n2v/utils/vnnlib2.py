@@ -55,6 +55,14 @@ text is no float64 number, the reader therefore gives the property a second
 time under the key `'outward'`, with those decimals rounded outward too. A
 name of a floating-point type keeps the nearest number.
 
+The nearest float64 can also accept a point that the text rejects:
+`Y0 >= 1.00000000000000001` is stored with the number 1. So a row over one
+real output is closed where its number satisfies the text and strict where it
+does not, and a counterexample satisfies the kept assertions in fractions
+(`holds_as_written`). An input that is the nearest float64 of a decimal of the
+text counts as that decimal in a comparison of inputs alone, since an input
+that the text fixes at 0.1 would have no value otherwise.
+
 Three kinds of property are told apart by what the text holds, never by
 the wording of an error: a linear property of one network, a property with
 a product of names, a division by a name or `!=` on an output (kept as
@@ -232,12 +240,14 @@ class _Table(NamedTuple):
         index = np.array([places[name][1] for name in self.names])
         upper = np.array([op == "<=" for op in self.ops])
         real = {name: names.is_real(place) for name, place in places.items()}
+        strict = {j: real[self.names[j]] and len(_with_the_nearest(self.ops[j], values[j], self.numbers[j])) == 1
+                  for j in np.flatnonzero(~inside)}
         _read_outward(values, self.numbers, [real[name] for name in self.names], upper, names)
         ends = np.cumsum(self.counts)
         rows: List[List[Row]] = [[] for _ in ends]
         for j, row in zip(np.flatnonzero(~inside), np.searchsorted(ends, np.flatnonzero(~inside), side="right")):
             sign = 1.0 if upper[j] else -1.0
-            rows[row].append(({int(index[j]): sign}, float(sign * values[j] + 0.0), False))
+            rows[row].append(({int(index[j]): sign}, float(sign * values[j] + 0.0), strict[j]))
         cuts = np.concatenate([[0], np.cumsum(inside)[ends - 1]])
         index, upper, values = index[inside], upper[inside], values[inside]
         bounds = [_Bounds(index[a:b], upper[a:b], values[a:b]) for a, b in zip(cuts[:-1], cuts[1:])]
@@ -325,6 +335,7 @@ class _Names:
                 t["dtype"] == "real" for t in tensors for _ in range(t["size"])]
         self.outward = False     # read the decimals of real names outward
         self.rounded = False     # a decimal of a real name was no float64 number
+        self.rounded_equality = False       # and an output is compared with it by `==`
 
     def is_real(self, place: Tuple[str, int]) -> bool:
         return self._real[place[0]][place[1]]
@@ -560,6 +571,21 @@ def _read_outward(values: np.ndarray, texts, real, upper, names: "_Names") -> No
             values[row] = math.nextafter(value, -math.inf) + 0.0
 
 
+def _with_the_nearest(op: str, value: float, text: str) -> str:
+    """The comparison that has the same float64 solutions with `value`, the float64 nearest to the decimal `text`, as
+    `op` has with the decimal: closed if `value` itself is a solution, else strict."""
+    if op in ("==", "!=") or value == Decimal(text):
+        return op
+    return op[0] + "=" * ((value < Decimal(text)) == (op[0] == "<"))
+
+
+class _Decimal(float):
+    """The float64 nearest to a decimal of the text, with the decimal as the fraction it states."""
+
+    def __init__(self, text):
+        self.written = Fraction(text)
+
+
 def _is_float(value) -> bool:
     """Is `value` a float64 number?"""
     try:
@@ -644,6 +670,9 @@ def _with_number(op: str, place: Tuple[str, int], atom,
     kinds = frozenset((place[0],))
     value = _number(atom)
     if names.is_real(place):
+        if place[0] == "out":
+            op = _with_the_nearest(op, value, atom)
+            names.rounded_equality |= op == "==" and Fraction(atom) != value
         if names.outward:
             return _Comparison(op, {place: Fraction(1)}, Fraction(atom),
                                False, kinds)
@@ -856,7 +885,7 @@ def _resolve_term(node, names: _Names):
         if names.outward:
             error = _up(abs(Fraction(node) - Fraction(value)))
             return ("const", value, error) if error else ("const", value)
-        return ("const", value)
+        return ("const", _Decimal(node) if names.any_real() else value)
     if not node or not isinstance(node[0], str) or node[0] not in _ARITH:
         raise VNNLibParseError(f"no arithmetic term: {_short(node)}")
     if len(node) < (3 if node[0] == "/" else 2):
@@ -925,6 +954,47 @@ def evaluate_ast(node, x, y, dtype=None):
     return {"<=": args[0] <= args[1], "<": args[0] < args[1],
             ">=": args[0] >= args[1], ">": args[0] > args[1],
             "==": args[0] == args[1], "!=": args[0] != args[1]}[op]
+
+
+def holds_as_written(result: Dict, x, y) -> bool:
+    """`evaluate_nonlinear` in fractions, with the decimals of real names as the text writes them. In a comparison of
+    inputs alone, an input that is the float64 nearest to a decimal of such comparisons, or to its opposite, counts as
+    that number. A comparison that reads an output takes the inputs that the network got."""
+    alone, stack = [], list(result["assertions"])
+    while stack:
+        node = stack.pop()
+        if node[0] in ("and", "or"):
+            stack.extend(node[1:])
+        elif not _reads_an_output(node):
+            alone.append(node)
+    written, read, stack = {}, set(), alone
+    while stack:
+        node = stack.pop()
+        if node[0] == "const":
+            written[float(node[1])] = _fraction(node[1])
+        elif node[0] == "var":
+            read.add(node[2])
+        else:
+            stack.extend(node[1:])
+    written = {**{-value: -decimal for value, decimal in written.items()}, **written}
+    as_text = {i: written.get(float(x[i]), float(x[i])) for i in read}
+
+    def holds(node):
+        if node[0] in ("and", "or"):
+            return (all if node[0] == "and" else any)(holds(child) for child in node[1:])
+        return evaluate_ast(node, x if _reads_an_output(node) else as_text, y, _fraction)
+
+    return all(holds(node) for node in result["assertions"])
+
+
+def _reads_an_output(node) -> bool:
+    if node[0] in ("var", "const"):
+        return node[0] == "var" and node[1] != "in"
+    return any(_reads_an_output(child) for child in node[1:])
+
+
+def _fraction(value) -> Fraction:
+    return value.written if isinstance(value, _Decimal) else Fraction(value)
 
 
 def evaluate_nonlinear(result: Dict, x, y, dtype=None) -> bool:
@@ -1021,9 +1091,11 @@ def _keep_assertions_for_sat_checks(result: Dict, text: str, formulas: List,
     - the VNN-COMP 2026 checker evaluates arithmetic in float32, from left
       to right with a rounding after each operation, so a sum of three
       terms or a coefficient other than 1 can hold in float64 and fail
-      there.
+      there;
+    - an output that equals the nearest float64 of a decimal does not equal
+      the decimal (`==` with a real name).
 
-    Without either, every comparison is between two names or a name and a
+    Without these, every comparison is between two names or a name and a
     number. Rounding is monotone, so a point on the stored row also passes
     the checker's float32 comparison. For the same reason the plain bounds
     that `_take_plain_bounds` read are not kept.
@@ -1032,7 +1104,7 @@ def _keep_assertions_for_sat_checks(result: Dict, text: str, formulas: List,
     keeps none."""
     if names.outward:
         return
-    if _has_strict_comparison(text) or _has_arithmetic(text):
+    if names.rounded_equality or _has_strict_comparison(text) or _has_arithmetic(text):
         result["assertions"] = [_resolve_ast(f, names) for f in _trees(formulas)]
 
 

@@ -34,7 +34,7 @@ from n2v.refine.bab import (_eval_mode_model, _finite_input_star,
                             _require_float64_model)
 from n2v.refine.reach_relaxed import extract_layers
 from n2v.refine.types import LinearSpec, RefineResult, Status
-from n2v.refine.witness import clip_to_raw_box
+from n2v.refine.witness import into_input_set
 from n2v.utils.ns_certificate import require_gradual_underflow
 
 logger = logging.getLogger(__name__)
@@ -159,16 +159,17 @@ def verify_refine_input_crown(
     maps only; candidates on non-diagonal maps are discarded), clipped into
     the predicate box, and kept only if it satisfies the ``C alpha <= d``
     rows at zero tolerance -- the same contract as
-    ``is_true_counterexample``. Membership is checked on those predicate
-    coordinates; the rebuilt point ``x = c + alpha * diag`` is not mapped
-    back and re-checked, because that round trip can move a corner one ulp
-    back outside the predicate box and reject exactly the corner
-    counterexamples the projection exists to accept. For box-derived stars
-    (``Box.to_star``, which carries raw bounds) the rebuilt point is snapped
-    into the user's raw float64 box (``clip_to_raw_box``), which is what a
-    zero-tolerance replay checks. Every candidate is then confirmed by a
-    single-input exact forward pass into the closed unsafe region.
+    ``is_true_counterexample``. The rebuilt point ``x = c + alpha * diag`` is
+    rounded, so ``into_input_set`` moves it back into the input set and
+    checks it there over the rationals: into the user's raw float64 box for
+    box-derived stars (``Box.to_star``, which carries raw bounds), which is
+    what a zero-tolerance replay checks, and into the stored set otherwise. A
+    candidate without such a point decides nothing. Every other one is then
+    confirmed by a single-input exact forward pass into the closed unsafe
+    region.
 
+    ``row_rule`` is "argmax" or "argmin" (see ``CrownBatch.margin_report``)
+    and ``device`` a device that torch knows, a ``ValueError`` otherwise.
     ``model`` must be float64 (``TypeError`` otherwise). The counterexample
     checks run on an eval-mode model: a model with a submodule in training
     mode is deep-copied and switched to eval mode first, and the caller's
@@ -205,6 +206,12 @@ def verify_refine_input_crown(
         raise TypeError("spec must be a LinearSpec or a non-empty list of LinearSpec")
     if any(s.g.size == 0 for s in specs):
         raise ValueError("an unsafe region without a row holds every output")
+    if row_rule not in ("argmax", "argmin"):
+        raise ValueError(f"row_rule must be 'argmax' or 'argmin', got {row_rule!r}")
+    try:
+        device = torch.device(device)
+    except RuntimeError as error:
+        raise ValueError(f"torch knows no device {device!r}: {error}") from error
     _require_float64_model(model, "verify_refine_input_crown")
     require_gradual_underflow()
     model = _eval_mode_model(model)
@@ -219,7 +226,9 @@ def verify_refine_input_crown(
     if layers is None:
         layers = extract_layers(model)
     prepared = prepare_layers(layers, device=device)
-    model_device = next(model.parameters()).device
+    # A chain without weights and a plain callable run where the inputs are.
+    weights = model.parameters() if isinstance(model, torch.nn.Module) else ()
+    model_device = next((weight.device for weight in weights), torch.device("cpu"))
 
     # The rows of all regions, stacked. Region s owns the rows of_row == s.
     G = np.vstack([s.G for s in specs])
@@ -236,8 +245,8 @@ def verify_refine_input_crown(
     # the input set -- exactly where corner-only counterexamples live. Map
     # each vertex back to predicate coordinates (diagonal input maps only),
     # clip it into the predicate box, require the C rows at zero tolerance,
-    # and rebuild the input point; the per-point check below snaps it into
-    # the user's raw box like every other witness (clip_to_raw_box).
+    # and rebuild the input point; the per-point check below moves it into
+    # the input set like every other witness (into_input_set).
     c_in = input_star.V[:, 0]
     V_in = input_star.V[:, 1:]
     diag = np.diag(V_in).copy() if V_in.shape[0] == V_in.shape[1] else None
@@ -252,7 +261,7 @@ def verify_refine_input_crown(
 
     def _to_members(X):
         if diag is None:
-            return X, np.zeros(X.shape[0], dtype=bool)
+            return X, X, np.zeros(X.shape[0], dtype=bool)
         nz = diag != 0.0
         A = np.zeros_like(X)
         A[:, nz] = (X[:, nz] - c_in[nz]) / diag[nz]
@@ -261,7 +270,7 @@ def verify_refine_input_crown(
         if input_star.C.size > 0:
             member &= np.all(A @ input_star.C.T <= input_star.d.flatten(),
                              axis=1)
-        return c_in + A * diag, member
+        return c_in + A * diag, A, member
 
     # No rule for the input to halve is best everywhere: on some problems one
     # of the two needs more than ten times the boxes of the other. After
@@ -300,14 +309,16 @@ def verify_refine_input_crown(
         if undecided.size:
             # batched EXACT forward on every undecided box's candidate vertex,
             # projected into the input set (only members can decide SAT)
-            X, member = _to_members(vertices[undecided])
+            X, A, member = _to_members(vertices[undecided])
             with torch.no_grad():
                 Y = model(torch.as_tensor(X, dtype=torch.float64)
                           .to(model_device)).cpu().numpy()
             unsafe = np.logical_and.reduceat(G @ Y.T - g[:, None] <= 0.0, first_row, axis=0)
             hits = np.flatnonzero(unsafe.any(axis=0) & member)
             for h in hits:
-                x = clip_to_raw_box(X[int(h)], input_star)
+                x = into_input_set(X[int(h)], A[int(h)], input_star)
+                if x is None:
+                    continue
                 # SOUNDNESS OF THE WITNESS: the batched GEMM margin rounds
                 # differently from the per-point path the replay uses;
                 # re-validate with a single-input forward at zero tolerance.

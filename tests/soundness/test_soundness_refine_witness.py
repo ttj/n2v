@@ -35,17 +35,17 @@ import pytest
 import torch
 import torch.nn as nn
 
-from n2v.refine import verify_refine
+from n2v.refine import verify_refine, verify_refine_input_crown, verify_refine_phases
 from n2v.refine.types import LinearSpec, Status
 from n2v.refine.witness import (
     certified_prune_wave,
     clip_to_raw_box,
+    into_input_set,
     is_true_counterexample,
     violation_lp,
 )
 from n2v.sets.star import Star
 from tests._oracles import rational as R
-from tests.known_bugs import known_bug
 
 
 # --------------------------------------------------------------------------- #
@@ -560,6 +560,55 @@ def test_ce_checks_the_rows_of_an_input_star_without_a_box():
 
 
 # --------------------------------------------------------------------------- #
+# A witness is a point of the input set, over the rationals                     #
+# --------------------------------------------------------------------------- #
+def _drivers():
+    return {"input splits": lambda S, net, spec: verify_refine_input_crown(S, net, spec, node_budget=200),
+            "refine": lambda S, net, spec: verify_refine(S, net, spec, node_budget=200),
+            "phase splits": lambda S, net, spec: verify_refine_phases(S, net, [spec], time_budget=10)}
+
+
+@pytest.mark.parametrize("driver", ["input splits", "refine", "phase splits"])
+@pytest.mark.parametrize("row", [False, True], ids=["box", "row"])
+def test_witness_of_a_star_built_by_hand_lies_in_the_star(driver, row):
+    """The set is 1/5 + 1/10 [-1, 1] as float64 stores the two numbers, given
+    by the predicate box alone or with a row that repeats its upper end. Its
+    top lies below fl(0.2 + 0.1) by 2**-55, so y >= fl(0.2 + 0.1) is not
+    reached. y >= 1/4 is reached, and the point has to lie in the set even
+    where the search starts at the top."""
+    C, d = (np.ones((1, 1)), np.ones(1)) if row else (np.zeros((0, 1)), np.zeros(0))
+    S = _star([0.2], [[0.1]], C, d, [-1.0], [1.0])
+    net, top = _first_coordinate_net(1), Fraction(0.2) + Fraction(0.1)
+    decide = _drivers()[driver]
+    assert Fraction(0.2 + 0.1) > top
+    assert decide(S, net, LinearSpec([[-1.0]], [-(0.2 + 0.1)])).status != Status.SAT
+    found = decide(S, net, LinearSpec([[-1.0]], [-0.25]))
+    assert found.status == Status.SAT
+    x = Fraction(float(np.ravel(found.counterexample_x)[0]))
+    assert Fraction(0.25) <= x <= top
+
+
+def test_input_point_moves_by_rounding_only_and_lies_in_the_set():
+    """``into_input_set`` moves an entry to the next float64 number inside the
+    set, whether its box or a row cuts the point off. An entry that no variable
+    moves keeps its value, and a set without a float64 number has no point."""
+    free = _star([0.2, 0.7], [[0.1], [0.0]], np.zeros((0, 1)), np.zeros(0), [-1.0], [1.0])
+    top = Fraction(0.2) + Fraction(0.1)
+    x = into_input_set(np.array([0.2 + 0.1, 0.7]), np.array([1.0]), free)
+    assert x[1] == 0.7 and Fraction(x[0]) <= top < Fraction(np.nextafter(x[0], 1.0))
+    # The same end from the row alpha <= 1, and the box does not say so.
+    cut = _star([0.2], [[0.1]], np.array([[1.0]]), np.array([1.0]), [-2.0], [2.0])
+    x = into_input_set(np.array([0.2 + 0.1]), np.array([1.0]), cut)
+    assert Fraction(x[0]) <= top < Fraction(np.nextafter(x[0], 1.0))
+    # Two rows fix the variable at 1, where the entry is no float64 number.
+    fixed = _star([0.2], [[0.1]], np.array([[1.0], [-1.0]]), np.array([1.0, -1.0]), [-2.0], [2.0])
+    assert into_input_set(np.array([0.2 + 0.1]), np.array([1.0]), fixed) is None
+    # One number, and not one of float64: 1 + 2**-60.
+    thin = _star([1.0], [[2.0 ** -60]], np.zeros((0, 1)), np.zeros(0), [1.0], [1.0])
+    assert into_input_set(np.array([1.0]), np.array([1.0]), thin) is None
+
+
+# --------------------------------------------------------------------------- #
 # clip_to_raw_box                                                               #
 # --------------------------------------------------------------------------- #
 def test_clip_snaps_corners_of_a_box_with_a_zero_width_coordinate():
@@ -786,16 +835,11 @@ def test_verify_refine_witness_of_a_plain_box_is_a_member_of_the_input_star():
     assert R.member(R.star(S), [Fraction(v) for v in x])
 
 
-@known_bug(19, "verify_refine accepts a counterexample by checking its predicate "
-           "point against the input star's rows in float64, then returns the "
-           "input x = c + V alpha rounded to nearest; for an input star that is "
-           "not a plain box (no raw-box snap) x can lie outside the input star, "
-           "so SAT comes with a witness that a zero-tolerance replay rejects")
 def test_verify_refine_witness_of_a_cut_box_is_a_member_of_the_input_star():
     """On a box cut by a half-space, the counterexample of an always-unsafe
     property must be a member of the input star at zero tolerance, decided
     exactly in rationals (``tests/_oracles/rational.py``) on the returned
-    point. Today the float64 rebuild of the vertex witness lands outside it."""
+    point, although the float64 rebuild of the vertex lands outside it."""
     S, d = _cut_box_instance()
     net = nn.Sequential(nn.Linear(3, 1)).double()
     with torch.no_grad():

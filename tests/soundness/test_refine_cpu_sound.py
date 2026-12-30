@@ -49,7 +49,6 @@ from n2v.refine import (
     verify_refine_input_crown,
 )
 from tests._oracles import rational as R
-from tests.known_bugs import known_bug
 
 
 # --------------------------------------------------------------------------- #
@@ -551,12 +550,6 @@ def test_witness_respects_a_binding_input_row(cut, config, cpu_engine):
     _assert_honest_witness(res, net, spec, rows, pieces)
 
 
-@known_bug(19, "verify_refine rebuilds the SAT witness as x = c + V alpha "
-                 "rounded to nearest and snaps it only into a plain box, so "
-                 "on an input star with a binding row in normalised "
-                 "coordinates the returned x lies outside the star by about "
-                 "one ulp (here 5 x0 + x1 = 1 + 2^-52 against the row "
-                 "5 x0 + x1 <= 1): an invalid witness at zero tolerance")
 def test_sat_witness_is_a_member_of_a_box_star_cut_by_a_row():
     """The box star of ``from_bounds`` (normalised predicate coordinates,
     c = (-1, 1), V = diag(2, 3/2)) cut by the row 10 a0 + 3/2 a1 <= 5, which
@@ -585,9 +578,7 @@ def test_sat_witness_is_a_member_of_a_box_star_cut_by_a_row():
              base.predicate_ub)
     net = _dyadic_net()
     res = verify_refine(S, net, spec, FaithfulSelector(), **_CONFIGS["cpu"])
-    if res.status is Status.UNSAT:
-        # a false UNSAT is another defect: the marker must not absorb it
-        pytest.fail(f"false UNSAT on a reached instance: {res}")
+    assert res.status is Status.SAT, res
     _assert_honest_witness(res, net, spec, rows, pieces)
 
 

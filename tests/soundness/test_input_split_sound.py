@@ -51,7 +51,6 @@ from n2v.refine.crown_bounds import (CrownBatch, _backward, _relu_relax,
 from n2v.refine.reach_relaxed import LinearLayer, ReluLayer, extract_layers
 from n2v.refine.types import LinearSpec, Status
 from tests._oracles import rational as Q
-from tests.known_bugs import DID_NOT_RAISE, known_bug
 from tests.unit.refine.conftest import seq_net
 
 
@@ -1239,9 +1238,6 @@ class TestInputSplitEngine:
         with pytest.raises(exc):
             verify_refine_input_crown(S, net, spec)
 
-    @known_bug(19, "an unknown row_rule string (a typo such as 'ARGMAX') is "
-                   "accepted and silently runs the 'argmin' rule",
-               raises=DID_NOT_RAISE)
     def test_unknown_row_rule_is_refused(self):
         """``row_rule`` has two values; any other string must raise
         ``ValueError``, not select one of them silently."""
@@ -1251,9 +1247,6 @@ class TestInputSplitEngine:
                                       LinearSpec([[1.0]], [-1e9]),
                                       row_rule="ARGMAX")
 
-    @known_bug(23, "an unknown device string reaches torch, which raises "
-                   "RuntimeError instead of a ValueError refusal",
-               raises=RuntimeError)
     def test_unknown_device_is_refused(self):
         with pytest.raises(ValueError):
             verify_refine_input_crown(Star.from_bounds(-np.ones(2), np.ones(2)),
@@ -1261,34 +1254,27 @@ class TestInputSplitEngine:
                                       LinearSpec([[1.0]], [-1e9]),
                                       device="no-such-device")
 
-    @pytest.mark.parametrize("model", [
-        "identity-with-parameters",
-        pytest.param("identity-without-parameters", marks=known_bug(
-            19, "the driver reads the model device from next(model.parameters()) "
-                "and raises StopIteration on a parameterless chain (and "
-                "AttributeError on a plain callable with layers=), where "
-                "verify_refine answers", raises=StopIteration))])
+    @pytest.mark.parametrize("model", ["identity-with-parameters", "identity-without-parameters",
+                                       "plain-callable"])
     def test_identity_chain_is_answered(self, model):
-        """An identity network, as a Linear layer with identity weights or as
-        a chain with no parameter at all (``nn.Flatten`` alone, which
-        ``extract_layers`` accepts): y0 <= 1/2 is reached on [-1, 1]^2 at the
-        corner (-1, -1), so the answer is SAT with a real witness."""
-        net = (_identity(2) if model == "identity-with-parameters"
-               else nn.Sequential(nn.Flatten()).double())
+        """An identity network, as a Linear layer with identity weights, as a
+        chain with no parameter at all (``nn.Flatten`` alone, which
+        ``extract_layers`` accepts) or as a function with its ``layers``:
+        y0 <= 1/2 is reached on [-1, 1]^2 at the corner (-1, -1), so the
+        answer is SAT with a real witness."""
+        net, options = _identity(2), {}
+        if model == "identity-without-parameters":
+            net = nn.Sequential(nn.Flatten()).double()
+        elif model == "plain-callable":
+            net, options = (lambda x: x), {"layers": extract_layers(net)}
         res = verify_refine_input_crown(Star.from_bounds(-np.ones(2), np.ones(2)),
                                         net, LinearSpec([[1.0, 0.0]], [0.5]),
-                                        node_budget=100)
+                                        node_budget=100, **options)
         assert res.status == Status.SAT
         _assert_real_witness(res, [([[1.0, 0.0], [0.0, 1.0]], [0.0, 0.0], False)],
                              [[1.0, 0.0]], [0.5], [-1.0, -1.0], [1.0, 1.0], net)
 
-    @pytest.mark.parametrize("centre", [
-        "dyadic",
-        pytest.param("not-dyadic", marks=known_bug(
-            19, "on an input star without raw bounds the SAT witness is the "
-                "corner rebuilt as fl(c + r) and not checked against the set: "
-                "with c = 0.2, r = 0.1 it is 0.30000000000000004, one ulp "
-                "outside the set, and a truly safe problem is answered SAT"))])
+    @pytest.mark.parametrize("centre", ["dyadic", "not-dyadic"])
     def test_witness_lies_in_a_directly_built_input_star(self, centre):
         """A star built directly as c + r alpha, alpha in [-1, 1]^2 (no raw
         box to snap into), identity network, unsafe y0 >= t with

@@ -21,7 +21,7 @@ import numpy as np
 import onnxruntime as ort
 
 from n2v.specs.types import in_unsafe_region
-from n2v.utils.vnnlib2 import evaluate_nonlinear
+from n2v.utils.vnnlib2 import evaluate_nonlinear, holds_as_written
 
 # The numpy type of each floating input type an ONNX model can declare.
 _INPUT_TYPES = {'tensor(float)': np.float32, 'tensor(double)': np.float64,
@@ -141,7 +141,7 @@ def check_witness(forward, x, lb, ub, groups=None, *, assertions=None,
             property that is stated by its assertions alone.
         assertions: The reader's result where it kept the assertions of
             the property text (a strict comparison, arithmetic). They are
-            evaluated at the fed point and its output in float64, and in
+            evaluated at the fed point and its output in fractions, and in
             float32 too for a network whose input is not float64.
         input_type: The numpy type of the network's input.
         box: 'as_written': the fed point must lie in [lb, ub], and a
@@ -193,7 +193,7 @@ def check_witness(forward, x, lb, ub, groups=None, *, assertions=None,
     if groups is not None and not in_unsafe_region(y, groups):
         return None
     if assertions is not None:
-        if not evaluate_nonlinear(assertions, x, y):
+        if not holds_as_written(assertions, x, y):
             return None
         if input_type is not np.float64 and not evaluate_nonlinear(assertions, x, y, dtype=np.float32):
             return None
