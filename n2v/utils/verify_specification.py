@@ -23,7 +23,6 @@ found) is produced only by the falsifier lane
 from fractions import Fraction
 import itertools
 import logging
-import math
 from dataclasses import dataclass, replace
 from typing import List, Literal, Optional, Union
 
@@ -105,8 +104,9 @@ class VerificationResult:
             (rank-``ell`` nonconformity score).
         amls_levels_used: AMLS verification method only. Number of
             adaptive levels used; ``None`` for other methods.
-        amls_bounded_eps_2_upper: Bounded-AMLS only. Upper bound on
-            ``epsilon_2`` produced by the bounded-AMLS estimator.
+        amls_bounded_eps_2_upper: Bounded-AMLS only. The estimator's
+            upper value for the unsafe share. An estimate, not a bound: the
+            'UNSAT' rests on independent samples and not on this number.
 
         counterexample_x: SAT only. Input that violates the property.
         counterexample_y: SAT only. Network output at ``counterexample_x``
@@ -181,9 +181,10 @@ class ProbVerifyConfig:
           * ``'amls'``: Adaptive Multi-Level Splitting; detection-style.
             It states no share: its 'UNSAT' means that the search found
             nothing.
-          * ``'amls_bounded'``: bounded variant returning a tight
-            ``epsilon_2`` upper bound. Requires
-            ``amls_bounded_eps_2_target``.
+          * ``'amls_bounded'``: searches the conformal level set by
+            splitting and then certifies ``amls_bounded_eps_2_target``
+            (required) with ``log(beta) / log(1 - target)`` independent
+            samples, 69,075 for 1e-4 and ``beta = 0.001``.
           * ``'amls_bounded_union'``: AMLS-bounded estimating per-group
             union mass directly.
           * ``'is_tilted'``: tilted importance-sampling estimator. It
@@ -229,11 +230,7 @@ class ProbVerifyConfig:
             the *conformal-layer* miscoverage of the
             :class:`ProbabilisticSet`). The joint guarantee is
             ``epsilon_total = 1 - (1 - epsilon)(1 - eps_2_target)``
-            (for 'amls_bounded' with a group of several half-spaces the
-            sum of the members' bounds takes the place of the target
-            where it is larger, and the confidence falls by beta for each
-            further member, averaged over the groups), under the
-            assumption on the learned distribution that
+            under the assumption on the learned distribution that
             :class:`VerificationResult` states;
             ``FlowReachConfig.epsilon`` controls only the conformal layer
             (the calibrated reach set), and this field controls only the
@@ -555,7 +552,6 @@ def _verify_specification_probabilistic(
 
     method = config.method
     q = prob_set.threshold
-    tests = 1     # the tests whose bounds must hold together for an UNSAT
 
     if method == 'scenario':
         result = certify_spec_disjoint(
@@ -617,15 +613,7 @@ def _verify_specification_probabilistic(
         )
         unsat = result.unsat_certified
         eps_2 = config.amls_bounded_eps_2_target
-        if unsat:
-            # The union of a group certified member by member is bounded by
-            # the sum of its members' bounds. Every member of every group
-            # could have passed wrongly, each with the part of beta that its
-            # group has.
-            members = result.per_hs_results[result.certifying_group_idx]
-            eps_2 = max(eps_2, math.fsum(r.pi_upper for r in members))
-            tests = sum(map(len, result.per_hs_results)) / len(result.per_hs_results)
-        n_used = config.n_samples * config.amls_max_levels
+        n_used = config.n_samples * config.amls_max_levels + result.n_independent
         amls_levels = config.amls_max_levels
         # Best-effort: extract bounded diagnostics (struct shape varies
         # slightly between amls_bounded_certify_spec and *_union).
@@ -678,7 +666,7 @@ def _verify_specification_probabilistic(
     # verification layer contributes (eps_2, delta_2=1-beta) when its
     # certify method produces a finite-sample eps_2.
     eps_1 = prob_set.epsilon
-    delta_2 = max(0.0, 1.0 - tests * config.beta)
+    delta_2 = 1.0 - config.beta
     if eps_2 is None:
         epsilon_total = None
     else:

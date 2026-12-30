@@ -2,7 +2,6 @@
 coverage is estimated on outputs that the set has not seen."""
 import numpy as np
 import pytest
-import torch
 
 from n2v import Box, HalfSpace, ProbabilisticSet, flow_reach
 from n2v.probabilistic.flow import (FlowScore, amls_bounded_certify_spec,
@@ -34,16 +33,17 @@ def test_the_groups_share_the_error(certify, count):
     assert alone > bounds([[FAR]], 0.04)[0]
 
 
-def test_the_confidence_counts_every_member_of_every_group():
-    """Three tests in the first group and one in the second, each with half
-    of beta."""
+def test_the_members_of_a_group_are_tested_together():
+    """Two tries, one for each group with half of beta. The independent
+    samples test the union of a group's members, so three members need no
+    further part of beta."""
     region = ProbabilisticSet(FlowScore(Identity()), 1.0, 1000, 999, 0.01, 1)
     config = ProbVerifyConfig(method="amls_bounded", n_samples=200, beta=0.01,
                               amls_bounded_eps_2_target=0.5)
     groups = [{"Hg": [FAR] * 3}, {"Hg": [FAR]}]
     result = verify_specification(region, groups, config=config)
     assert result.verdict == "UNSAT"
-    assert result.delta_total == pytest.approx(region.confidence * (1 - 4 * 0.005), abs=1e-12)
+    assert result.delta_total == pytest.approx(region.confidence * (1 - 0.01), abs=1e-12)
 
 
 @pytest.mark.parametrize("seed", [None, 0, 5])

@@ -47,7 +47,7 @@
 | [`n2v.flow_reach`](https://sammsaski.github.io/n2v/how-to/probabilistic/bound-a-black-box-model.html) | A learned flow and conformal calibration. Returns a set that need not be convex | [n2v/probabilistic/flow/reach.py](https://github.com/sammsaski/n2v/blob/main/n2v/probabilistic/flow/reach.py) |
 | [Surrogates](https://sammsaski.github.io/n2v/how-to/probabilistic/choose-the-surrogate-and-the-sample-sizes.html) | Mean of the samples, or projection on their convex hull | [n2v/probabilistic/surrogates/clipping_block.py](https://github.com/sammsaski/n2v/blob/main/n2v/probabilistic/surrogates/clipping_block.py) |
 | [`n2v.probabilistic.conformal.conformal_inference`](https://sammsaski.github.io/n2v/overview/probabilistic-reachability.html) | Scores, threshold and confidence | [n2v/probabilistic/conformal.py](https://github.com/sammsaski/n2v/blob/main/n2v/probabilistic/conformal.py) |
-| Rare events | Adaptive multilevel splitting for small probabilities on a flow set | [n2v/probabilistic/flow/amls_bounded.py](https://github.com/sammsaski/n2v/blob/main/n2v/probabilistic/flow/amls_bounded.py) |
+| Rare events | Search for rare unsafe outputs of a flow set by multilevel splitting, certified with independent samples | [n2v/probabilistic/flow/amls_bounded.py](https://github.com/sammsaski/n2v/blob/main/n2v/probabilistic/flow/amls_bounded.py) |
 
 **Results**
 

@@ -12,12 +12,14 @@ The promise. The unsafe set of a half-space is U = {y : G y <= g} (every row
 holds); a group of half-spaces is their union. An estimator returns
 ``pi_hat``, an estimate of the mass of U under the flow (for the bounded
 variants: under the standard Gaussian latent restricted to the ball
-``||z|| <= q``), and ``pi_upper``, documented as a (1 - beta) upper bound on
-that mass; ``detected_unsafe`` says that a sample landed in U, and
+``||z|| <= q``), and ``pi_upper``, a (1 - beta) upper bound on that mass when
+the first level already hits U and an estimate after further levels;
+``detected_unsafe`` says that a sample landed in U, and
 ``worst_y`` is then a point of U. A certificate (``unsat_certified``, verdict
-UNSAT) says "the unsafe mass is at most the target" and is given only when
-the run did not detect U and its upper bound supports the target; a run that
-could not estimate must not be read as "the mass is zero".
+UNSAT) says "the unsafe mass is at most the target". It is given only when
+the run did not detect U and enough independent samples of the ball all miss
+U (issue #170); a run that could not estimate must not be read as "the mass
+is zero".
 ``amls_certify_spec`` is documented as a detector: its ``unsat_certified``
 means "some group had no detection", and the verdict built on that is
 registry PROB-8 (``tests/contracts/test_probabilistic_contract.py``).
@@ -48,6 +50,7 @@ Convention: SAT = unsafe; the unsafe region is ``G y <= g``.
 """
 
 import math
+from fractions import Fraction
 from functools import lru_cache
 from types import SimpleNamespace
 
@@ -999,8 +1002,7 @@ def test_returned_estimate_and_bound_follow_the_documented_formulas(config):
 # --------------------------------------------------------------------------- #
 _STALL = "a chain that cannot move (n_mcmc_steps=0) still credits a factor " \
          "quantile per level, so a run that never left its first sample " \
-         "reports a bound near quantile ** max_levels (1.6e-28) and is " \
-         "certified for a set of mass 1.3e-3"
+         "reports an estimate near quantile ** max_levels (1.6e-28)"
 
 
 def _stall_outcome(route, steps, seed):
@@ -1024,9 +1026,9 @@ def _stall_outcome(route, steps, seed):
     ("estimator", 10),
     pytest.param("estimator", 0, marks=known_bug(13, _STALL)),
     ("amls_bounded", 10),
-    pytest.param("amls_bounded", 0, marks=known_bug(13, _STALL)),
+    ("amls_bounded", 0),
     ("amls_bounded_union", 10),
-    pytest.param("amls_bounded_union", 0, marks=known_bug(13, _STALL)),
+    ("amls_bounded_union", 0),
 ])
 def test_a_chain_that_cannot_move_is_not_read_as_a_tiny_mass(route, steps,
                                                              cpu_only):
@@ -1043,9 +1045,9 @@ def test_a_chain_that_cannot_move_is_not_read_as_a_tiny_mass(route, steps,
     A correct implementation fails: the certificate needs a bound below the
     target, i.e. below the true mass, which beta = 1e-7 allows with
     probability 1e-7 per seed; the unbounded bound is 7.7 standard deviations
-    from 1e-4 times the mass (see the rare-set cases). Today seed 0 already
-    fails: pi_upper 5e-27 for the estimator and UNSAT for both bounded
-    methods (UNSAT in 9 of 10 seeds at beta = 0.001)."""
+    from 1e-4 times the mass (see the rare-set cases). Before issue #170
+    seed 0 already failed: pi_upper 5e-27 for the estimator (still so) and
+    UNSAT for both bounded methods."""
     for seed in range(5):
         try:
             outcome, mass = _stall_outcome(route, steps, seed)
@@ -1061,47 +1063,32 @@ def test_a_chain_that_cannot_move_is_not_read_as_a_tiny_mass(route, steps,
                 f"mass {mass:.3e} in the ball (n_mcmc_steps={steps})")
 
 
-_CLT = "the bound after splitting levels uses the variance K(1-rho)/(rho N) " \
-       "of independent sampling at every level, while the measured spread " \
-       "of log(pi_hat / p) is several times larger (0.86 against 0.16 at " \
-       "N = 1000), so the stated (1 - beta) bound lies below the true mass " \
-       "in 8 to 10 % of runs at N = 200 and 20 to 35 % at the default N, " \
-       "at beta = 0.001"
+@pytest.mark.parametrize("kind,route,steps", [
+    ("bounded", amls_bounded_certify_spec, 10), ("union", amls_bounded_certify_spec_union, 10),
+    ("bounded", amls_bounded_certify_spec, 0), ("union", amls_bounded_certify_spec_union, 0)])
+def test_the_estimate_of_the_levels_may_miss_and_the_certificate_does_not(kind, route, steps):
+    """After the first level ``pi_upper`` is an estimate and may lie below the
+    true mass (2.2e-5 for the cell set, in several of 100 runs with N = 200).
+    A certificate at a target of a tenth of a set's mass must not appear in
+    any of 20 runs: the independent samples miss the set of mass 1.32e-3
+    with probability exp(-9.2 * mass / target) < 1e-39."""
+    unsafe, mass = _at_least(A, 3.0), _ball_slab(3.0, math.inf, 4.0)
+    for seed in range(20):
+        r = route(_Shift(), [[FAR, unsafe]], q=4.0, eps_2_target=mass / 10, beta=1e-4,
+                  n_samples_per_level=50, n_mcmc_steps=steps, seed=seed, device="cpu")
+        assert not r.unsat_certified, f"{kind}, seed {seed}: certified at a tenth of the mass {mass:.2e}"
 
 
-@pytest.mark.parametrize("regime,kind", [
-    ("first-level", "bounded"),
-    pytest.param("splitting", "unbounded", marks=known_bug(13, _CLT)),
-    pytest.param("splitting", "bounded", marks=known_bug(13, _CLT)),
-    pytest.param("splitting", "union", marks=known_bug(13, _CLT)),
-])
-def test_upper_bound_holds_the_true_mass_at_the_stated_confidence(regime,
-                                                                  kind):
-    """pi_upper is documented as a (1 - beta) upper bound (for the bounded
-    estimators it is the mass bound of the certificate and of
-    ``eps_2_upper``). Over 100 seeds at the default beta = 0.001, the number
-    of runs whose bound lies below the true mass is Binomial(100, <= 0.001)
-    for a correct bound: 5 or more has probability below 1e-6.
-
-    first-level: a set of mass 0.05 (A @ z >= 1.645 in the ball q = 6),
-    reached by the first sample of 200 (a miss has probability 3.5e-5): the
-    Clopper-Pearson bound keeps its confidence. splitting: the rare set of
-    mass 2.2e-5 of the cells above: today 8 to 10 of 100 runs miss (and 20
-    to 35 % of runs at the default N of 1000 and 2000)."""
-    if regime == "first-level":
-        unsafe, mass = _at_least(A, 1.645), _ball_slab(1.645, math.inf, 6.0)
-    else:
-        unsafe = _wedge(4.0)
-        mass = (norm.sf(4.0) * norm.cdf(0.5) if kind == "unbounded"
-                else _ball_wedge(4.0, 6.0))
-    arg = [FAR, unsafe] if kind == "union" else unsafe
+def test_the_bound_of_the_first_level_keeps_its_confidence():
+    """A set of mass 0.05 (A @ z >= 1.645 in the ball q = 6), reached by the
+    first sample of 200 (a miss has probability 3.5e-5): ``pi_upper`` is the
+    Clopper-Pearson bound there. Over 100 seeds at beta = 0.001 the number of
+    runs below the true mass is Binomial(100, <= 0.001)."""
+    unsafe, mass = _at_least(A, 1.645), _ball_slab(1.645, math.inf, 6.0)
     threshold = next(m for m in range(101) if binom.sf(m - 1, 100, 0.001) <= 1e-6)
     misses = [seed for seed in range(100)
-              if _estimate(kind, _Shift(), arg, q=6.0, n_samples_per_level=200,
-                           seed=seed).pi_upper < mass]
-    assert len(misses) < threshold, (
-        f"{regime}/{kind}: the bound is below the true mass {mass:.3e} in "
-        f"{len(misses)} of 100 runs at beta = 0.001 (seeds {misses[:10]})")
+              if _estimate("bounded", _Shift(), unsafe, q=6.0, n_samples_per_level=200, seed=seed).pi_upper < mass]
+    assert len(misses) < threshold, f"below the true mass {mass:.3e} in {len(misses)} of 100 runs"
 
 
 _OUT_OF_BALL = "the bounded estimators keep the best level function value " \
@@ -1135,3 +1122,91 @@ def test_a_set_the_ball_cannot_reach_is_not_detected(distance, kind):
             f"{kind}, seed {seed}: detected a set at distance {distance} from "
             f"the ball; witness {r.worst_y}, latent norm "
             f"{np.linalg.norm(r.worst_y - C):.3f} > q = 2")
+
+
+# --------------------------------------------------------------------------- #
+# A certificate rests on independent samples, not on the chains (#170)         #
+# --------------------------------------------------------------------------- #
+def _hills(x, exp):
+    """A wide hill around x = -1.5 that ends below 10, and a narrow one at 2.5."""
+    return (4.0 * exp(-(x + 1.5) ** 2 / 2)
+            + 13.0 * exp(-((x - 2.5) / 0.01) ** 2 / 2))
+
+
+class _Shear(_Shift):
+    """y = (z_1, z_2 + hills(z_1)): a flow whose unsafe mass is an integral."""
+
+    def __init__(self):
+        super().__init__()
+
+    def inverse(self, z, **_ode_options):
+        return torch.stack([z[:, 0], z[:, 1] + _hills(z[:, 0], torch.exp)], 1)
+
+    def forward(self, y, **_ode_options):
+        return torch.stack([y[:, 0], y[:, 1] - _hills(y[:, 0], torch.exp)], 1)
+
+
+_SHEAR_Q = 3.72
+_ABOVE_TEN = HalfSpace(np.array([[0.0, -1.0]]), np.array([[-10.0]]))      # y_2 >= 10
+
+
+def _shear_mass():
+    """P(z_2 + hills(z_1) >= 10 | ||z|| <= q)."""
+    def density(x):
+        r = math.sqrt(max(_SHEAR_Q ** 2 - x * x, 0.0))
+        low = max(10.0 - _hills(x, math.exp), -r)
+        return norm.pdf(x) * max(norm.cdf(r) - norm.cdf(low), 0.0)
+
+    ends = [-_SHEAR_Q, 0.0, 2.4, 2.5, 2.6, _SHEAR_Q]
+    return sum(quad(density, a, b, epsabs=1e-14, limit=400)[0]
+               for a, b in zip(ends, ends[1:])) / _ball_probability(_SHEAR_Q)
+
+
+@pytest.mark.parametrize("certify", [amls_bounded_certify_spec, amls_bounded_certify_spec_union],
+                         ids=["bounded", "union"])
+def test_chains_that_miss_the_unsafe_set_give_no_certificate(certify):
+    """The unsafe mass is 2.5 times the target. The levels climb the wide hill,
+    which never reaches y_2 = 10, so about three of ten runs find nothing. With
+    beta = 0.001 no certificate may appear in 30 runs (probability of one in a
+    correct implementation: at most 0.03)."""
+    mass, target = _shear_mass(), 1e-4
+    assert 2.4 * target < mass < 2.6 * target
+    runs = [certify(_Shear(), [[_ABOVE_TEN]], q=_SHEAR_Q, eps_2_target=target, seed=seed, device="cpu")
+            for seed in range(30)]
+    missed = [seed for seed, r in enumerate(runs) if not r.per_hs_results[0][0].detected_unsafe]
+    assert missed, "every run found the unsafe set, so this case tests nothing"
+    wrong = [seed for seed, r in enumerate(runs) if r.unsat_certified]
+    assert not wrong, f"certified for seeds {wrong}, unsafe mass {mass:.2e} against the target {target:.0e}"
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+@pytest.mark.parametrize("eps,beta", [(1e-2, 1e-3), (1e-3, 1e-3), (0.3, 0.05), (1.0, 1e-3)])
+def test_a_certificate_says_how_many_independent_samples_it_rests_on(eps, beta, groups):
+    """n is the smallest count with (1 - eps) ** n <= beta / groups, checked in
+    exact arithmetic, or one more."""
+    spec = [[FAR]] + [[_at_least(E0, -40.0)]] * (groups - 1)          # out of reach; everywhere
+    r = amls_bounded_certify_spec_union(_Shift(), spec, q=2.5, eps_2_target=eps, beta=beta,
+                                        n_samples_per_level=50, seed=0, device="cpu")
+    assert r.unsat_certified and r.certifying_group_idx == 0
+    n, keep, allowed = r.n_independent, 1 - Fraction(eps), Fraction(beta) / groups
+    assert n >= 1 and keep ** n <= allowed
+    assert n <= 2 or keep ** (n - 2) > allowed
+
+
+def test_the_error_of_a_certificate_is_the_target_and_not_a_product_of_levels():
+    """Two members in one group: they are sampled together, so the unsafe share
+    of their union is at most the target with confidence 1 - beta."""
+    config = ProbVerifyConfig(method="amls_bounded", n_samples=100, seed=1, beta=0.001,
+                              amls_bounded_eps_2_target=0.01)
+    r = verify_specification(_flow_set(_Shift(), 2.5), [FAR, _at_most(E0, -40.0)], config=config)
+    alone = verify_specification(_flow_set(_Shift(), 2.5), FAR, config=config)
+    assert (r.verdict, alone.verdict) == ("UNSAT", "UNSAT")
+    assert r.epsilon_total == alone.epsilon_total and r.delta_total == alone.delta_total
+
+
+@pytest.mark.parametrize("certify", [amls_bounded_certify_spec, amls_bounded_certify_spec_union],
+                         ids=["bounded", "union"])
+@pytest.mark.parametrize("target,message", [(1e-12, "independent samples"), (0.0, "must be > 0")])
+def test_a_target_out_of_reach_is_refused_before_any_run(certify, target, message):
+    with pytest.raises(ValueError, match=message):
+        certify(None, [[FAR]], q=2.5, eps_2_target=target, device="cpu")

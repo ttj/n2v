@@ -691,17 +691,17 @@ def test_a_share_of_one_or_more_never_answers_unsat(fields, share):
 
 
 def test_a_confidence_of_zero_never_answers_unsat():
-    """With beta = 0.6 the two members of the group need a confidence of
-    1 - 1.2 between them, so the stated confidence is 0 and the bound says
-    nothing. With beta = 0.01 the same question is certified."""
+    """A set whose calibration gives no confidence: every bound built on it
+    holds with confidence 0 and says nothing. The same question on the set
+    with its real confidence is certified."""
     unsafe = [_at_least([1.0], 5.0), _at_least([-1.0], 5.0)]
-
-    def answer(beta):
-        return verify_specification(_standard_normal_set(), unsafe, config=ProbVerifyConfig(
-            method="amls_bounded", n_samples=2000, beta=beta, amls_bounded_eps_2_target=0.05))
-
-    assert (answer(0.6).delta_total, answer(0.6).verdict) == (0.0, "UNKNOWN")
-    assert answer(0.01).delta_total > 0.5 and answer(0.01).verdict == "UNSAT"
+    config = ProbVerifyConfig(method="amls_bounded", n_samples=2000, beta=0.01, amls_bounded_eps_2_target=0.05)
+    region = _standard_normal_set()
+    known = verify_specification(region, unsafe, config=config)
+    assert known.delta_total > 0.5 and known.verdict == "UNSAT"
+    region.confidence = 0.0
+    nothing = verify_specification(region, unsafe, config=config)
+    assert (nothing.delta_total, nothing.verdict) == (0.0, "UNKNOWN")
 
 
 @deferred_bug(4, "is_tilted samples the untilted prior, so the tilt changes "
@@ -1037,14 +1037,12 @@ def test_bounded_amls_states_its_target_and_its_upper_bound(
 ])
 def test_bounded_amls_states_the_bound_of_the_whole_certifying_group(method):
     """The unsafe region is the OR of y0 >= 5 and y1 >= 5, both beyond the
-    disc, so every chain gives the closed-form bound u of ``_amls_upper``
-    and the target is 1.5 u. 'amls_bounded' bounds each member on its own,
-    so the union of the two is bounded only by 2 u (union bound); stating
-    epsilon_2 = 1.5 u claims less than the run supports (one-sided, exact).
-    A correct method states at least 2 u or answers UNKNOWN.
-    'amls_bounded_union' runs one chain on the union, whose bound u is at
-    most the target: its UNSAT stating 1.5 u is supported (the passing
-    neighbour, same reference)."""
+    disc, so every chain gives the closed-form estimate u of ``_amls_upper``
+    and the target is 1.5 u. The chains look at the members one by one or
+    together. What the answer states must come from the independent samples of
+    the ball, which test the union: with n of them, none unsafe, a share above
+    the target has probability (1 - target) ** n, and that must be at most
+    beta (exact, in 50 digits)."""
     beta = 1e-6
     u = _amls_upper(beta)
     result = verify_specification(
@@ -1052,12 +1050,11 @@ def test_bounded_amls_states_the_bound_of_the_whole_certifying_group(method):
         config=ProbVerifyConfig(method=method, n_samples=200,
                                 amls_max_levels=5, beta=beta, seed=0,
                                 amls_bounded_eps_2_target=1.5 * u))
-    if result.verdict == "UNKNOWN":
-        return
-    group_bound = 2 * u if method == "amls_bounded" else u
-    assert mpmath.mpf(result.epsilon_total) >= _joint(group_bound), (
-        f"epsilon_total {result.epsilon_total}; the group's members are "
-        f"bounded by {group_bound} together")
+    assert result.verdict == "UNSAT"
+    _assert_documented_epsilon_total(result, 1.5 * u)
+    _assert_joint_confidence(result, _disc_set(), beta)
+    independent = result.n_samples_used - 200 * 5
+    assert independent > 0 and (1 - mpmath.mpf(1.5 * u)) ** independent <= beta
 
 
 @pytest.mark.parametrize("method", ["amls", "is_tilted"])

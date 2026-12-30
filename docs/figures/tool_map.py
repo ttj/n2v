@@ -64,7 +64,7 @@ PARTS = {
         "flow": ("n2v.flow_reach", "n2v.flow_reach", "n2v/probabilistic/flow/reach.py", "how-to/probabilistic/bound-a-black-box-model", "A learned flow and conformal calibration. Returns a set that need not be convex"),
         "surrogates": ("surrogates", None, "n2v/probabilistic/surrogates/clipping_block.py", "how-to/probabilistic/choose-the-surrogate-and-the-sample-sizes", "Mean of the samples, or projection on their convex hull"),
         "calibration": ("calibration", "n2v.probabilistic.conformal.conformal_inference", "n2v/probabilistic/conformal.py", "overview/probabilistic-reachability", "Scores, threshold and confidence"),
-        "rare": ("rare events", None, "n2v/probabilistic/flow/amls_bounded.py", None, "Adaptive multilevel splitting for small probabilities on a flow set"),
+        "rare": ("rare events", None, "n2v/probabilistic/flow/amls_bounded.py", None, "Search for rare unsafe outputs of a flow set by multilevel splitting, certified with independent samples"),
     },
     "Results": {
         "verifyresult": ("VerifyResult", "n2v.VerifyResult", "n2v/results.py", "overview/what-a-result-means", "Verdict, counterexample, reason and one record per stage"),

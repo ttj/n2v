@@ -21,12 +21,18 @@ proposal with ``||z'|| > q``. This is the standard Modified
 Metropolis Algorithm of Au-Beck 2001 with the in-ball indicator
 conjoined to the level-set indicator.
 
-The Cérou-Guyader 2007 / 2016 fluctuation analysis carries over: the
-estimator ``pi_hat = ρ^K · frac_in_U`` is asymptotically Gaussian with
-variance ``σ² = pi^2 · K(1-ρ)/(ρN)``. The corresponding (1-β) upper
-confidence bound is ``pi_upper = pi_hat · exp(z_β · √(K(1-ρ)/(ρN)))``,
-unchanged from :mod:`amls`. See §3.3 of the design document for the
-full derivation.
+The estimate is ``pi_hat = ρ^K · frac_in_U``. ``pi_upper = pi_hat ·
+exp(z_β · √(K(1-ρ)/(ρN)))`` is the upper end of its interval in the
+large-sample limit of Cérou and Guyader (2007, 2016), unchanged from
+:mod:`amls`. **Both are estimates, not bounds.** The limit needs levels
+that lead to the unsafe set and a chain that mixes, which nobody can
+check for a learned flow, and a run stops as soon as few samples are
+unsafe, so its last factor varies more than the formula says. Only a
+hit in the first level is counted exactly (Clopper-Pearson).
+
+A certificate therefore does not rest on the chains. They are the search.
+If they find nothing, the certify functions draw independent samples of
+the ball and use :func:`_certify_with_independent_samples`.
 
 Public functions:
     * :func:`amls_bounded_estimate_halfspace_mass` — single HalfSpace.
@@ -42,11 +48,11 @@ Public functions:
 
 The verdict logic for ``amls_bounded_certify_spec`` differs from
 ``amls_certify_spec`` in two ways: (a) the chain is constrained to
-``||z|| <= q``, (b) UNSAT certification requires both
-``not detected_unsafe`` AND ``pi_upper <= eps_2_target`` for every
-HalfSpace in some group. The default ``eps_2_target`` is the
-caller-supplied ``alpha`` so the joint multiplicative bound
-``1 - (1-α)(1-ε_2) ≈ 2α`` matches the Phase 5d-style soundness story.
+``||z|| <= q``, (b) an UNSAT needs a group in which the chains found
+nothing and which ``log(β) / log(1 - ε_2)`` independent samples of the ball
+all miss. Such a group holds at most ``ε_2 = eps_2_target`` of the ball's
+mass with confidence ``1 - β``, and the joint bound is
+``1 - (1-α)(1-ε_2)``.
 
 Spec semantics. The ``spec_groups`` argument is interpreted as
 AND-of-OR-of-AND: each ``HalfSpace`` is itself an AND of row
@@ -115,6 +121,9 @@ class AMLSBoundedResult:
     Mirrors :class:`amls.AMLSResult` with one extra field:
     ``adaptive_step_used``, a diagnostic flag reporting whether the
     ε_step adaptive scaling was active for this run.
+
+    ``pi_hat`` and ``pi_upper`` are estimates (see the module's text). They
+    can lie far below the true mass and are no certificate.
     """
     pi_hat: float
     pi_upper: float
@@ -180,7 +189,7 @@ def amls_bounded_estimate_halfspace_mass(
             as the effective step size. Useful when ``q`` is small
             relative to the data dim (high-dim outputs). Default False
             so behavior matches unconstrained AMLS.
-        beta: Confidence parameter for the asymptotic CI upper bound.
+        beta: Sets how far ``pi_upper`` lies above ``pi_hat``.
         seed, t, n_ode_steps, ode_method, ode_atol, ode_rtol, device:
             Same as :func:`amls.amls_estimate_halfspace_mass`.
 
@@ -715,20 +724,16 @@ def amls_bounded_estimate_union_mass(
 class AMLSBoundedSpecResult:
     """Aggregate bounded-AMLS result for a full AND-of-OR-of-AND spec.
 
-    The spec is UNSAT-disjoint iff at least one group has every
-    HalfSpace certified-disjoint, where a HalfSpace is certified
-    iff (a) bounded AMLS did not detect a witness and (b) the
-    asymptotic upper bound ``pi_upper <= eps_2_target``.
+    ``unsat_certified`` says that some group holds at most
+    ``eps_2_target`` of the ball's mass, with confidence ``1 - beta``.
+    It rests on ``n_independent`` independent samples of the ball, none
+    of them in the group (:func:`_group_passes_independent_samples`).
+    The chains come before that as a search: a group in which they find
+    a point, or whose ``pi_upper`` is above the target, is not certified.
 
-    Compared to :class:`amls.AMLSSpecResult`:
-
-    * ``unsat_certified`` here uses both ``not detected_unsafe`` AND
-      ``pi_upper <= eps_2_target``. The unconstrained-AMLS version
-      uses only ``not detected_unsafe`` and reports
-      ``epsilon_2 = 0.0`` upstream, which loses the rare-event
-      probability bound entirely. Bounded AMLS is intended for
-      callers that want to compose with a multiplicative joint
-      bound ``1 - (1-α)(1-ε_2)``.
+    ``eps_2_upper`` and the ``pi_hat`` and ``pi_upper`` of the single runs
+    are estimates. They can be far below the true mass when the chains do
+    not reach the unsafe set.
     """
     unsat_certified: bool
     detected_any: bool
@@ -737,6 +742,71 @@ class AMLSBoundedSpecResult:
     per_hs_results: List         # list[list[AMLSBoundedResult]]
     spec_groups: List
     certifying_group_idx: Optional[int] = None   # the group the UNSAT rests on
+    n_independent: int = 0       # independent samples behind the UNSAT
+
+
+def _independent_samples_needed(eps: float, beta: float) -> int:
+    """The smallest ``n`` with ``(1 - eps) ** n <= beta``, or one more.
+
+    If a set holds more than ``eps`` of the mass, ``n`` independent samples
+    all miss it with probability at most ``(1 - eps) ** n``.
+    """
+    if not eps > 0.0:
+        raise ValueError(f'eps_2_target must be > 0, got {eps}')
+    if eps >= 1.0:
+        return 1
+    # The quotient is off by a few units in the last place at most.
+    n = math.log(beta) / math.log1p(-eps) * (1.0 + 1e-14)
+    if n > 1e9:
+        raise ValueError(f'eps_2_target={eps:g} needs {n:.1e} independent samples of the flow, '
+                         'more than the limit of 1e9: choose a larger target')
+    return max(1, math.ceil(n))
+
+
+def _group_passes_independent_samples(
+    flow_ode, group, *, q, n, batch, seed, dev, **ode_options,
+) -> bool:
+    """Do ``n`` new independent samples of the ball all miss the group?
+
+    The samples follow the normal law restricted to ``||z|| <= q``, the law
+    that the calibrated set has.
+    """
+    halfspaces = [(torch.as_tensor(np.asarray(hs.G, dtype=np.float32), device=dev),
+                   torch.as_tensor(np.asarray(hs.g, dtype=np.float32).flatten(), device=dev))
+                  for hs in group]
+    dim = halfspaces[0][0].shape[1]
+    if hasattr(flow_ode, 'to'):
+        flow_ode = flow_ode.to(dev)
+    if seed is not None:
+        np.random.seed(seed)
+    while n > 0:
+        size = min(n, batch)
+        z = sample_truncated_gaussian_ball(q=q, dim=dim, n_samples=size).astype(np.float32)
+        y = _push_through_flow(flow_ode, torch.as_tensor(z, device=dev), **ode_options)
+        if not bool((_phi_union_torch(y, halfspaces) > 0.0).all()):
+            return False
+        n -= size
+    return True
+
+
+def _certify_with_independent_samples(
+    flow_ode, spec_groups, per_hs_results, *, q, n, eps_2_target, seed, batch, dev, **ode_options,
+):
+    """``(index, n)`` of the first group that the chains and ``n`` independent samples leave without a hit.
+
+    Splitting alone cannot certify. Without assumptions on the flow, a set of
+    mass ``eps`` is only excluded by about ``(1 - beta) / eps`` evaluations,
+    because it can lie in a place to which no level leads.
+    """
+    for idx, (group, runs) in enumerate(zip(spec_groups, per_hs_results)):
+        if any(r.detected_unsafe or r.pi_upper > eps_2_target for r in runs):
+            continue
+        # A stream of its own for each group, apart from the ones of the chains.
+        stream = None if seed is None else [int(seed) & 0x7FFFFFFF, idx + 1]
+        if _group_passes_independent_samples(
+                flow_ode, group, q=q, n=n, batch=batch, seed=stream, dev=dev, **ode_options):
+            return idx, n
+    return None, 0
 
 
 def amls_bounded_certify_spec(
@@ -766,22 +836,25 @@ def amls_bounded_certify_spec(
 
     1. Each per-HalfSpace call uses :func:`amls_bounded_estimate_halfspace_mass`
        (in-ball constrained chain).
-    2. Verdict gate per HalfSpace: ``not detected_unsafe AND
-       pi_upper <= eps_2_target``. This makes the joint multiplicative
-       bound ``1 - (1-α)(1-ε_2)`` meaningful — passing implies
-       ``ε_2 ≤ ε_2_target`` for that halfspace.
+    2. A group in which no chain detected anything, with every
+       ``pi_upper <= eps_2_target``, is then tested with
+       ``ceil(log(beta) / log(1 - eps_2_target))`` new independent samples
+       of the ball. If none of them is in the group, its share of the ball
+       is at most ``eps_2_target`` with confidence ``1 - beta``, whatever
+       the flow looks like, and the joint bound
+       ``1 - (1-α)(1-ε_2)`` holds.
 
-    A group is fully disjoint iff every HalfSpace in it passes the
-    above gate. The spec is UNSAT iff at least one group is fully
-    disjoint (the standard OR-of-disjoint-groups dispatch). Every group
-    is a try of its own, so each gets an equal part of ``beta``, and every
-    HalfSpace of a group is tested with that part.
+    The spec is UNSAT iff at least one group passes (the standard
+    OR-of-disjoint-groups dispatch). Every group is a try of its own, so
+    each gets an equal part of ``beta``.
 
     Args:
         q: Conformal radius. Same value used by all HalfSpaces (the
             calibrated set is shared).
         eps_2_target: Target upper bound on the rare-event probability
-            per halfspace. Typical choice: the conformal alpha
+            of a group. The number of independent samples grows with
+            ``1 / eps_2_target``: 6,905 for 1e-3 and 69,075 for 1e-4 at
+            ``beta = 0.001``. Typical choice: the conformal alpha
             (``α=0.001``) so the joint multiplicative bound becomes
             ``1 - (1-α)² ≈ 2α``.
 
@@ -789,7 +862,8 @@ def amls_bounded_certify_spec(
     arguments.
     """
     dev = _resolve_device(device)
-    beta = beta / max(1, len(spec_groups))
+    beta = math.nextafter(beta / max(1, len(spec_groups)), 0.0)
+    n = _independent_samples_needed(eps_2_target, beta)
 
     # SEED=47 convention: every halfspace runs with the same seed. The
     # MCMC chains diverge naturally because their phi functions differ.
@@ -821,35 +895,14 @@ def amls_bounded_certify_spec(
                 eps_2_upper_max = r.pi_upper
         per_hs_results.append(group_results)
 
-    # UNSAT iff some group has every HalfSpace passing the gate.
-    #
-    # Verdict gate: BOTH ``not detected_unsafe`` AND ``pi_upper <=
-    # eps_2_target`` must hold. This is the scenario+mass interpretation
-    # of AMLS verification:
-    #   - ``not detected_unsafe`` is the SCENARIO check: AMLS's
-    #     importance-weighted chain found NO samples in U during its
-    #     search. (AMLS is purpose-built to find rare unsafe samples
-    #     so detection is a meaningful signal even when the
-    #     extrapolated mass bound says they're rare.)
-    #   - ``pi_upper <= eps_2_target`` is the MASS-bound check: the
-    #     (1-beta)-confidence upper bound on the rare-event mass meets
-    #     the joint certificate's target.
-    # Both contribute. The mass bound alone (relaxed gate) caused
-    # ~14% false-UNSAT rate on lsnc_relu and ~40% on metaroom because
-    # the flow's learned density on rare unsafe regions can be small
-    # enough to pass the mass check while AMLS still finds samples
-    # there — exactly the scenario the detected_unsafe gate is
-    # designed to catch. See conversation 2026-05-04 for the audit
-    # that motivated reverting from the relaxed gate back to this
-    # strict scenario+mass gate.
-    certifying_group_idx = None
-    for idx, group_results in enumerate(per_hs_results):
-        if all(
-            (not r.detected_unsafe) and (r.pi_upper <= eps_2_target)
-            for r in group_results
-        ):
-            certifying_group_idx = idx
-            break
+    # Both parts matter. The chains find unsafe sets that are too rare for
+    # the independent samples, and the samples find those that no level
+    # leads to. Only the samples carry the stated error.
+    certifying_group_idx, n_independent = _certify_with_independent_samples(
+        flow_ode, spec_groups, per_hs_results, q=q, n=n, eps_2_target=eps_2_target, seed=seed,
+        batch=max(n_samples_per_level, 4096), dev=dev,
+        t=t, n_steps=n_ode_steps, method=ode_method, atol=ode_atol, rtol=ode_rtol,
+    )
 
     return AMLSBoundedSpecResult(
         unsat_certified=certifying_group_idx is not None,
@@ -859,6 +912,7 @@ def amls_bounded_certify_spec(
         per_hs_results=per_hs_results,
         spec_groups=spec_groups,
         certifying_group_idx=certifying_group_idx,
+        n_independent=n_independent,
     )
 
 
@@ -888,10 +942,8 @@ def amls_bounded_certify_spec_union(
     Mirrors :func:`amls_bounded_certify_spec` but runs a single bounded
     AMLS chain per group on ``phi_union(y) = min_j phi_halfspace_j(y)``
     instead of ``len(group)`` independent chains. The estimator
-    ``pi_hat`` and asymptotic upper bound ``pi_upper`` are then for the
-    *union* of halfspaces in the group — so the gate ``not
-    detected_unsafe AND pi_upper <= eps_2_target`` directly certifies
-    the group disjoint, with no Bonferroni union step needed.
+    ``pi_hat`` and the approximate upper bound ``pi_upper`` are then for the
+    *union* of halfspaces in the group.
 
     Use this for K-disjunct OR groups (cifar100 with 99 other-class
     halfspaces, Exp 4 multi-class). Compared to the per-HalfSpace
@@ -911,7 +963,8 @@ def amls_bounded_certify_spec_union(
     keyword arguments.
     """
     dev = _resolve_device(device)
-    beta = beta / max(1, len(spec_groups))
+    beta = math.nextafter(beta / max(1, len(spec_groups)), 0.0)
+    n = _independent_samples_needed(eps_2_target, beta)
 
     per_hs_results: list = []
     detected_any = False
@@ -940,16 +993,11 @@ def amls_bounded_certify_spec_union(
         if r.pi_upper > eps_2_upper_max:
             eps_2_upper_max = r.pi_upper
 
-    # Same scenario+mass gate as in amls_bounded_certify_spec above:
-    # certify only when AMLS found NO samples in U (scenario check)
-    # AND the formal pi_upper bound is met (mass check).
-    certifying_group_idx = None
-    for idx, group_results in enumerate(per_hs_results):
-        # Each group has exactly one union-mass result.
-        r = group_results[0]
-        if (not r.detected_unsafe) and (r.pi_upper <= eps_2_target):
-            certifying_group_idx = idx
-            break
+    certifying_group_idx, n_independent = _certify_with_independent_samples(
+        flow_ode, spec_groups, per_hs_results, q=q, n=n, eps_2_target=eps_2_target, seed=seed,
+        batch=max(n_samples_per_level, 4096), dev=dev,
+        t=t, n_steps=n_ode_steps, method=ode_method, atol=ode_atol, rtol=ode_rtol,
+    )
 
     return AMLSBoundedSpecResult(
         unsat_certified=certifying_group_idx is not None,
@@ -959,4 +1007,5 @@ def amls_bounded_certify_spec_union(
         per_hs_results=per_hs_results,
         spec_groups=spec_groups,
         certifying_group_idx=certifying_group_idx,
+        n_independent=n_independent,
     )
