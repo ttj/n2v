@@ -14,6 +14,7 @@ from n2v import InputRegion, _budget
 from n2v._api.verify import reach_region
 from n2v.cli import vnnlib_cli
 from n2v.cli.reach import outward
+from n2v.utils.lpsolver import LPFailure
 
 @pytest.fixture
 def make_property(tmp_path):
@@ -135,3 +136,26 @@ def test_a_layer_without_a_rule_is_an_error_message(make_onnx, make_property, ca
     net = make_onnx([helper.make_node("Relu", ["x"], ["y"])], {}, [1, 2], [1, 2])
     code, printed = _reach(capsys, make_property([[(0, 1), (0, 1)]]), "--network", net)
     assert code == 1 and "no rule for the layer Foo" in printed.err and printed.out == ""
+
+
+@pytest.mark.parametrize("error, words", [
+    (LPFailure("the solver gave up"), "the solver gave up"),
+    (MemoryError(), "out of memory"),
+    (RuntimeError("DefaultCPUAllocator: can't allocate memory"), "out of memory")])
+def test_a_solve_without_an_answer_and_a_full_memory_are_error_messages(
+        error, words, relu_net, make_property, tmp_path, capsys, monkeypatch):
+    def reach(*args, **kwargs):
+        raise error
+    monkeypatch.setattr("n2v.cli.reach.reach_region", reach)
+    out = tmp_path / "bounds.csv"
+    code, printed = _reach(capsys, make_property([[(0, 1), (0, 1)]]), "--network", relu_net, "--out", str(out))
+    assert code == 1 and printed.out == "" and not out.exists()
+    assert printed.err.startswith("n2v reach: ") and words in printed.err and "Traceback" not in printed.err
+
+
+def test_a_mistake_in_the_program_is_no_error_message(relu_net, make_property, capsys, monkeypatch):
+    def reach(*args, **kwargs):
+        raise RuntimeError("shapes do not fit")
+    monkeypatch.setattr("n2v.cli.reach.reach_region", reach)
+    with pytest.raises(RuntimeError, match="shapes do not fit"):
+        _reach(capsys, make_property([[(0, 1), (0, 1)]]), "--network", relu_net)

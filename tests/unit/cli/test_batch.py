@@ -5,6 +5,7 @@ crash or take too much memory are stubs in place of `n2v.verify`.
 """
 
 import csv
+import errno
 import gzip
 import json
 import os
@@ -171,7 +172,9 @@ def test_repeats_have_their_own_seeds_and_a_file_sets_the_methods(folder):
 # ---------------------------------------------------------------------------
 
 def _questions(tmp_path, *names, timeout=60.0):
-    return [Question("net", name, timeout, str(tmp_path / "net"), name) for name in names]
+    for name in ("net", *names):
+        (tmp_path / name).touch()
+    return [Question("net", name, timeout, str(tmp_path / "net"), str(tmp_path / name)) for name in names]
 
 
 def _gone(pids, within=10.0):
@@ -257,6 +260,28 @@ def test_a_second_run_does_only_what_is_missing(tmp_path):
     assert sorted((row["vnnlib"], row["verdict"]) for row in rows) == [("a", "error"), ("b", "error"), ("c", "unsat")]
 
 
+@pytest.mark.parametrize("name", ["net", "a"])
+def test_an_answer_for_a_file_that_has_changed_is_not_kept(name, tmp_path):
+    """The table knows a question by the names in the list. A network that was trained further keeps its name, and
+    so does the same benchmark in another folder."""
+    questions = _questions(tmp_path, "a", "b")
+    _run(tmp_path, questions, batch_stubs.answers)
+    before = (tmp_path / "out.csv").read_text()
+    (tmp_path / name).write_text("another content")
+    with pytest.raises(UsageError, match="net a.*--out"):
+        _run(tmp_path, questions, batch_stubs.answers)
+    assert (tmp_path / "out.csv").read_text() == before
+
+
+def test_a_file_that_is_packed_later_is_the_same_file(tmp_path):
+    question, = _questions(tmp_path, "a")
+    _run(tmp_path, [question], batch_stubs.answers)
+    with gzip.open(tmp_path / "net.gz", "wb") as file:
+        file.write((tmp_path / "net").read_bytes())
+    packed = Question("net", "a", 60.0, str(tmp_path / "net.gz"), question.property)
+    assert _run(tmp_path, [packed], batch_stubs.raises)[1][0]["verdict"] == "unsat"
+
+
 def test_a_question_that_runs_again_leaves_the_counterexamples_of_the_others(tmp_path):
     """A user deletes one row to run its question again."""
     _, rows = _run(tmp_path, _questions(tmp_path, "a", "b", "c"), batch_stubs.finds, jobs=1)
@@ -298,6 +323,44 @@ def test_other_settings_or_another_table_are_refused(tmp_path):
     assert (tmp_path / "mine.csv").read_text() == "name,price\nbread,3\n"
 
 
+def test_two_runs_never_write_one_table(tmp_path):
+    """The second run would answer the same questions again, and the table would have two rows for each."""
+    out = tmp_path / "out.csv"
+    with batch.sole_writer(str(out)):
+        with pytest.raises(UsageError, match="another n2v batch writes .*out.csv"):
+            _run(tmp_path, _questions(tmp_path, "a"), batch_stubs.answers)
+        assert not out.exists()
+        with batch.sole_writer(str(tmp_path / "other.csv")):
+            pass
+    code, rows = _run(tmp_path, _questions(tmp_path, "a"), batch_stubs.answers)
+    assert code == 0 and len(rows) == 1 and not list(tmp_path.glob("*.lock"))
+
+
+def test_the_lock_of_a_killed_run_does_not_stop_the_next_one(tmp_path):
+    """The lock file is still there, but the system has released the lock."""
+    (tmp_path / "out.lock").touch()
+    code, rows = _run(tmp_path, _questions(tmp_path, "a"), batch_stubs.answers)
+    assert code == 0 and len(rows) == 1
+
+
+def test_a_file_system_without_locks_does_not_stop_a_run(tmp_path, monkeypatch, capsys):
+    """Some network file systems know no locks. The user is told that nothing guards the table."""
+    import fcntl
+
+    def none(*_):
+        raise OSError(errno.ENOLCK, "No locks available")
+    monkeypatch.setattr(fcntl, "flock", none)
+    code, rows = _run(tmp_path, _questions(tmp_path, "a"), batch_stubs.answers)
+    assert code == 0 and len(rows) == 1 and not list(tmp_path.glob("*.lock"))
+    assert "do not start a second n2v batch" in capsys.readouterr().err
+
+
+def test_a_table_in_a_folder_that_is_not_there_is_refused(tmp_path):
+    with pytest.raises(UsageError, match="there is no folder for"):
+        batch.run(_questions(tmp_path, "a"), str(tmp_path / "none" / "out.csv"), {}, jobs=1, workers=1,
+                  ask=batch_stubs.answers)
+
+
 def _command(folder, stub):
     """A process that runs the first two questions with a stub, as `n2v batch` would."""
     script = folder / "go.py"
@@ -336,6 +399,8 @@ def test_a_stopped_command_leaves_no_process_and_a_table_that_can_go_on(signum, 
         assert process.returncode == 128 + signal.SIGTERM and "goes on from here" in errors
     assert _gone([int(pid_file.read_text())])
     assert [row["verdict"] for row in _rows(folder / "out.csv")] == ["unsat"]
+    with batch.sole_writer(str(folder / "out.csv")):
+        pass                                            # the next run can start
 
 
 # ---------------------------------------------------------------------------

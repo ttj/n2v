@@ -18,11 +18,20 @@ def table(tmp_path):
             writer = csv.writer(file)
             writer.writerow(COLUMNS)
             for (vnnlib, repeat), (verdict, seconds) in rows.items():
-                writer.writerow(["net.onnx", vnnlib, "60", repeat, verdict, seconds, "", "a note", ""])
+                writer.writerow(["net.onnx", vnnlib, "60", repeat, verdict, seconds, "", "a note", "", "1f"])
         if settings:
             path.with_name(f"{name}.settings.json").write_text(json.dumps(settings))
         return str(path)
     return write
+
+
+def _with_files(path, files):
+    """The table with these checksums in its last column."""
+    with open(path, newline="") as file:
+        rows = [row[:-1] + [mark] for row, mark in zip(csv.reader(file), [COLUMNS[-1], *files])]
+    with open(path, "w", newline="") as file:
+        csv.writer(file).writerows(rows)
+    return path
 
 
 def _compare(capsys, *arguments):
@@ -77,6 +86,30 @@ def test_questions_of_one_table_only_and_other_settings_are_named(table, capsys)
     assert "0 gained" in out and "0 lost" in out
 
 
+def test_a_table_of_an_older_version_is_compared(table, capsys):
+    """Tables had no checksums of the files at first. Comparing two versions of n2v is what the command is for."""
+    old = table("old", {("a", 0): ("unknown", 1.0), ("b", 0): ("unsat", 1.0)})
+    with open(old, newline="") as file:
+        rows = [row[:-1] for row in csv.reader(file)]
+    with open(old, "w", newline="") as file:
+        csv.writer(file).writerows(rows)
+    new = table("new", {("a", 0): ("sat", 1.0), ("b", 0): ("unsat", 1.0)})
+    code, out = _compare(capsys, old, new)
+    assert code == 0 and "1 gained\n  net.onnx a: unknown" in out and "0 lost" in out
+
+
+def test_one_name_for_two_files_is_no_question_in_common(table, capsys):
+    """Two answers for two networks with one name neither contradict each other nor count as gained."""
+    old = _with_files(table("old", {("a", 0): ("unsat", 1.0), ("b", 0): ("unknown", 1.0), ("c", 0): ("sat", 1.0)}),
+                      ["1f", "1f", "1f"])
+    new = _with_files(table("new", {("a", 0): ("sat", 1.0), ("b", 0): ("sat", 1.0), ("c", 0): ("sat", 1.0)}),
+                      ["2e", "2e", "1f"])
+    code, out = _compare(capsys, old, new)
+    assert code == 0 and "no contradiction" in out and "0 gained" in out and "1 answered in both" in out
+    assert "2 questions have other files in the second table and are left out, first net.onnx a" in out
+    assert "only in the" not in out
+
+
 def test_one_changed_option_of_a_method_is_one_line(table, capsys):
     methods = [{"falsify": {"method": "strong", "n_steps": 50}}, "backward"]
     other = [{"falsify": {"method": "strong", "n_steps": 70}}, "backward"]
@@ -112,7 +145,7 @@ other,repo/benchmarks/other/2.0/onnx/c.onnx,repo/benchmarks/other/2.0/vnnlib/p1.
 def _batch_table(tmp_path, rows):
     path = tmp_path / "own.csv"
     with open(path, "w", newline="") as file:
-        csv.writer(file).writerows([COLUMNS, *([onnx, vnnlib, "60", 0, verdict, seconds, "", "", ""]
+        csv.writer(file).writerows([COLUMNS, *([onnx, vnnlib, "60", 0, verdict, seconds, "", "", "", "1f"]
                                                for onnx, vnnlib, verdict, seconds in rows)])
     return str(path)
 
@@ -153,6 +186,16 @@ def test_one_name_for_questions_of_two_benchmarks_is_refused(tmp_path, capsys):
     with pytest.raises(SystemExit):
         vnnlib_cli.main(["compare", str(tmp_path / "a.csv"), str(tmp_path / "a.csv")])
     assert "acas/2.0 and in repo/benchmarks/other/2.0" in capsys.readouterr().err
+
+
+def test_one_name_for_two_questions_of_an_own_table_is_refused(tmp_path, capsys):
+    """A list over two benchmarks, next to the official table of one of them. The short names are equal."""
+    (tmp_path / "results.csv").write_text(OFFICIAL)
+    own = _batch_table(tmp_path, [("acas/onnx/a.onnx", "acas/vnnlib/p1.vnnlib", "unsat", 1.0),
+                                  ("twin/onnx/a.onnx", "twin/vnnlib/p1.vnnlib", "sat", 1.0)])
+    with pytest.raises(SystemExit):
+        vnnlib_cli.main(["compare", str(tmp_path / "results.csv"), own])
+    assert "own.csv: a.onnx p1.vnnlib" in capsys.readouterr().err
 
 
 def test_an_unknown_word_of_an_official_table_is_an_error(tmp_path, capsys):

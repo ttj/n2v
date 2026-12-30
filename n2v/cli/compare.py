@@ -71,15 +71,32 @@ def _read(old: str, new: str) -> Tuple[List[Dict[str, str]], List[Dict[str, str]
     if official == [None, None]:
         return tables[0], tables[1]
     names = []
-    for rows in tables:
+    for path, rows in zip((old, new), tables):
+        full: Dict[Tuple[str, str], Tuple[str, str]] = {}
         for row in rows:
-            row["onnx"], row["vnnlib"] = _inside(row["onnx"], "onnx"), _inside(row["vnnlib"], "vnnlib")
-        names.append({(row["onnx"], row["vnnlib"]) for row in rows})
+            before = row["onnx"], row["vnnlib"]
+            name = row["onnx"], row["vnnlib"] = _inside(row["onnx"], "onnx"), _inside(row["vnnlib"], "vnnlib")
+            if full.setdefault(name, before) != before:
+                raise UsageError(f"{path}: {' '.join(name)} is the short name of two questions, {' '.join(full[name])} "
+                                 f"and {' '.join(before)}. Compare one benchmark at a time")
+        names.append(set(full))
     for i, rows in enumerate(official):
         if rows is not None:
             asked = {row["benchmark"] for row in rows if (row["onnx"], row["vnnlib"]) in names[1 - i]}
             tables[i] = [row for row in rows if row["benchmark"] in asked]
     return tables[0], tables[1]
+
+
+def _without_other_files(old: List[Dict[str, str]], new: List[Dict[str, str]]):
+    """The rows of both tables without the questions that have one name and other files, and the names of those. A table
+    of the competition does not tell its files."""
+    marks: Dict[Tuple[str, str], set] = collections.defaultdict(set)
+    for row in [*old, *new]:
+        if row.get("files"):
+            marks[row["onnx"], row["vnnlib"]].add(row["files"])
+    other = {name for name, found in marks.items() if len(found) > 1}
+    kept = [[row for row in rows if (row["onnx"], row["vnnlib"]) not in other] for rows in (old, new)]
+    return *kept, [name for name in marks if name in other]
 
 
 def _settings(path: str) -> Dict[str, Any]:
@@ -123,12 +140,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def command(args: argparse.Namespace) -> int:
     """`n2v compare` with its parsed arguments: print the changes, and return 1 for a contradiction, 0 without one."""
-    old_rows, new_rows = _read(args.old, args.new)
+    old_rows, new_rows, other = _without_other_files(*_read(args.old, args.new))
     old = {(r["onnx"], r["vnnlib"], r["repeat"]): r for r in old_rows}
     new = {(r["onnx"], r["vnnlib"], r["repeat"]): r for r in new_rows}
     both = [(old[key], new[key]) for key in old if key in new]
     if not both:
-        raise UsageError(f"{args.old} and {args.new} have no question in common")
+        raise UsageError(f"{args.old} and {args.new} have no question in common" + (
+            f". {len(other)} have the same name, but other files" if other else ""))
     contradictions = _contradictions([old_rows, new_rows])
     if contradictions:
         plural = "S" if len(contradictions) > 1 else ""
@@ -156,6 +174,9 @@ def command(args: argparse.Namespace) -> int:
     if any(alone):
         print(f"{alone[0]} {'question is' if alone[0] == 1 else 'questions are'} only in the first table, {alone[1]} "
               f"{'is' if alone[1] == 1 else 'are'} only in the second")
+    if other:
+        print(f"{len(other)} {'question has' if len(other) == 1 else 'questions have'} other files in the second table "
+              f"and {'is' if len(other) == 1 else 'are'} left out, first {' '.join(other[0])}")
     changes = changed_settings(_settings(args.old), _settings(args.new))
     if changes:
         print("\nother settings", *(f"  {name}: {a!r}, now {b!r}" for name, a, b in changes), sep="\n")

@@ -30,7 +30,7 @@ results.csv
 
 The run writes three things:
 
-- `results.csv`: one row per question, with the verdict, the seconds, the method that decided, and a note. The rows are in the order in which the questions ended.
+- `results.csv`: one row per question, with the verdict, the seconds, the method that decided, a note, and a checksum of the network and the property. The rows are in the order in which the questions ended.
 - `results.settings.json`: every setting of the run, the version and the commit of n2v, and the computer.
 - `results.counterexamples/`: one file per `sat`, with the input `x` and the output `y`.
 
@@ -106,11 +106,11 @@ other settings
   seed: None, now 7
 ```
 
-A question that is `sat` in one table and `unsat` in the other is a contradiction. It comes first in the output and gives the exit code 1. This finds errors when the version, the method or the seed changes.
+A question that is `sat` in one table and `unsat` in the other is a contradiction. It comes first in the output and gives the exit code 1. This finds errors when the version, the method or the seed changes. Questions with the same name but another network or property are left out, and the output counts them.
 
 In rare cases both answers are right. A `sat` is an output that the network gave when it ran, for most files in float32. An `unsat` is a proof about the network without rounding ([What a result means](../../overview/what-a-result-means.md)). Where the largest output lies closer to the limit than the rounding error of a run, a float32 run can cross the limit although the network itself does not. To check this, run the network on the counterexample in float64 and look at the distance to the limit.
 
-One of the tables, or both, can also be a `results.csv` from the results of [VNN-COMP](https://github.com/VNN-COMP), for example `n2v compare vnncomp/results.csv results.csv`. The questions are matched by their paths inside the folders `onnx` and `vnnlib`, and only the benchmarks that both tables have are compared. The official tables do not hold the time limits. An answer that came after the limit counts here, but not in the scoring of the competition.
+One of the tables, or both, can also be a `results.csv` from the results of [VNN-COMP](https://github.com/VNN-COMP), for example `n2v compare vnncomp/results.csv results.csv`. The questions are matched by their paths inside the folders `onnx` and `vnnlib`, and only the benchmarks that both tables have are compared. If two questions of a table get the same short name this way, the command stops. The official tables do not hold the time limits. An answer that came after the limit counts here, but not in the scoring of the competition.
 
 ## Continue a run
 
@@ -120,7 +120,9 @@ Run the same command again with the same `--out`. The questions that have a row 
 2 answers are in results.csv already, 0 are left
 ```
 
-To run a question again, delete its row. A table never mixes two setups: with other settings, another version of n2v or another computer, the command stops and names the difference. Choose another file for `--out` then.
+To run a question again, delete its row. A table never mixes two setups: with other settings, another version of n2v or another computer, the command stops and names the difference. It also stops when the network or the property of a question that has a row holds other content than before, for example after more training. Choose another file for `--out` then. Weights that an ONNX file keeps in a second file are not part of the checksum.
+
+Only one run at a time writes a table. While it runs, a file such as `results.lock` lies next to the table, and a second run with the same `--out` stops with a message. The lock ends with its run, also when the run is killed, so a lock file that is left over does no harm.
 
 ## Why it works
 

@@ -24,6 +24,7 @@ from n2v.errors import UnsupportedError
 from n2v.nn import NeuralNetwork
 from n2v.specs import Spec
 from n2v.utils.load_vnnlib import load_vnnlib
+from n2v.utils.lpsolver import LPFailure
 
 _DIGITS = 6
 
@@ -97,8 +98,14 @@ def command(args: argparse.Namespace) -> int:
     except _budget.TimeIsUp:
         print(f"n2v reach: the time limit of {args.timeout:g} s was over", file=sys.stderr)
         return 1
-    except (UnsupportedError, OSError, ValueError) as error:
+    except (UnsupportedError, LPFailure, OSError, ValueError) as error:
         print(f"n2v reach: {error}", file=sys.stderr)
+        return 1
+    except (MemoryError, RuntimeError) as error:
+        if not _budget.out_of_memory(error):
+            raise
+        words = " ".join(str(error).split())[:200]
+        print("n2v reach: out of memory" + (f": {words}" if words else ""), file=sys.stderr)
         return 1
     if args.out:
         with open(args.out, "w", newline="", encoding="utf-8") as file:

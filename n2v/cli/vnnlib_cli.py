@@ -13,6 +13,7 @@ library prints can reach stdout.
 
 import argparse
 import contextlib
+import importlib.util
 import multiprocessing
 import os
 import signal
@@ -28,6 +29,8 @@ from n2v.cli.capabilities import CAPABILITIES
 from n2v.cli.settings import DEFAULT_METHODS, UsageError, read_methods
 
 NAME = "n2v: Neural Network Verification Tool for Python/PyTorch"
+# The official parser of the standard, as pyproject.toml states it.
+PARSER = "vnnlib>=1.0.2,<2"
 
 # The time kept back from --timeout for stopping the child and leaving the interpreter.
 _RESERVE_S = 0.5
@@ -241,6 +244,10 @@ def _cores() -> int:
 
 
 def _verify(args) -> int:
+    if importlib.util.find_spec("vnnlib") is None:
+        print(f"n2v: error: n2v verify reads a query with the package vnnlib, which is not installed. "
+              f"Install it with: pip install '{PARSER}'", file=sys.stderr)
+        return 1
     workers = args.workers or _cores()
     # The start of the interpreter counts, but a short limit still leaves a second for the query.
     deadline = None if args.timeout is None else \

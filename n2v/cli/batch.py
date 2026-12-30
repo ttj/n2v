@@ -10,8 +10,11 @@ so a question does not pay for the import, and nothing of one question reaches t
 import argparse
 import ast
 import collections
+import contextlib
 import csv
 import dataclasses
+import functools
+import gzip
 import hashlib
 import json
 import math
@@ -24,12 +27,14 @@ import signal
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from n2v.cli.settings import UsageError, read_config, to_json, verify_options
 
-COLUMNS = ("onnx", "vnnlib", "timeout", "repeat", "verdict", "seconds", "method", "note", "counterexample")
+COLUMNS = ("onnx", "vnnlib", "timeout", "repeat", "verdict", "seconds", "method", "note", "counterexample",
+           "files")
 VERDICTS = ("sat", "unsat", "unknown", "timed-out", "memory", "error")
 _SETTINGS = ("timeout", "seed", "methods", "proof_box", "counterexample_box", "device", "jobs", "workers", "memory",
              "repeat")
@@ -121,22 +126,45 @@ def _file(name: str, folder: Path) -> str:
     raise UsageError(f"there is no file {path}")
 
 
+def _checksum(path: str) -> str:
+    """The checksum of a file, for a packed one that of its content."""
+    total = hashlib.sha256()
+    try:
+        with (gzip.open if path.endswith(".gz") else open)(path, "rb") as file:
+            while block := file.read(2 ** 20):
+                total.update(block)
+    except (OSError, EOFError, zlib.error) as error:
+        raise UsageError(f"cannot read {path}: {error}") from error
+    return total.hexdigest()
+
+
+def _checksums(questions: Sequence[Question]) -> List[str]:
+    """One short checksum per question, over the content of its networks and its property."""
+    of_file = functools.lru_cache(maxsize=None)(_checksum)          # the questions of a list share networks
+    marks = []
+    for question in questions:
+        networks = question.network.values() if isinstance(question.network, dict) else [question.network]
+        parts = "".join(of_file(path) for path in [*networks, question.property])
+        marks.append(hashlib.sha256(parts.encode()).hexdigest()[:16])
+    return marks
+
+
 # ---------------------------------------------------------------------------
 # The table
 # ---------------------------------------------------------------------------
 
 def _rows(path: Path) -> Tuple[List[Dict[str, str]], int, int]:
     """The rows of a table, the bytes of its whole lines, and its bytes. A stopped computer can leave half a row at
-    the end, which is left out."""
+    the end, which is left out. The first tables had no column for the files, which is empty then."""
     try:
         data = path.read_bytes()
     except OSError as error:
         raise UsageError(f"cannot read the table {path}: {error}") from error
     whole = data[:data.rfind(b"\n") + 1]
     rows = list(csv.reader(whole.decode("utf-8", "replace").splitlines()))
-    if not rows or tuple(rows[0]) != COLUMNS or any(len(row) != len(COLUMNS) for row in rows):
+    if not rows or tuple(rows[0]) not in (COLUMNS, COLUMNS[:-1]) or any(len(row) != len(rows[0]) for row in rows):
         raise UsageError(f"{path} is no table of n2v batch")
-    return [dict(zip(COLUMNS, row)) for row in rows[1:]], len(whole), len(data)
+    return [{**dict.fromkeys(COLUMNS, ""), **dict(zip(COLUMNS, row))} for row in rows[1:]], len(whole), len(data)
 
 
 def read_table(path: str) -> List[Dict[str, str]]:
@@ -171,6 +199,40 @@ def changed_settings(old: Mapping[str, Any], new: Mapping[str, Any]) -> List[Tup
     return changed
 
 
+@contextlib.contextmanager
+def sole_writer(path: str):
+    """Hold the lock of a table, the file `<table>.lock` next to it. Two runs would answer every question twice.
+
+    The system releases the lock when the process ends, also when it is killed, so a stopped run can go on.
+
+    Raises:
+        UsageError: another process holds the lock, or the file cannot be made.
+    """
+    import fcntl                                        # Windows has none, and no fork server either
+    lock = Path(path).with_name(Path(path).stem + ".lock")
+    try:
+        file = open(lock, "a")
+    except FileNotFoundError:
+        raise UsageError(f"there is no folder for {path}") from None
+    except OSError as error:
+        raise UsageError(f"cannot write next to {path}: {error}") from error
+    with file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(file.fileno()), os.stat(lock)):
+                raise BlockingIOError                   # a run that has just ended removed this file
+        except (BlockingIOError, FileNotFoundError):
+            raise UsageError(f"another n2v batch writes {path} now. Wait for its end, or choose another file with "
+                             "--out") from None
+        except OSError as error:                        # some network file systems have no locks
+            print(f"n2v batch: {lock} cannot be locked ({error.strerror}), so do not start a second n2v batch with the "
+                  "same --out", file=sys.stderr)
+        try:
+            yield
+        finally:
+            lock.unlink(missing_ok=True)
+
+
 def _file_name(question: Question, repeat: int) -> str:
     """A name that no other question of a list has: its row may be deleted and written again."""
     digest = hashlib.sha256(f"{question.onnx}\n{question.vnnlib}".encode("utf-8")).hexdigest()[:12]
@@ -185,7 +247,7 @@ class _Table:
         self.path = Path(path)
         self.settings_path = settings_path(path)
         self.folder = self.path.with_name(self.path.stem + ".counterexamples")
-        self.done: Set[Tuple[str, str, str]] = set()
+        self.done: Dict[Tuple[str, str, str], str] = {}         # the question and its run: the checksum of its files
         self.verdicts = collections.Counter()
         if self.path.exists():
             self._read()
@@ -200,7 +262,7 @@ class _Table:
     def _read(self) -> None:
         rows, whole, size = _rows(self.path)
         for row in rows:
-            self.done.add((row["onnx"], row["vnnlib"], row["repeat"]))
+            self.done[row["onnx"], row["vnnlib"], row["repeat"]] = row["files"]
             self.verdicts[row["verdict"]] += 1
         if whole < size:
             os.truncate(self.path, whole)
@@ -214,7 +276,22 @@ class _Table:
             raise UsageError(f"{self.path} was written with other settings: {name} was {old!r} and is {new!r}. "
                              "Choose another file with --out")
 
-    def add(self, question: Question, limit: Optional[float], repeat: int, answer, seconds: float) -> None:
+    def missing(self, questions: Sequence[Question], files: Sequence[str], repeat: int) -> List[Tuple[Question, int]]:
+        """The questions and runs without a row. A row answers for the files that its question had then."""
+        todo = []
+        for k in range(repeat):
+            for question, mark in zip(questions, files):
+                before = self.done.get((question.onnx, question.vnnlib, str(k)))
+                if before is None:
+                    todo.append((question, k))
+                elif before != mark:
+                    raise UsageError(f"{self.path} has an answer for {question.onnx} {question.vnnlib}, but the "
+                                     "network or the property held something else then. Choose another file with "
+                                     "--out, or delete the row")
+        return todo
+
+    def add(self, question: Question, limit: Optional[float], repeat: int, answer, seconds: float,
+            files: str) -> None:
         verdict, method, note, found = answer
         name = ""
         if found is not None:
@@ -225,8 +302,8 @@ class _Table:
             name = f"{self.folder.name}/{file.name}"
         with open(self.path, "a", newline="", encoding="utf-8") as table:
             csv.writer(table).writerow([question.onnx, question.vnnlib, "" if limit is None else f"{limit:g}", repeat,
-                                        verdict, f"{seconds:.2f}", method, " ".join(note.split()), name])
-        self.done.add((question.onnx, question.vnnlib, str(repeat)))
+                                        verdict, f"{seconds:.2f}", method, " ".join(note.split()), name, files])
+        self.done[question.onnx, question.vnnlib, str(repeat)] = files
         self.verdicts[verdict] += 1
 
 
@@ -402,14 +479,24 @@ def run(questions: Sequence[Question], out: str, options: Mapping[str, Any], *, 
         0, 1 when a question ended with an error, or 128 plus the signal that stopped the command.
 
     Raises:
-        UsageError: `out` is no table of this command, or has other settings.
+        UsageError: `out` is no table of this command, has other settings, has an answer for a question whose
+            files have changed, or is written by another run now.
     """
     if ask is None:
         from n2v.cli._question import ask
+    with sole_writer(out):
+        return _run(questions, out, options, jobs, workers, memory, repeat, ask, grace)
+
+
+def _run(questions: Sequence[Question], out: str, options: Mapping[str, Any], jobs: int, workers: int,
+         memory: Optional[float], repeat: int, ask, grace: float) -> int:
+    """`run` for the only writer of the table."""
     settings = {"n2v": _version(), "verify": to_json(options), "limits": {"memory": memory, "workers": workers},
                 "jobs": jobs, "machine": _machine()}
+    files = _checksums(questions)
     table = _Table(out, settings)
-    todo = [(q, k) for k in range(repeat) for q in questions if (q.onnx, q.vnnlib, str(k)) not in table.done]
+    todo = table.missing(questions, files, repeat)
+    mark_of = {(q.onnx, q.vnnlib): mark for q, mark in zip(questions, files)}
     total, before = len(questions) * repeat, len(table.done)
     if before:
         print(f"{before} answers are in {out} already, {len(todo)} are left", flush=True)
@@ -423,7 +510,7 @@ def run(questions: Sequence[Question], out: str, options: Mapping[str, Any], *, 
     code, answers = 0, _answers(todo, options, ask, jobs, workers, memory, grace)
     try:
         for number, (question, limit, k, answer, seconds) in enumerate(answers, total - len(todo) + 1):
-            table.add(question, limit, k, answer, seconds)
+            table.add(question, limit, k, answer, seconds, mark_of[question.onnx, question.vnnlib])
             print(f"[{number}/{total}] {answer[0]:9} {seconds:7.1f} s  {question.onnx} {question.vnnlib}", flush=True)
     except _Stopped as stopped:
         print(f"n2v batch: stopped by signal {stopped.signum}. The same command goes on from here", file=sys.stderr)
