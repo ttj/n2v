@@ -39,15 +39,17 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+import n2v.sets._constraints as constraints
 import n2v.utils.lpsolver as lpmod
 from n2v.config import config_context
-from n2v.sets import Star
+from n2v.sets import HalfSpace, Star
 from n2v.utils.lpsolver import (LPFailure, _bound_lp_solver,
                                 _farkas_certified_empty, _outward_lp_ranges,
                                 _outward_optima, _outward_optimum,
                                 check_feasibility, confirm_infeasible,
                                 solve_lp, solve_lp_batch,
                                 _solve_lp_no_presolve)
+from n2v.utils.verify_specification import verify_specification
 from tests._oracles.rational import decide, dot, frac, vertices
 
 
@@ -205,6 +207,9 @@ _EMPTY = {
     # an inverted interval [1, 0]: the solver gives no dual ray for it
     "inverted predicate interval": _sys([[1.0, 1.0]], [5.0], lb=[1.0, 0.0],
                                         ub=[0.0, 1.0]),
+    # 0 <= -1: the solver gives no dual ray for rows without an entry
+    "row without a variable": _sys([[0.0, 0.0]], [-1.0], lb=_UNIT[0],
+                                   ub=_UNIT[1]),
     "equality a1 + a2 = 3 in the unit box": _sys(
         Aeq=[[1.0, 1.0]], beq=[3.0], lb=_UNIT[0], ub=_UNIT[1]),
     "equality a1 + a2 = -1/2 in the unit box": _sys(
@@ -311,8 +316,8 @@ def test_a_clearly_empty_system_is_shown_empty(name, monkeypatch):
     equality whose negated copy keeps the sign of its right-hand side, a
     partly infinite box taken as certifiable, the equality rows left out of
     the confirmation or of the certified first pass (``Star.contains`` of a
-    point outside), and an 'infeasible' without a dual ray no longer decided
-    on the status path (the inverted interval). CVXPY solvers may refuse with
+    point outside), and an inverted interval, for which there is no dual
+    ray, taken as not decided. CVXPY solvers may refuse with
     LPFailure but never answer 'not empty' wrongly here either."""
     s = _EMPTY[name]
     if not _exact_is_empty(s):
@@ -384,6 +389,114 @@ def test_an_infeasible_report_whose_multipliers_prove_nothing_is_not_believed(
     S = Star(np.array([[0.0, 1.0]]), A, b.reshape(-1, 1),
              np.array([lb]), np.array([ub]))
     assert not S.is_empty()
+
+
+def _with_finite_box(systems):
+    """The names of the systems whose box is finite."""
+    return sorted(name for name, s in systems.items()
+                  if s.lb is not None and s.ub is not None
+                  and np.all(np.isfinite(s.lb)) and np.all(np.isfinite(s.ub)))
+
+
+_BOTH_ROUTES = pytest.mark.parametrize("highspy", [
+    pytest.param(True, marks=pytest.mark.skipif(
+        not lpmod._HAS_HIGHSPY, reason="highspy is not installed")),
+    False])
+
+
+def _solvers_say_infeasible(monkeypatch, highspy):
+    """Every solve reports 'infeasible', and none gives multipliers."""
+    if not highspy:
+        _no_highspy(monkeypatch)
+    monkeypatch.setattr(lpmod, "_feasibility_robust",
+                        lambda *a, **k: ("infeasible", None))
+    monkeypatch.setattr(lpmod, "solve_lp",
+                        lambda *a, **k: (None, None, "infeasible", {}))
+
+
+@_BOTH_ROUTES
+@pytest.mark.parametrize("name", _with_finite_box(_FEASIBLE))
+def test_over_a_finite_box_the_word_infeasible_alone_is_not_believed(
+        name, highspy, monkeypatch):
+    """Every solve is made to report 'infeasible' without multipliers, on a
+    feasible system with a finite box. Two solves that agree are no proof:
+    every function says 'not shown empty', with and without highspy. Catches
+    the solver's status taken as evidence where a certificate can be formed."""
+    s = _FEASIBLE[name]
+    if not _exact_point_is_feasible(s, s.x):
+        pytest.fail(f"the witness of {name!r} is not feasible")
+    _solvers_say_infeasible(monkeypatch, highspy)
+    assert not confirm_infeasible(s.A, s.b, s.lb, s.ub, Aeq=s.Aeq, beq=s.beq)
+    star, point = _star_of(s)
+    for solver in _HIGHS_ROUTES:
+        assert _check(s, solver) is True, solver
+        if point is None:
+            assert not star.is_empty(lp_solver=solver), solver
+        else:
+            assert star.contains(point, lp_solver=solver), solver
+
+
+@_BOTH_ROUTES
+def test_the_word_infeasible_alone_gives_no_unsat(highspy, monkeypatch):
+    """The unit square and an unsafe region that holds its point
+    (3/4, 3/4), with two rows so that an LP decides. Every solve reports
+    'infeasible' without multipliers. UNSAT would be wrong."""
+    _solvers_say_infeasible(monkeypatch, highspy)
+    square = Star.from_bounds(np.zeros((2, 1)), np.ones((2, 1)))
+    unsafe = HalfSpace(np.array([[-1.0, -1.0], [1.0, -1.0]]),
+                       np.array([[-1.25], [0.25]]))
+    assert unsafe.contains(np.array([0.75, 0.75]))
+    assert verify_specification([square], unsafe).verdict != "UNSAT"
+
+
+@_BOTH_ROUTES
+@pytest.mark.parametrize("name", _with_finite_box(_EMPTY))
+def test_over_a_finite_box_emptiness_is_proven_on_every_route(
+        name, highspy, monkeypatch):
+    """A system that is empty by a clear margin gets a proof, not only a
+    status, also without highspy, where the multipliers come from the LP
+    that loosens every row by the same amount. Catches multipliers of the
+    scaled rows used for the rows as given, and an inverted interval left
+    to the solver, which gives no multipliers for it."""
+    s = _EMPTY[name]
+    if not _exact_is_empty(s):
+        pytest.fail(f"{name!r} is not empty in exact arithmetic")
+    if not highspy:
+        _no_highspy(monkeypatch)
+    assert confirm_infeasible(s.A, s.b, s.lb, s.ub, Aeq=s.Aeq, beq=s.beq,
+                              proof_only=True)
+
+
+@pytest.mark.skipif(not lpmod._HAS_HIGHSPY,
+                    reason="highspy is not installed")
+@pytest.mark.parametrize("name", _with_finite_box(_EMPTY))
+def test_a_missing_dual_ray_of_highspy_costs_no_proof(name, monkeypatch):
+    """highspy reports 'infeasible' and has no dual ray (a version with
+    another signature raises). The multipliers then come from the LP that
+    stands in for the ray without highspy. Catches exact reachability that
+    keeps every empty piece on such a version."""
+    def no_ray(self):
+        raise TypeError("another signature")
+    monkeypatch.setattr(lpmod.highspy.Highs, "getDualRay", no_ray)
+    s = _EMPTY[name]
+    assert confirm_infeasible(s.A, s.b, s.lb, s.ub, Aeq=s.Aeq, beq=s.beq,
+                              proof_only=True)
+
+
+def test_a_cut_is_not_made_empty_on_the_word_of_the_solver(monkeypatch):
+    """x0 <= x1 cut by x0 + x1 <= 1 holds (0, 0). The rows give no variable
+    a bound, so no certificate can be formed, and every solve reports
+    'infeasible'. The cut must keep the point. Catches a cut made empty on
+    the status alone."""
+    _solvers_say_infeasible(monkeypatch, lpmod._HAS_HIGHSPY)
+    word = SimpleNamespace(status="infeasible", proven=False, value=None)
+    monkeypatch.setattr(constraints, "lp_bounds",
+                        lambda objectives, *a, **k: [word] * len(objectives))
+    system = constraints.DifferenceConstraintSystem(2)
+    system.add_constraint(0, 1, 0.0)
+    cut = constraints.cut_system(system, np.array([[1.0, 1.0]]),
+                                 np.array([1.0]), None)
+    assert cut.is_feasible()
 
 
 def test_a_correct_farkas_vector_certifies_with_either_sign():
@@ -458,11 +571,10 @@ def test_an_undecided_default_solve_raises_and_is_never_emptiness(
 
 
 def test_without_highspy_a_failed_careful_solve_is_not_emptiness(monkeypatch):
-    """Without highspy no certificate can be formed and emptiness rests on
-    two scipy solves agreeing. The default solve is made to report
-    'infeasible' on the feasible star [0, 1] and the careful (presolve-off)
-    solve to fail with scipy status 4: the two do not agree, so the star is
-    not shown empty. Catches a careful solve whose failure is read as
+    """Without highspy the default solve is made to report 'infeasible' on
+    the feasible star [0, 1] and the careful (presolve-off) solve to fail
+    with scipy status 4: nothing confirms the report, so the star is not
+    shown empty. Catches a careful solve whose failure is read as
     'infeasible'."""
     def fake(c, options=None, **kw):
         if (options or {}).get("presolve", True) is False:

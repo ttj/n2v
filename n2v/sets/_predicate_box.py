@@ -270,8 +270,8 @@ def _proven_empty(C, d, lb, ub, lp_solver) -> bool:
     they provably hold a point (`_loosened`), the loosened system gets its
     proven box as every system with a point does, and the system that was
     given lies in the loosened one, so it lies in that box. Over the box the
-    LP layer decides (`check_feasibility`, which answers "empty" from a
-    checked certificate where HiGHS returns one).
+    LP layer decides (`check_feasibility`, which over a finite box answers
+    "empty" only from a checked certificate).
 
     A loosened system that is unbounded has no box. The solver's dual ray
     may still refute the system in exact arithmetic (`_refuted_exactly`).

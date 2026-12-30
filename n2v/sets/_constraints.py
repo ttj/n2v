@@ -883,8 +883,9 @@ def cut_system(system: ConstraintSystem, rows: np.ndarray, bounds: np.ndarray,
     keeps the bound it has. The result is then larger than the cut set.
 
     The cut is made empty only where a row holds nowhere, or where the LP
-    layer proves that no point is left (confirm_infeasible). LPs that only
-    report infeasible leave the system as it was.
+    layer proves that no point is left (confirm_infeasible with proof_only,
+    which needs a finite range of every variable). LPs that only report
+    infeasible leave the system as it was.
 
     Args:
         system: The rows of the set.
@@ -925,6 +926,6 @@ def cut_system(system: ConstraintSystem, rows: np.ndarray, bounds: np.ndarray,
         if answer.status == 'optimal' and answer.proven:
             new.add_constraint(*key, answer.value)
         reported_empty = reported_empty or answer.status == 'infeasible'
-    if reported_empty and confirm_infeasible(A, b, lb, ub):
+    if reported_empty and confirm_infeasible(A, b, lb, ub, proof_only=True):
         new.add_zero_row(-1.0)
     return new

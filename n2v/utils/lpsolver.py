@@ -32,7 +32,8 @@ What a solve may be trusted for
       each value returned with its status and that flag.
     - Emptiness. A status ``'infeasible'`` is a report, not a proof. Only
       ``confirm_infeasible`` (and ``check_feasibility``, which uses it) says
-      that a system has no point.
+      that a system has no point. Over a finite box that is a proof, checked
+      with outward rounding.
     - A point. The returned ``x`` is the solver's point; nothing here checks
       it.
 
@@ -64,8 +65,9 @@ from n2v.utils.ns_certificate import (
     outward_interval_slack,
 )
 
-# highspy is optional. Without it every HiGHS LP runs through scipy, and
-# emptiness has no machine-checked proof, because scipy returns no dual ray.
+# highspy is optional. Without it every HiGHS LP runs through scipy. scipy
+# returns no dual ray, so a proof of emptiness takes its multipliers from an
+# LP of its own (``_least_loosening``).
 try:
     import highspy
     _HAS_HIGHSPY = True
@@ -1621,7 +1623,9 @@ def _feasibility_robust(A, b, lb, ub):
     HiGHS with presolve OFF on a scaled system (scipy with presolve off as
     the fallback). Returns `(status, ray)` with status 'optimal' (a point
     exists), 'infeasible' or 'failed', and `ray` the solver's dual ray for
-    the rows as given (None when unavailable).
+    the rows as given (None when unavailable). Over a finite box
+    _least_loosening finds multipliers that serve as one where the solver
+    gives none, as scipy never does.
 
     Rationale: HiGHS's default presolve declares FEASIBLE systems infeasible
     when coefficient scales fall near its 1e-7 tolerances (measured 2026-09-16:
@@ -1664,8 +1668,11 @@ def _feasibility_robust(A, b, lb, ub):
                     # y_i / s_i of the rows as given
                     ray = (np.asarray(ray_s, dtype=np.float64).reshape(-1)
                            / system.row_scale)
-            except Exception:  # pragma: no cover - API drift
+            except Exception:  # API drift
                 ray = None
+            if ray is None and _can_certify(A, lb, ub):
+                # rows without an entry, for one, have no dual ray
+                _, ray = _least_loosening(system)
             if not system.intact and (
                     ray is None
                     or not _farkas_certified_empty(A, b, lb, ub, ray)):
@@ -1673,10 +1680,44 @@ def _feasibility_robust(A, b, lb, ub):
             return 'infeasible', ray
         return 'failed', None
 
+    if _can_certify(A, lb, ub):
+        status, ray = _least_loosening(system)
+        if not system.intact and (
+                status != 'infeasible'
+                or not _farkas_certified_empty(A, b, lb, ub, ray)):
+            return 'failed', None
+        return status, ray
+
     res = _scipy_linprog(f, A_ub=system.A, b_ub=system.b,
                          bounds=list(zip(system.lb, system.ub)),
                          method='highs', options={'presolve': False})
     status = _scipy_status(res)
+    return (status if status in ('optimal', 'infeasible') else 'failed'), None
+
+
+def _least_loosening(system: _Scaled):
+    """Feasibility of the inequality rows and the box of ``system`` by
+    scipy, with multipliers for the rows as given: ``(status, ray)`` as in
+    ``_feasibility_robust``.
+
+    The LP ``min t`` over ``A x - t <= b``, ``t >= 0`` and the box has an
+    optimum wherever the box has a point. Its optimum is the least amount by
+    which all rows must be loosened to hold a point. Where it is positive,
+    the row multipliers ``y >= 0`` refute the rows: ``(A'y)'x - y'b`` is at
+    least the optimum on the whole box. The caller checks them.
+    """
+    m, n = system.A.shape
+    cost = np.zeros(n + 1)
+    cost[n] = 1.0
+    res = _scipy_linprog(cost, A_ub=np.hstack([system.A, -np.ones((m, 1))]),
+                         b_ub=system.b,
+                         bounds=list(zip(np.append(system.lb, 0.0),
+                                         np.append(system.ub, np.inf))),
+                         method='highs', options={'presolve': False})
+    status = _scipy_status(res)
+    if status == 'optimal' and res.fun > 0.0:
+        return 'infeasible', _scipy_row_multipliers(res, system.row_scale)
+    # 'infeasible' here means that the box itself has no point
     return (status if status in ('optimal', 'infeasible') else 'failed'), None
 
 
@@ -1713,10 +1754,11 @@ def _farkas_certified_empty(A, b, lb, ub, ray) -> bool:
     return False
 
 
-# Row slack used when no machine-checked certificate can be formed (see
-# ``confirm_infeasible``): the size of HiGHS's own 1e-7 primal feasibility
-# tolerance, so a presolve-off 'infeasible' is accepted only if the system
-# stays infeasible after every row is loosened by about that much.
+# Row slack used when no machine-checked certificate can be formed, because a
+# side of the box is infinite (see ``confirm_infeasible``): the size of HiGHS's
+# own 1e-7 primal feasibility tolerance, so a presolve-off 'infeasible' is
+# accepted only if the system stays infeasible after every row is loosened by
+# about that much.
 _UNCERTIFIED_ROW_SLACK = 1e-7
 
 
@@ -1739,11 +1781,11 @@ def _stacked_rows(A, b, Aeq=None, beq=None):
 
 
 def _can_certify(A, lb, ub) -> bool:
-    """Whether a machine-checked emptiness certificate can be formed: it needs
-    the solver's dual ray (highspy), at least one row, and a finite box (the
-    NS bound multiplies each column's reduced cost by its box endpoint, which
-    is infinite for an unbounded column)."""
-    if not _HAS_HIGHSPY or A is None or np.size(A) == 0:
+    """Whether a machine-checked emptiness certificate can be formed from row
+    multipliers: it needs at least one row, and a finite box (the NS bound
+    multiplies each column's reduced cost by its box endpoint, which is
+    infinite for an unbounded column)."""
+    if A is None or np.size(A) == 0:
         return False
     if lb is None or ub is None:
         return False
@@ -1755,31 +1797,35 @@ def _careful_emptiness(A, b, lb, ub, tol: float = _UNCERTIFIED_ROW_SLACK):
     """Shared core of ``confirm_infeasible`` and ``check_feasibility`` for
     ``{A x <= b, lb <= x <= ub}`` (equalities already stacked as rows).
 
-    Returns `(status, evidence)`: `status` is the deciding careful solve's
-    status ('optimal', 'infeasible' or 'failed'); `evidence` is
-    'certificate' when emptiness is machine-checked, 'status' when only a
-    presolve-off 'infeasible' supports it (no certificate could be formed),
-    and None when emptiness is not shown.
+    Returns `(status, evidence)`: `status` is the careful solve's status
+    ('optimal', 'infeasible' or 'failed'); `evidence` is 'certificate' when
+    emptiness is machine-checked, 'status' when only a presolve-off
+    'infeasible' supports it (an infinite side of the box, so that no
+    certificate can be formed), and None when emptiness is not shown. Over a
+    finite box an 'infeasible' without a certificate shows nothing.
     """
     if A is not None:
         A = np.asarray(A, dtype=np.float64)
         b = np.asarray(b, dtype=np.float64).flatten()
-    if _can_certify(A, lb, ub):
-        lb = np.asarray(lb, dtype=np.float64).flatten()
-        ub = np.asarray(ub, dtype=np.float64).flatten()
+    lb, ub = _bound_or_none(lb), _bound_or_none(ub)
+    certifiable = _can_certify(A, lb, ub)
+    if certifiable:
         # rigorous bound on the round-to-nearest error of each row's residual
         # A_i x - b_i over the box (a (k_i + 1)-term sum, k_i the nonzeros)
-        b_s = b + outward_interval_slack(np.abs(b), A, lb, ub)
-        status, ray = _feasibility_robust(A, b_s, lb, ub)
-        if status != 'infeasible':
-            return status, None
-        if ray is not None:
-            certified = _farkas_certified_empty(A, b_s, lb, ub, ray)
-            return status, ('certificate' if certified else None)
-        # 'infeasible' without a dual ray: decide as without a certificate
-    b_t = None if A is None else b + tol * (1.0 + np.abs(b))
-    status, _ = _feasibility_robust(A, b_t, lb, ub)
-    return status, ('status' if status == 'infeasible' else None)
+        b = b + outward_interval_slack(np.abs(b), A, lb, ub)
+    elif A is not None:
+        b = b + tol * (1.0 + np.abs(b))
+    status, ray = _feasibility_robust(A, b, lb, ub)
+    if status != 'infeasible':
+        return status, None
+    if lb is not None and ub is not None and np.any(lb > ub):
+        # An inverted interval has no point, exactly. There is no ray for it.
+        return status, 'certificate'
+    if certifiable:
+        certified = _farkas_certified_empty(A, b, lb, ub, ray)
+        return status, ('certificate' if certified else None)
+    # without rows, a box that is not inverted has a point
+    return status, (None if A is None else 'status')
 
 
 def confirm_infeasible(A, b, lb, ub, Aeq=None, beq=None,
@@ -1790,8 +1836,8 @@ def confirm_infeasible(A, b, lb, ub, Aeq=None, beq=None,
     evidence (presolve artefacts on tiny-scale systems, measured). Each
     equality is handled as a pair of opposite rows.
 
-    With highspy and a finite box (the case on verdict paths: reach keeps
-    finite predicate boxes) emptiness is machine-checked:
+    Over a finite box (the case on verdict paths: reach keeps finite
+    predicate boxes) emptiness is machine-checked:
 
       1. every row is slackened by a rigorous bound on the round-to-nearest
          error of evaluating its residual over the box,
@@ -1807,16 +1853,19 @@ def confirm_infeasible(A, b, lb, ub, Aeq=None, beq=None,
       3. on 'infeasible' require the solver's dual ray to pass the
          outward-rounded Farkas/NS check (``_farkas_certified_empty``): a
          machine-checked proof that the slackened system, and hence the
-         given one, is empty.
+         given one, is empty. Where there is no ray (scipy, which stands in
+         for highspy, never gives one) the multipliers come from another LP
+         (``_least_loosening``).
+         An interval with ``lb_j > ub_j`` is a proof by itself. Without a
+         proof the answer is False, whatever the solver reports.
 
     The certificate decides emptiness in real arithmetic. A system whose only
     "feasible" points pass a float64 check through rounding alone (a spec
     threshold equal to a float64-evaluated output, say) can be certified
     empty; it is empty over the reals.
 
-    Without a finite box (the NS bound is infinite on an unbounded column),
-    without highspy (scipy returns no dual ray) or without a ray, no
-    certificate can be formed. The presolve-off 'infeasible' status is then
+    Without a finite box (the NS bound is infinite on an unbounded column)
+    no certificate can be formed. The presolve-off 'infeasible' status is then
     accepted on rows slackened by ``tol * (1 + |b_i|)``, a margin the size
     of the solver's own primal tolerance, so a system the solver can only
     just call infeasible is not declared empty. That is evidence, not a
@@ -1884,10 +1933,11 @@ def check_feasibility(
     Check whether ``{A x <= b, Aeq x = beq, lb <= x <= ub}`` may be feasible.
 
     The answer is one-sided: False only when ``confirm_infeasible``'s
-    emptiness test accepts (a machine-checked certificate when highspy is
-    available and the box is finite). True means "not shown empty": feasible,
-    or infeasible by less than the test can resolve. That is the safe reading
-    on verdict paths, where an empty set is vacuously safe.
+    emptiness test accepts (a machine-checked certificate where the box is
+    finite, and the solver's status alone where it is not). True means "not
+    shown empty": feasible, or infeasible by less than the test can resolve.
+    That is the safe reading on verdict paths, where an empty set is
+    vacuously safe.
 
     Args:
         Same as solve_lp (excluding f and minimize)
@@ -1910,7 +1960,7 @@ def check_feasibility(
     A, b, Aeq, beq, lb, ub = _checked_system(n, A, b, Aeq, beq, lb, ub)
 
     A_all, b_all = None, None
-    if _HAS_HIGHSPY and solver == 'highs':
+    if solver == 'highs':
         A_all, b_all = _stacked_rows(A, b, Aeq, beq)
     if _can_certify(A_all, lb, ub):
         # One careful solve decides here. Running the default solve first
@@ -1919,10 +1969,10 @@ def check_feasibility(
         status, evidence = _careful_emptiness(A_all, b_all, lb, ub)
         if evidence == 'certificate':
             return False
-        if evidence is None and status in ('optimal', 'infeasible'):
+        if status in ('optimal', 'infeasible'):
             return True
-        # The careful solve failed, or reported 'infeasible' without a dual
-        # ray: the default solve below must agree before anything is empty.
+        # The careful solve failed: the default solve below may still find a
+        # point, and an 'infeasible' of it has to be confirmed.
 
     # Use zero objective (feasibility problem)
     f = np.zeros(n)

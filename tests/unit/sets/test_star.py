@@ -1788,6 +1788,15 @@ class TestStarIsEmptySet:
                  np.empty((0, 1)), np.empty((0, 1)))
         assert s.is_empty()
 
+    def test_star_without_rows_and_without_box_not_empty(self):
+        """A star with a generator, no row and no predicate box is a whole
+        line: nothing can make it empty, and the call answers rather than
+        raises."""
+        line = Star(np.array([[0.0, 1.0]]), np.zeros((0, 1)), np.zeros(0))
+        assert line.predicate_lb is None and line.predicate_ub is None
+        for solver in (None, "highs-ds"):
+            assert not line.is_empty(lp_solver=solver)
+
 
 class TestStarBounds:
     """API unit tests: the range queries every set type has, on a star."""

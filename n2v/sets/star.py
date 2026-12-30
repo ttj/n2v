@@ -1143,9 +1143,11 @@ class Star(ReachableSet):
     def is_empty(self, *, lp_solver: Optional[str] = None) -> bool:
         """Whether the star is shown to have no point.
 
-        True is a proven answer. False means that emptiness is not shown: a
-        star that is empty by less than the proof can resolve answers False.
-        That is the safe side wherever an empty set is discarded.
+        True is a proven answer: multipliers of the rows refute the system,
+        checked with outward rounding. The word "infeasible" of a solver is
+        not enough. False means that emptiness is not shown: a star that is
+        empty by less than the proof can resolve answers False. That is the
+        safe side wherever an empty set is discarded.
 
         The proof needs a finite predicate box, which
         `with_finite_predicate_box` computes where the star has none and a
@@ -1164,6 +1166,8 @@ class Star(ReachableSet):
         solver = resolve_lp_solver(lp_solver)
         A = self.C if self.C.size > 0 else None
         b = self.d if self.C.size > 0 else None
+        if A is None and self.predicate_lb is None and self.predicate_ub is None:
+            return False    # nothing restricts the predicate variables
         star = self
         if not self._has_finite_predicate_box():
             # Without a finite box "infeasible" is the solver's word. Where it
