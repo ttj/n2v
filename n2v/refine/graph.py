@@ -37,12 +37,14 @@ from onnx2torch.node_converters.binary_math_operations import OnnxBinaryMathOper
 from onnx2torch.node_converters.cast import OnnxCast
 from onnx2torch.node_converters.clip import OnnxClip
 from onnx2torch.node_converters.concat import OnnxConcat
+from onnx2torch.node_converters.dropout import OnnxDropoutDynamic
 from onnx2torch.node_converters.functions import OnnxFunction
 from onnx2torch.node_converters.gather import OnnxGather
 from onnx2torch.node_converters.global_average_pool import OnnxGlobalAveragePoolWithKnownInputShape
 from onnx2torch.node_converters.matmul import OnnxMatMul
 from onnx2torch.node_converters.min_max import OnnxMinMax
 from onnx2torch.node_converters.neg import OnnxNeg
+from onnx2torch.node_converters.pad import OnnxPadStatic
 from onnx2torch.node_converters.pow import OnnxPow
 from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes, OnnxReduceSumStaticAxes
 from onnx2torch.node_converters.resize import OnnxResize
@@ -52,7 +54,7 @@ from onnx2torch.node_converters.split import OnnxSplit, OnnxSplit13
 from onnx2torch.node_converters.transpose import OnnxTranspose
 
 from n2v.nn.function_calls import MemoryWatch
-from n2v.nn.reach import constants_as_layers
+from n2v.nn.reach import constants_as_layers, is_inference_identity_function
 from n2v.refine.chain import _SAME_ENTRIES, _Values
 from n2v.refine.scalar import Piecewise, Table, usable
 from n2v.utils.onnx_modules import OnnxSlice
@@ -70,12 +72,20 @@ for _name in ('reshape', 'transpose', 'swapaxes', 'swapdims', 'movedim', 'moveax
               'roll', 'clone', 'tile', 'broadcast_to', 'index_select'):
     _MOVING_CALLS |= {_name, getattr(torch, _name)}
 
+# Without training a dropout gives its argument back.
+_DROPOUTS = (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d, OnnxDropoutDynamic)
+
+# These put a border around the entries, with the name that F.pad has for what they write there.
+_BORDERS = {OnnxPadStatic: None, **{getattr(nn, f"{name}{n}d"): mode for n in (1, 2, 3) for name, mode in (
+    ("ZeroPad", "constant"), ("ConstantPad", "constant"), ("ReflectionPad", "reflect"),
+    ("ReplicationPad", "replicate"), ("CircularPad", "circular"))}}
+
 # These give numbers of a shape, not of the values.
 _SHAPE_CALLS = {'size', 'dim', 'numel', 'ndimension', torch.numel}
 
 # The layers that `_Reader.call` knows. A network with another one is refused before any matrix of it is built.
-_LAYERS = frozenset(_MOVES + (
-    nn.Dropout, OnnxCast, OnnxNeg, OnnxConcat, OnnxBinaryMathOperation, OnnxMatMul, nn.Linear, nn.Conv1d, nn.Conv2d,
+_LAYERS = frozenset(_MOVES + _DROPOUTS + tuple(_BORDERS) + (
+    OnnxCast, OnnxNeg, OnnxConcat, OnnxBinaryMathOperation, OnnxMatMul, nn.Linear, nn.Conv1d, nn.Conv2d,
     nn.ConvTranspose1d, nn.ConvTranspose2d, nn.BatchNorm1d, nn.BatchNorm2d, OnnxReduceSumStaticAxes,
     OnnxReduceStaticAxes, OnnxGlobalAveragePoolWithKnownInputShape, nn.AdaptiveAvgPool2d, nn.MaxPool2d, nn.AvgPool2d,
     OnnxMinMax, OnnxClip, nn.Hardtanh, nn.ReLU6, nn.LeakyReLU, OnnxFunction, OnnxPow, OnnxRound, nn.ReLU, nn.Sigmoid,
@@ -837,8 +847,12 @@ class _Reader:
             raise Unsupported("arguments by name")
         kind = type(module)
         after = tuple(getattr(self.value[node], "shape", ()))
-        if kind in _MOVES or (kind is nn.Dropout and not module.training):
+        if kind in _MOVES or (kind in _DROPOUTS and not module.training):
             return self.move(module, node)
+        if kind is OnnxPadStatic:
+            return self.bordered(node, module.pads, module.mode, module.constant_value)
+        if kind in _BORDERS:
+            return self.bordered(node, module.padding, _BORDERS[kind], getattr(module, "value", None))
         if kind is OnnxCast:
             if not module.torch_dtype.is_floating_point:
                 raise Unsupported("a cast to whole numbers")
@@ -928,6 +942,10 @@ class _Reader:
                 return self.of[args[0]][args[1]]
             return self.move(target if callable(target) else lambda x, *others, **more: getattr(x, target)(
                 *others, **more), node)
+        if is_inference_identity_function(node):
+            return self.get(args[0])
+        if target is F.pad:
+            return self.bordered(node, *args[1:], **options)
         name, after = getattr(target, "__name__", target), tuple(getattr(self.value[node], "shape", ()))
         if target in (torch.stack, torch.cat, torch.concat, torch.concatenate):
             axis = options.get("dim", args[1] if len(args) > 1 else 0) % len(after)
@@ -975,6 +993,19 @@ class _Reader:
                 raise Unsupported("a module that calculates")
             return x.rows(index, index.shape)
         return tuple(map(read, out, again)) if isinstance(out, (tuple, list)) else read(out, again)
+
+    def bordered(self, node: fx.Node, pad, mode: str = "constant", value=None) -> _Linear:
+        """The arguments of F.pad. An amount below 0 cuts entries off."""
+        x = self.get(node.args[0])
+        at = torch.arange(x.b.size, dtype=torch.float64).reshape(x.shape)
+        if mode == "constant":
+            # One more entry holds the number of the border.
+            border = self.number_of(0.0 if value is None else value, node)
+            at, x = F.pad(at, pad, value=x.b.size), self.concatenation(
+                [x.rows(np.arange(x.b.size), (x.b.size,)), _constant(np.array([border]))], 0)
+        else:
+            at = F.pad(at, pad, mode=mode)
+        return x.rows(at.numpy().astype(np.int64), tuple(at.shape))
 
     def concatenation(self, parts: List[_Linear], axis: int) -> _Linear:
         starts = np.cumsum([0] + [p.b.size for p in parts])

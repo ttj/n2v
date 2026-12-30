@@ -228,11 +228,18 @@ def test_a_crash_and_an_exception_are_errors_of_one_question(tmp_path):
 
 
 @LINUX
-@pytest.mark.parametrize("work", [batch_stubs.eats, batch_stubs.eats_in_a_child])
+@pytest.mark.parametrize("work", [batch_stubs.eats, batch_stubs.children_eat])
 def test_a_question_over_the_memory_limit_is_stopped(work, tmp_path):
-    """The memory of the worker processes counts as well."""
+    """Worker processes count together, also when each one stays below the limit."""
     _, rows = _run(tmp_path, _questions(tmp_path, "a", timeout=40.0), work, memory=1.0)
     assert rows[0]["verdict"] == "memory" and "1 GiB" in rows[0]["note"]
+
+
+@LINUX
+def test_an_allocation_over_the_limit_fails_inside_the_question(tmp_path):
+    """So the code of the question can go on with less, and the process is not killed."""
+    code, rows = _run(tmp_path, _questions(tmp_path, "a", timeout=40.0), batch_stubs.goes_on_with_less, memory=1.0)
+    assert (rows[0]["verdict"], rows[0]["note"], code) == ("unknown", "went on with less", 0)
 
 
 def test_a_failed_allocation_is_the_verdict_memory(tmp_path):

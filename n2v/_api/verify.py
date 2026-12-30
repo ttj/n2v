@@ -23,7 +23,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v._budget import TimeIsUp, check_time, time_limit
+from n2v._budget import TimeIsUp, check_time, out_of_memory, time_limit
 from n2v.errors import UnsupportedError
 from n2v.nn.neural_network import NeuralNetwork
 from n2v.nn.reach import ReachConfig, reach, sample_shape, trace_model
@@ -711,7 +711,8 @@ def verify(model, spec, *,
         function that the stored weights define. A method that has no rule
         for the network or the property (it raised UnsupportedError or
         NotImplementedError) is recorded as 'unsupported' in `stages`, and
-        the next method runs.
+        the next method runs. So it does after a method that ran out of
+        memory, which is recorded as 'memory'.
 
     Raises:
         TypeError: `model` or `spec` is of a type that is not read.
@@ -783,6 +784,11 @@ def _verify(model, spec, configs: list, proof_box: str, counterexample_box: str,
             outcome, note, found = 'unsupported', str(error), None
         except TimeIsUp:
             outcome, note, found = 'timeout', stopped, None
+        except Exception as error:
+            if not out_of_memory(error):
+                raise
+            # SOUNDNESS: never an UNSAT, since the sets of a method that was stopped may be incomplete.
+            outcome, note, found = 'memory', "out of memory: " + " ".join(str(error).split())[:200], None
         stages.append(Stage(name, outcome, time.perf_counter() - began, note))
         if found is not None and tensors is not None:
             # Behind the outputs follow the hidden nodes and the inputs.

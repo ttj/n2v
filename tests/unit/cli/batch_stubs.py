@@ -48,9 +48,23 @@ def eats(question, options, workers):
         time.sleep(0.01)
 
 
-def eats_in_a_child(question, options, workers):
-    multiprocessing.get_context("fork").Process(target=eats, args=(question, options, workers)).start()
+def _holds():
+    held = np.ones(2 ** 26)         # 512 MiB: with the libraries still below a limit of 1 GiB
     time.sleep(600)
+    return held
+
+
+def children_eat(question, options, workers):
+    for _ in range(2):
+        multiprocessing.get_context("fork").Process(target=_holds).start()
+    time.sleep(600)
+
+
+def goes_on_with_less(question, options, workers):
+    try:
+        return "unknown", "", f"took {np.ones(2 ** 28).nbytes} bytes", None         # 2 GiB
+    except MemoryError:
+        return "unknown", "", "went on with less", None
 
 
 def cannot_allocate(question, options, workers):

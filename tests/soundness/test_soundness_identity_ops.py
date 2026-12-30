@@ -17,7 +17,7 @@ nodes (behind an exact ReLU split, so the layer receives several sets), and
 in an image graph where a pooling along the height reads the layout the
 pass-through returned. The graph walker's own identity rules in
 ``n2v/nn/reach.py``: a dropout function whose training flag is the literal
-False (``_is_inference_identity_function``) and a copy, layout or
+False (``is_inference_identity_function``) and a copy, layout or
 float32/float64 cast method (``_is_identity_method``) hand their input's
 sets on, every other spelling (a random dropout, a cast that rounds) is
 refused; through a torch model on every set type.

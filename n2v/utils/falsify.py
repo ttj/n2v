@@ -28,10 +28,12 @@ Usage:
 """
 
 import dataclasses
+import weakref
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from n2v._budget import check_time
 from n2v.errors import UnsupportedError
@@ -52,6 +54,26 @@ _NUMPY_TYPES = {torch.float64: np.float64, torch.float32: np.float32,
 
 # The rows of one batched forward of the random attack.
 _CHUNK = 2048
+# The bytes that the values inside the network may take in one forward without a gradient.
+_ROOM = 2 ** 30
+# An operation needs its argument, its result and a working copy, and a sum or a residual keeps one more.
+_COPIES = 4
+# For each network: the bytes of its largest value for one input, by the shape of the input.
+_LARGEST: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+class _LargestValue(TorchDispatchMode):
+    """Notes the bytes of the largest tensor that an operation makes, a layer or not. A view takes none."""
+
+    bytes = 1
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        given = {a.untyped_storage().data_ptr() for a in args if isinstance(a, torch.Tensor)}
+        for value in out if isinstance(out, (tuple, list)) else (out,):
+            if isinstance(value, torch.Tensor) and value.untyped_storage().data_ptr() not in given:
+                self.bytes = max(self.bytes, value.untyped_storage().nbytes())
+        return out
 
 
 def model_types(model) -> Tuple[torch.dtype, type]:
@@ -112,11 +134,23 @@ class _Search:
                 f"falsify needs a model that returns one tensor, got a {type(out).__name__}")
         return out.reshape(batch.shape[0], -1)
 
+    def together(self, X: np.ndarray) -> int:
+        """How many rows of `X` go into one forward, so that the values inside a large network fit."""
+        known = _LARGEST.setdefault(self.model, {})
+        if self.shape not in known:
+            with torch.no_grad(), _LargestValue() as largest:
+                self.model(self.tensor(X[:1]).clone())
+            known[self.shape] = largest.bytes
+        return max(1, _ROOM // (_COPIES * known[self.shape]))
+
     def rows(self, X: np.ndarray) -> np.ndarray:
-        """The outputs of the flat rows `X`, without a gradient. A converted graph may refuse a batch of several
-        inputs, and then they go in one by one."""
+        """The outputs of the flat rows `X`, without a gradient, in as many forwards as the memory asks for. A
+        converted graph may refuse a batch of several inputs, and then they go in one by one."""
+        most = 1 if len(X) == 1 or self.alone else self.together(X)
+        if 1 < most < len(X):
+            return np.concatenate([self.rows(X[start:start + most]) for start in range(0, len(X), most)])
         with torch.no_grad():
-            if not self.alone:
+            if not self.alone and (most > 1 or len(X) == 1):
                 try:
                     return self.output(self.tensor(X)).cpu().numpy()
                 except UnsupportedError:

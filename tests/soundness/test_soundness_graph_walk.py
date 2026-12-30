@@ -520,7 +520,7 @@ def test_value_changing_dropout_and_casts_are_refused(middle):
     with NotImplementedError, never passed through as the identity. Catches
     a dtype test that accepts every dtype, ``half`` added to the identity
     methods, and a training flag that is not read. Which branch of
-    ``_is_inference_identity_function`` each spelling reaches: torch.fx
+    ``is_inference_identity_function`` each spelling reaches: torch.fx
     records every ``F.dropout`` and ``F.alpha_dropout`` call with
     ``training`` as a keyword (filled in when the forward leaves it out), so
     those take the keyword branch; ``torch.dropout`` keeps its flag in

@@ -207,8 +207,9 @@ class Stage:
     Attributes:
         method: 'falsify', 'approx', 'exact', 'backward' or 'split'.
         outcome: 'SAT', 'UNSAT' or 'UNKNOWN', 'unsupported' where the
-            method has no rule for the network or the property, or 'timeout'
-            where the time limit of the call stopped it.
+            method has no rule for the network or the property, 'timeout'
+            where the time limit of the call stopped it, or 'memory' where
+            an allocation failed.
         seconds: The time the method took.
         note: What the outcome rests on: the regions decided, or the
             message of the refusal.

@@ -64,6 +64,7 @@ The exact stage finds its counterexample in its sets ([From sets to a verdict](f
 - The search found no counterexample, and the approximate sets meet $U$. The meeting may come from the over-approximation alone, as for the threshold 2.75 on the tiny network, where adding the `'exact'` stage proves that specification.
 - The search found no counterexample, and the exact sets meet $U$. Then, up to the small margins by which the test widens $U$ and the thin bands described above, an output of the real-valued function lies in $U$. But the model confirmed none of the inputs that the exact stage took from the sets, for example because the sets only touch $U$. For a property that is not in linear form or that is over two networks, the exact stage looks for no input.
 - A stage had no rule for a layer of the network and is recorded as `'unsupported'`, with the message of the refusal (see below).
+- A stage ran out of time or memory and is recorded as `'timeout'` or `'memory'`. A stage that was stopped proves nothing.
 - A solver did not decide a linear program, for which n2v writes a warning to the log, or a set misses $U$ by less than the margins of the test can resolve.
 
 [How to read an `UNKNOWN`](../how-to/verification/read-an-unknown.md) shows the next things to try.

@@ -942,7 +942,7 @@ def _keeps_predicates(node: fx.Node, word: str) -> bool:
     if node.op == 'call_module':
         return word in _KEEPS_PREDICATES
     if node.op == 'call_function':
-        return node.target in (operator.getitem, torch.flatten) or _is_inference_identity_function(node)
+        return node.target in (operator.getitem, torch.flatten) or is_inference_identity_function(node)
     return node.target in ('flatten', 'view', 'reshape') or _is_identity_method(node)
 
 
@@ -995,6 +995,8 @@ def _nodes_without_exact_rule(graph_module: fx.GraphModule, references: Dict[str
         if word == 'Pow' and node.op == 'call_module' and len(node.args) == 2:
             try:
                 exponent = np.unique(_get_parameter(graph_module, node.args[1]).numpy().astype(np.float64))
+            except MemoryError:
+                raise
             except Exception:  # noqa: BLE001 - an exponent that does not fold is refused by the rule
                 exponent = np.zeros(0)
             if exponent.size == 1 and exponent[0] not in ((0.0, 1.0) if star else (1.0,)):
@@ -1341,7 +1343,7 @@ def _handle_graphmodule(
                     and isinstance(src_node, fx.Node)
                     and src_node.name in node_values):
                 shape_nodes.add(node.name)  # x.shape
-            elif _is_inference_identity_function(node):
+            elif is_inference_identity_function(node):
                 # Dropout traced in eval mode: the input passes through.
                 input_sets_op = _resolve_set_input(
                     src_node, node, node_values, const_names)
@@ -1486,7 +1488,7 @@ _DROPOUT_FUNCTIONS = {
 }
 
 
-def _is_inference_identity_function(node: fx.Node) -> bool:
+def is_inference_identity_function(node: fx.Node) -> bool:
     """Is ``node`` a dropout call (also the stochastic depth of torchvision)
     whose training flag is literally False?
     With the flag True (or traced as a value) dropout is random, so the
@@ -1635,7 +1637,7 @@ def calls_without_rule(graph_module: fx.GraphModule) -> Dict[str, str]:
             source = node.args[0]
             answered = source.op == 'call_module' and layer_word(modules[source.target]) == 'Split'
         else:
-            answered = _is_inference_identity_function(node)
+            answered = is_inference_identity_function(node)
         if not answered:
             refused[node.name] = _why_no_layer(node)
     return refused

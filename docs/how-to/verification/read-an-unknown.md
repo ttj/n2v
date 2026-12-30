@@ -164,6 +164,12 @@ A stage whose outcome is `'unsupported'` stopped at a refusal. A layer of the ne
 
 A stage whose outcome is `'timeout'` was stopped by the `timeout=` of the call, and the reason of the verdict starts with "the time limit". A stopped stage proves nothing, so the verdict is `UNKNOWN`. Give the call more time, or leave out the stage that takes it. `stage.seconds` in `result.stages` tells which one that is. [How to verify a specification](verify-a-specification.md#limit-the-time) describes the limit.
 
+## A stage that ran out of memory
+
+A stage whose outcome is `'memory'` asked for more memory than there was, and the note is the message of the allocation. It proves nothing, and the next stage runs. The sets of `'approx'` and `'exact'` need the most memory: a layer with $n$ entries and $k$ variables takes $8nk$ bytes, and each ReLU whose sign is open adds a variable. `'split'` often gets by with much less ([Proofs by splits](../../overview/proofs-by-splits.md)).
+
+On most computers, Linux ends a process that fills the whole memory before any allocation fails. [`n2v batch --memory`](verify-a-list-of-questions.md) sets a limit for each question, so that the stage ends and not the process.
+
 ## Where to go next
 
 - [How to verify a specification](verify-a-specification.md)

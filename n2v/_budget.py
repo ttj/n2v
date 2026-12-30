@@ -1,4 +1,4 @@
-"""The time limit of a call, as `n2v.verify(..., timeout=)` sets it.
+"""The time limit of a call, as `n2v.verify(..., timeout=)` sets it, and the errors of a full memory.
 
 `time_limit(seconds)` sets a limit for the code of a with block, and `check_time()` raises `TimeIsUp` once the limit
 is over. The code that can take long calls it: before every linear program, for every set that is built, for every
@@ -12,6 +12,9 @@ replacement. None of them may take the end of the time for such a failure.
 `n2v.verify` also checks the time once more before it answers UNSAT. Time that is over stays over, so no computation
 below was stopped by the limit that holds there, whatever a handler did with the exception. This says nothing about a
 shorter `time_limit` further inside: code that sets one must handle its end itself and must not go on to a proof.
+
+An allocation that fails raises an ordinary exception, so a handler `except Exception` treats it like a solve that
+failed. `n2v.verify` ends the method where none does, and goes on with the next one.
 """
 
 import threading
@@ -20,7 +23,18 @@ from contextlib import contextmanager
 from typing import Callable, Iterator, Optional
 
 _clock = time.monotonic         # the same clock in a process started by fork
+_FULL = ("allocate memory", "out of memory", "bad_alloc")       # torch and C++ libraries raise RuntimeErrors
 _current = threading.local()    # .deadline: the end of the shortest limit around the running code
+
+
+def out_of_memory(error: BaseException) -> bool:
+    """Whether an exception, or one that it was raised from, is an allocation that failed: a MemoryError, or the
+    RuntimeError of torch for the memory of the computer or of a graphics card."""
+    while error is not None:
+        if isinstance(error, MemoryError) or any(words in str(error) for words in _FULL):
+            return True
+        error = error.__cause__
+    return False
 
 
 class TimeIsUp(BaseException):

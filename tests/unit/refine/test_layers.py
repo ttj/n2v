@@ -46,6 +46,8 @@ def _networks():
             nn.ConvTranspose2d(3, 2, 3, stride=2, output_padding=1), nn.ReLU(), nn.Flatten(), nn.Linear(72, 2))),
         "means": ((2, 4, 4), nn.Sequential(nn.Conv2d(2, 3, 1), nn.ReLU(), nn.AvgPool2d(2), nn.Flatten(),
                                            nn.Linear(12, 2))),
+        "means between ReLUs": ((2, 4, 4), nn.Sequential(nn.Conv2d(2, 3, 1), nn.AvgPool2d(2, 1), nn.ReLU(), nn.Flatten(),
+                                                         nn.Linear(27, 2))),
         "residual": ((2, 6, 6), _Function(
             _residual, first=nn.Conv2d(2, 3, 3, padding=1), bn=nn.BatchNorm2d(3),
             second=nn.Conv2d(3, 4, 3, stride=2, padding=1), short=nn.Conv2d(3, 4, 1, stride=2),
@@ -94,15 +96,67 @@ def test_a_large_matrix_on_the_last_axis(monkeypatch, rows):
     torch.testing.assert_close(layers.forward(x.flatten(1))[layers.ops[-1].out], model(x), rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("name", ["means between ReLUs", "a border", "rows of all lengths"])
+def test_a_large_matrix_with_few_entries_in_a_row_is_no_dense_layer(monkeypatch, name):
+    """Its entries are picked, multiplied and added up. As a dense matrix, a mean over the windows of a small image
+    can take a gigabyte."""
+    torch.manual_seed(4)
+    if name == "means between ReLUs":
+        shape, model = _networks()[name]
+        net = _graph(shape, model)
+    elif name == "a border":
+        shape, model = (1, 4, 4), nn.Sequential(nn.ZeroPad2d((0, 1, 0, 1)), nn.AvgPool2d(2, 1), nn.ReLU(), nn.Flatten())
+        net = _graph(shape, model)
+    else:
+        shape, W, b = (16,), torch.zeros(5, 16, dtype=torch.float64), torch.tensor([0.0, 1.0, 0.0, -2.0, 3.0]).double()
+        W[0, 3], W[1, [0, 15]], W[2, [1, 2, 7]], W[4, 9] = 1.0, torch.tensor([2.0, -3.0]).double(), 1.0, 0.5
+        net = _with([_matrix(W.numpy())], b=b.tolist(), width=5)
+        model = lambda x: x @ W.T + b                                   # noqa: E731
+    x = torch.randn(20, *shape, dtype=torch.float64)
+    dense = conv_net(net)
+    monkeypatch.setattr("n2v.refine.layers._SMALL", 0)
+    layers = conv_net(net)
+    most = max(op.W.numel() for op in dense.ops if op.kind == "linear")
+    assert sum(op.kind == "linear" for op in layers.ops) < sum(op.kind == "linear" for op in dense.ops)
+    assert max(op.W.numel() for op in layers.ops if op.W is not None) < most
+    y = layers.forward(x.reshape(20, *layers.shapes[0]))[layers.ops[-1].out]
+    torch.testing.assert_close(y, model(x).reshape(20, -1), rtol=1e-12, atol=1e-12)
+
+
+def test_the_size_behind_the_constant_of_a_sum_of_few_entries(monkeypatch):
+    monkeypatch.setattr("n2v.refine.layers._SMALL", 0)
+    W = np.zeros((2, 9))
+    W[0, :2], W[1, 4:6] = 1.0, 2.0
+    layers = conv_net(_with([_matrix(W)], b=[-0.5, 0.0], b_size=[1e6, 0.0]))
+    assert not any(op.kind == "linear" for op in layers.ops)
+    assert max(float(op.size.max()) for op in layers.ops if op.size is not None) >= 1e6
+    assert layers.forward(torch.zeros(1, 9, dtype=torch.float64))[layers.ops[-1].out].tolist() == [[-0.5, 0.0]]
+
+
+def test_a_mean_over_the_windows_of_an_image():
+    """32 x 48 x 48 entries before the pooling. The dense matrix has 1.3e9 entries, more than a layer may have."""
+    torch.manual_seed(6)
+    model = nn.Sequential(nn.Conv2d(1, 32, 1), nn.ReLU(), nn.AvgPool2d(2), nn.Conv2d(32, 1, 24), nn.Flatten())
+    layers = conv_net(_graph((1, 48, 48), model))
+    x = torch.randn(2, 1, 48, 48, dtype=torch.float64)
+    with torch.no_grad():
+        y = layers.forward(x.reshape(2, *layers.shapes[0]))[layers.ops[-1].out]
+        torch.testing.assert_close(y, model(x), rtol=1e-12, atol=1e-12)
+
+
 def test_a_convolution_stays_one():
     shape, model = _networks()["convolutions"]
     kinds = [op.kind for op in conv_net(_graph(shape, model)).ops]
     assert kinds.count("conv") == 2 and kinds.count("linear") == 1 and kinds.count("relu") == 2
 
 
-@pytest.mark.parametrize("name", ["convolutions", "normalized", "residual", "moved", "means", "last axis"])
-def test_a_proof_over_the_layers_ends_at_the_largest_output(name):
+@pytest.mark.parametrize("name", ["convolutions", "normalized", "residual", "moved", "means",
+                                  "means between ReLUs", "means of few entries", "last axis"])
+def test_a_proof_over_the_layers_ends_at_the_largest_output(monkeypatch, name):
     """No proof for a limit that an output of the box reaches, and one for a limit far above."""
+    if name == "means of few entries":
+        name = "means between ReLUs"
+        monkeypatch.setattr("n2v.refine.layers._SMALL", 0)
     shape, model = _networks()[name]
     search = Search(conv_net(_graph(shape, model)))
     x = torch.rand(4000, *shape, dtype=torch.float64, generator=torch.Generator().manual_seed(2)) * 0.2 - 0.1
@@ -118,7 +172,7 @@ def test_a_proof_over_the_layers_ends_at_the_largest_output(name):
 def _with(maps, b=None, b_size=None, k=0, width=2):
     b = torch.zeros(width, dtype=torch.float64) if b is None else torch.tensor(b, dtype=torch.float64)
     size = b.abs() if b_size is None else torch.tensor(b_size, dtype=torch.float64)
-    return GraphNet([Op("input", 2), Op("affine", width, (0,) * len(maps), tuple(maps), b, size, k)])
+    return GraphNet([Op("input", maps[0].columns), Op("affine", width, (0,) * len(maps), tuple(maps), b, size, k)])
 
 
 def _matrix(W, M=None):

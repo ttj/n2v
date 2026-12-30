@@ -56,7 +56,7 @@ prop_3.vnnlib unsat 0.79 split
 | `unsat` | n2v proved that there is none. |
 | `unknown` | Every method ended without an answer. |
 | `timed-out` | The time limit was over. An answer that comes after the limit counts as `timed-out` too. |
-| `memory` | The question took more memory than `--memory` allows, or an allocation failed. |
+| `memory` | No method decided, and at least one ran out of memory. The note names it. Or the whole question was stopped, because it took more than `--memory` allows. |
 | `error` | The question ended with an error, which is in the note. The other questions run on. |
 
 The exit code is 0, or 1 when a question ended with `error`.
@@ -125,6 +125,8 @@ To run a question again, delete its row. A table never mixes two setups: with ot
 ## Why it works
 
 Every question runs in a process of its own. A crash, a full memory or a run without an end costs one answer, not the whole run. The process is stopped 5 seconds after its limit, together with every process that it started.
+
+With `--memory`, an allocation that would take the process over the limit fails. The method that asked for it ends, and the next one runs. Processes that a question starts with `--workers` have this limit too, and the question is stopped when all of them together take more.
 
 The command calls [`n2v.verify`](#n2v.verify) and adds nothing to the answers, so an `unsat` means what it means there.
 

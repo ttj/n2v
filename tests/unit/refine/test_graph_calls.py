@@ -12,6 +12,8 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from onnx2torch.node_converters.dropout import OnnxDropoutDynamic
+from onnx2torch.node_converters.pad import OnnxPadStatic
 
 import n2v
 from n2v.nn.reach import trace_model
@@ -64,6 +66,11 @@ MOVES = {
     "a stored layer": lambda net, x: F.linear(x, net.matrix, net.waves[0]) - F.linear(x, net.matrix),
     "a turned constant": lambda net, x: x @ net.matrix.t(),
     "upsample": lambda net, x: F.interpolate(_image(net, x), scale_factor=2).flatten(1),
+    "a border of zeros": lambda net, x: F.pad(_image(net, x), (1, 0, 2, 1)).flatten(1),
+    "a border of a number": lambda net, x: F.pad(_image(net, x), (0, 1), value=0.1).flatten(1),
+    "a border on one side, cut on the other": lambda net, x: F.pad(net.layer(x), [-1, 2], "constant", -3.0),
+    "a mirrored border": lambda net, x: F.pad(_image(net, x), (1, 1, 0, 1), mode="reflect").flatten(1),
+    "a repeated border": lambda net, x: F.pad(_image(net, x), (1, 1, 1, 1), "replicate").flatten(1),
 }
 
 BENDS = {
@@ -193,6 +200,53 @@ def test_other_calls_are_refused(name, call):
     reasons = []
     assert lower_graph(trace_model(_Call(call).double().eval()), (1, N), reasons) is None and len(reasons) == 1
     assert ("the windows of MaxPool2d" in reasons[0]) == ("windows" in name or "step" in name)
+
+
+@pytest.mark.parametrize("number_type", [torch.float32, torch.float64])
+@pytest.mark.parametrize("layer", [
+    OnnxPadStatic([1, 0, 2, 1], "constant", 0.0), OnnxPadStatic([0, 1], "constant", 0.1),
+    OnnxPadStatic([1, 1, 0, 1], "reflect"), nn.ZeroPad2d((1, 2, 0, 1)), nn.ConstantPad2d(1, -0.7),
+    nn.ReflectionPad2d(1), nn.ReplicationPad2d((2, 0, 0, 1)), OnnxDropoutDynamic(), nn.Dropout2d(0.5)],
+    ids=lambda layer: f"{type(layer).__name__} {getattr(layer, 'constant_value', '')}")
+def test_the_layers_that_pad_or_drop(layer, number_type):
+    """A border and a layer that does nothing in eval mode add no operation. The border holds its number as the
+    network stores it."""
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Unflatten(1, (1, 2, 2)), nn.Conv2d(1, 2, 2, padding=1), nn.ReLU(), layer,
+                        nn.Flatten()).to(number_type).eval()
+    reasons = []
+    graph = lower_graph(trace_model(net), (1, N), reasons)
+    assert graph is not None, reasons
+    assert [op.kind for op in graph.ops] == ["input", "affine", "relu", "affine"]
+    x = torch.randn(50, N, dtype=number_type)
+    with torch.no_grad():
+        theirs = net(x).double()
+    assert torch.allclose(graph(x.double()), theirs, rtol=0, atol=1e-12 if number_type is torch.float64 else 1e-6)
+    border = torch.as_tensor(getattr(layer, "constant_value", getattr(layer, "value", 0.0)) or 0.0, dtype=number_type)
+    if border:
+        assert (graph(x.double()) == border.double()).sum() == (theirs == border.double()).sum() > 0
+
+
+@pytest.mark.parametrize("p", [0.5, 1e-9])
+@pytest.mark.parametrize("layer", [OnnxDropoutDynamic, nn.Dropout, nn.Dropout2d, nn.AlphaDropout])
+def test_a_layer_that_drops_at_random_is_refused(layer, p):
+    """Also one that drops so rarely that no run shows it."""
+    layer = layer() if layer is OnnxDropoutDynamic else layer(p)
+    net = nn.Sequential(nn.Linear(N, N), nn.Unflatten(1, (1, 2, 2)), layer, nn.Flatten()).eval()
+    layer.train()
+    reasons = []
+    assert lower_graph(trace_model(net), (1, N), reasons) is None and "dropout" in reasons[0].lower()
+
+
+@pytest.mark.parametrize("bound, verdict", [(-0.01, "UNSAT"), (0.01, "SAT")])
+def test_a_border_moves_the_answer_of_a_proof(bound, verdict):
+    """max(x, 0) + 0.25 >= 0.25 on [-1, 1]: the 0.25 is the border, which one sum adds to the first entry."""
+    net = nn.Sequential(nn.Linear(1, 1, bias=False), nn.ReLU(), OnnxPadStatic([0, 1], "constant", 0.25),
+                        nn.Linear(2, 1, bias=False)).double().eval()
+    for layer in (net[0], net[3]):
+        nn.init.ones_(layer.weight)
+    spec = n2v.Spec.from_box([-1.0], [1.0], n2v.HalfSpace([[1.0]], [0.25 + bound]))
+    assert n2v.verify(net, spec, methods="split", timeout=60).verdict == verdict
 
 
 def test_an_unknown_layer_is_refused_before_any_work(monkeypatch):

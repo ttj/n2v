@@ -25,6 +25,8 @@ from n2v.refine.graph import Convolution, GraphNet, LastAxis, Matrix, Op
 
 _MOST_CANCELLED = 2.0
 _MOST_ENTRIES = 2**27           # of a dense matrix
+# A matrix above this size whose rows have at most one entry in so many columns is not made dense.
+_SMALL, _FEW = 2**20, 4
 
 Value = Tuple[int, Tuple[int, ...]]             # the number of a value and its shape without the batch axis
 
@@ -77,10 +79,29 @@ class _Layers:
             if (factor == 1).all() and not bool(size.any()):
                 return value
             return self.scaled(value, torch.as_tensor(factor), b, size)
+        if W.shape[0] * W.shape[1] > _SMALL and _FEW * int(counts.max(initial=0)) <= W.shape[1]:
+            return self.summed(value, W, b, size)
         if W.shape[0] * W.shape[1] > _MOST_ENTRIES:
             raise UnsupportedError("a matrix that is too large")
         return self.add("linear", [self.shaped(value, (W.shape[1],))[0]], (W.shape[0],),
                         W=torch.as_tensor(W.toarray()), b=b.clone(), size=size.clone())
+
+    def summed(self, value: Value, W, b, size) -> Value:
+        """A matrix with few entries in each row, such as the means over the windows of an image. Its entries are
+        picked, multiplied and added up, the last with a convolution over windows of one entry."""
+        rows, counts = W.shape[0], np.diff(W.indptr)
+        most = int(counts.max(initial=1))
+        place = np.arange(W.nnz) - np.repeat(W.indptr[:-1], counts), np.repeat(np.arange(rows), counts)
+        at, factor = np.zeros((most, rows), dtype=np.int64), np.ones((most, rows))
+        at[place], factor[place] = W.indices + 1, W.data
+        value = self.add("pick", [self.shaped(value, (W.shape[1],))[0]], (most, rows, 1), at=torch.as_tensor(at.ravel()))
+        if (factor != 1).any():
+            none = torch.zeros(factor.size, dtype=torch.float64)
+            value = self.scaled(value, torch.as_tensor(factor), none, none)
+        zero = torch.zeros(1, dtype=torch.float64)
+        value = self.add("conv", [value[0]], (1, rows, 1), W=torch.ones(1, most, 1, 1, dtype=torch.float64), b=zero,
+                         size=zero)
+        return self.scaled(value, torch.ones_like(b), b, size) if bool(size.any()) else value
 
     def on_the_last_axis(self, value: Value, part: LastAxis, b, size) -> Value:
         """x C for each row x of the value. With several rows this is a convolution of windows with one entry, over an

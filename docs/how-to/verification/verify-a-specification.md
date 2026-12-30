@@ -61,7 +61,7 @@ So a `SAT` always comes with a concrete input that the model confirmed, and an `
 | `counterexample` | For `SAT`: the input `x` (flat), the output `y` that the model computed for it in its own number type at batch size 1, and `region`, the index of the input region of `x`. `None` for the other verdicts. |
 | `reason` | One line that names the stage that decided, or says why no stage did |
 | `seconds` | The time of the whole call, the loading of a model or specification file included |
-| `stages` | One record per stage that ran, with `method`, `outcome` (`'SAT'`, `'UNSAT'`, `'UNKNOWN'`, `'unsupported'` for a stage that has no rule for the network or the specification, or `'timeout'` for a stage that the time limit stopped), `seconds` and `note` |
+| `stages` | One record per stage that ran, with `method`, `outcome` (`'SAT'`, `'UNSAT'`, `'UNKNOWN'`, `'unsupported'` for a stage that has no rule for the network or the specification, `'timeout'` for a stage that the time limit stopped, or `'memory'` for a stage that ran out of memory), `seconds` and `note` |
 
 With the threshold 2.0 the specification is violated, and the search finds an input:
 
@@ -122,7 +122,7 @@ UNSAT: exact: every region proved (1) (0.06 s)
   exact    UNSAT           0.02 s  every region proved (1)
 ```
 
-A stage that has no rule for a layer of the network is recorded with the outcome `'unsupported'` and the refusal as its note, and the next stage runs. [How to read an `UNKNOWN`](read-an-unknown.md) goes through what to try when no stage decides.
+A stage that has no rule for a layer of the network is recorded with the outcome `'unsupported'` and the refusal as its note, and the next stage runs. The next stage also runs after one that ran out of memory (`'memory'`). [How to read an `UNKNOWN`](read-an-unknown.md) goes through what to try when no stage decides.
 
 For most networks without attention layers, `'split'` is often much faster than `'exact'`, because it does not compute the reachable set ([Proofs by splits](../../overview/proofs-by-splits.md)). The network below has 120 ReLU neurons:
 

@@ -275,12 +275,13 @@ class _Stopped(BaseException):
 class _Running:
     """The process of one question."""
 
-    def __init__(self, context, ask, question: Question, options: Mapping[str, Any], repeat: int, workers: int):
+    def __init__(self, context, ask, question: Question, options: Mapping[str, Any], repeat: int, workers: int,
+                 memory: Optional[float]):
         from n2v.cli._question import serve
         self.question, self.repeat, self.limit = question, repeat, options.get("timeout")
         self.answers, answers = context.Pipe(duplex=False)
         lifeline, self.lifeline = context.Pipe(duplex=False)
-        self.process = context.Process(target=serve, args=(ask, question, options, workers, answers, lifeline))
+        self.process = context.Process(target=serve, args=(ask, question, options, workers, memory, answers, lifeline))
         self.answered = False
         self.process.start()
         self.began = time.monotonic()
@@ -363,7 +364,7 @@ def _answers(todo: Iterable[Tuple[Question, int]], options: Mapping[str, Any], a
                 question, repeat = todo.popleft()
                 own = dict(options, seed=options.get("seed", 0) + repeat)
                 own.setdefault("timeout", question.timeout)
-                running.append(_Running(context, ask, question, own, repeat, workers))
+                running.append(_Running(context, ask, question, own, repeat, workers, memory))
             multiprocessing.connection.wait([r.answers for r in running], timeout=0.2)
             for r in list(running):
                 answer = r.result(grace, memory)

@@ -147,7 +147,8 @@ It reads these layers, as modules, as functions and methods of PyTorch, or as ON
 - ReLU, LeakyReLU, limits (`clamp`, `Hardtanh`, `ReLU6`), absolute values, the larger or smaller of two tensors, and max pooling. All of these are sums of ReLUs. For example, $\max(a, b) = b + \mathrm{relu}(a - b)$.
 - Sigmoid, tanh, SiLU, sine, cosine and floor.
 - Sums, products and quotients of two tensors, sums over axes, squares and cubes.
-- Everything that only moves entries: reshaping, transposing, slicing, stacking, repeating.
+- Everything that only moves entries: reshaping, transposing, slicing, stacking, repeating, and padding in every mode of PyTorch.
+- Dropout, which changes nothing in a network that is used and not trained.
 
 It does not read Softmax, GELU, layer normalization or a product of two matrices that both depend on the input. For transformers there is the method [`'backward'`](from-sets-to-a-verdict.md#the-stages-of-n2vverify).
 
