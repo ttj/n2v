@@ -13,6 +13,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from n2v.utils.model_preprocessing import refuse_training_mode
+
 BATCH_SIZE = 1000
 
 
@@ -33,7 +35,12 @@ def forward_in_equal_batches(
     Returns:
         One row per sample: on the device of a module, or in float32 on the CPU for
         a function. The rows share no memory with an array of the model.
+
+    Raises:
+        UnsupportedError: A module with a Dropout or a BatchNorm in training mode.
     """
+    if isinstance(model, nn.Module):
+        refuse_training_mode(model)
     n = len(x)
     missing = -n % BATCH_SIZE
     if missing:

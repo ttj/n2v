@@ -6,11 +6,14 @@ import torch
 import torch.nn as nn
 
 from n2v import Box, HalfSpace, UnsupportedError
+from n2v.nn import NeuralNetwork
 from n2v.probabilistic import (
     certify_violations,
     clopper_pearson_reach,
     clopper_pearson_upper,
     clopper_pearson_verify,
+    conformal_reach,
+    flow_reach,
     max_violations,
     scenario_max_violations,
     scenario_reach,
@@ -91,6 +94,32 @@ class TestModules:
                 run()
         net.eval()
         assert clopper_pearson_verify(net, BOX, spec, seed=0).n_samples_used == 1000
+
+    @pytest.mark.parametrize('run', [
+        lambda net, box: conformal_reach(net, box, m=100, epsilon=0.1, training_samples=100, seed=0),
+        lambda net, box: flow_reach(net, box, m=100, epsilon=0.1, n_train=100, flow_epochs=1, flow_config='base'),
+    ], ids=['conformal', 'flow_matching'])
+    def test_a_network_in_training_mode_is_refused_and_not_changed(self, run):
+        """The running statistics of a batch normalisation move with every
+        call in training mode, so a set would belong to no function, and the
+        user's network would be another one afterwards."""
+        torch.manual_seed(0)
+        net = nn.Sequential(nn.Linear(2, 2), nn.BatchNorm1d(2))
+        before = {name: value.clone() for name, value in net.state_dict().items()}
+        for given in (net, NeuralNetwork(net.eval())):
+            net.train()
+            with pytest.raises(UnsupportedError, match='eval'):
+                run(given, BOX)
+            assert all(torch.equal(value, before[name]) for name, value in net.state_dict().items())
+            assert all(module.training for module in net.modules())
+        assert run(net.eval(), BOX).dim == 2
+        assert all(torch.equal(value, before[name]) for name, value in net.state_dict().items())
+
+    def test_the_measured_coverage_refuses_a_network_in_training_mode(self):
+        net = nn.Sequential(nn.Linear(2, 2), nn.BatchNorm1d(2)).eval()
+        flow_set = flow_reach(net, BOX, m=100, epsilon=0.1, n_train=100, flow_epochs=1, flow_config='base')
+        with pytest.raises(UnsupportedError, match='eval'):
+            flow_set.estimate_coverage(net.train(), BOX, n_test=100)
 
     def test_a_network_runs_in_its_own_number_type(self):
         """A float64 network gets float64 inputs, and the box holds its float64 outputs."""

@@ -94,7 +94,7 @@ A specification always has a box as its input region. Other input sets, for exam
 | A layer | A function per set type and method, and one row in the table [`RULES`](https://github.com/sammsaski/n2v/blob/main/n2v/reachability/registry.py) | [Add a rule for a layer](../project/contributing.md#add-a-rule-for-a-layer), with a soundness test |
 | An ONNX operator | The converter [onnx2torch](https://github.com/sammsaski/onnx2torch), then a rule if the layer is new | [ONNX and VNN-LIB support](../reference/onnx-and-vnnlib-support.md) |
 | A surrogate for the conformal method | A subclass of [`Surrogate`](https://github.com/sammsaski/n2v/blob/main/n2v/probabilistic/surrogates/base.py) with the methods `fit`, `predict` and `get_bounds`, and its name in [`conformal_reach.py`](https://github.com/sammsaski/n2v/blob/main/n2v/probabilistic/conformal_reach.py) | The two surrogates beside it are short examples |
-| An LP solver | Any solver of CVXPY, by its name | [Choose an LP solver](../how-to/performance/choose-an-lp-solver.md) |
+| An LP solver | The names of CVXPY solvers in [`config.py`](https://github.com/sammsaski/n2v/blob/main/n2v/config.py). Bounds always run on HiGHS, whose multipliers prove them | [Choose an LP solver](../how-to/performance/choose-an-lp-solver.md) |
 | A model of another framework | A function from an array of inputs to an array of outputs | [Bound a black-box model](../how-to/probabilistic/bound-a-black-box-model.md) |
 
 [Contributing](../project/contributing.md) describes the layout of the library, the tests, and how this site is built.
@@ -103,4 +103,4 @@ A specification always has a box as its input region. Other input sets, for exam
 
 - It does not verify a network with a layer it has no rule for, except by sampling. It says so and stops.
 - It does not cover the rounding of the network's own floating-point evaluation in an `UNSAT`.
-- It covers the layers of a transformer only in part. Softmax and products of two computed operands have approximate rules in ONNX graphs, GELU and layer normalization have none. The probabilistic methods apply to every transformer that can be called.
+- It covers the layers of a transformer by over-approximation only. Softmax, GELU, layer normalization and products of two computed operands have approximate rules and no exact ones, so the bounds widen with the depth of the network. The probabilistic methods apply to every transformer that can be called.

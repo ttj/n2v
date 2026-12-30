@@ -674,6 +674,36 @@ def test_is_tilted_never_answers_unsat_without_a_bound():
     assert bare == []
 
 
+@pytest.mark.parametrize("fields, share", [
+    pytest.param({"method": "scenario", "n_samples": 1}, math.log(1000), id="scenario-1-sample"),
+    pytest.param({"method": "scenario", "n_samples": 5}, math.log(1000) / 5, id="scenario-5-samples"),
+    pytest.param({"method": "raw_mc_uniform", "n_samples": 200, "amls_bounded_eps_2_target": 1.5}, 1.5,
+                 id="raw-monte-carlo-target-above-1"),
+])
+def test_a_share_of_one_or_more_never_answers_unsat(fields, share):
+    """"At most 685 % of the inputs are unsafe" holds for every network, so
+    it is no certificate. No sample of these runs is unsafe: y >= 5 has
+    probability 2.9e-7. Catches a verdict that is read off the samples
+    before the bound behind it is known."""
+    result = verify_specification(_standard_normal_set(), _at_least([1.0], 5.0), config=ProbVerifyConfig(**fields))
+    assert result.epsilon_total == pytest.approx(1 - 0.99 * (1 - share))
+    assert result.verdict == "UNKNOWN"
+
+
+def test_a_confidence_of_zero_never_answers_unsat():
+    """With beta = 0.6 the two members of the group need a confidence of
+    1 - 1.2 between them, so the stated confidence is 0 and the bound says
+    nothing. With beta = 0.01 the same question is certified."""
+    unsafe = [_at_least([1.0], 5.0), _at_least([-1.0], 5.0)]
+
+    def answer(beta):
+        return verify_specification(_standard_normal_set(), unsafe, config=ProbVerifyConfig(
+            method="amls_bounded", n_samples=2000, beta=beta, amls_bounded_eps_2_target=0.05))
+
+    assert (answer(0.6).delta_total, answer(0.6).verdict) == (0.0, "UNKNOWN")
+    assert answer(0.01).delta_total > 0.5 and answer(0.01).verdict == "UNSAT"
+
+
 @deferred_bug(4, "is_tilted samples the untilted prior, so the tilt changes "
                  "nothing about what it detects")
 def test_is_tilted_detects_a_rare_region_more_often_with_a_larger_tilt():
@@ -759,17 +789,16 @@ def test_prob_verify_config_refuses_a_value_outside_its_range(fields):
 
 
 @known_bug(13, "ProbVerifyConfig accepts an amls_bounded_eps_2_target outside "
-               "(0, 1): with 1.5 a raw Monte Carlo run answers UNSAT with "
-               "epsilon_total 1.495, with -0.1 it states epsilon_total -0.089",
+               "(0, 1): with 1.5 a raw Monte Carlo run states an "
+               "epsilon_total of 1.495, with -0.1 it states epsilon_total -0.089",
            raises=DID_NOT_RAISE)
 def test_prob_verify_config_refuses_a_target_that_is_not_a_probability():
     """``amls_bounded_eps_2_target`` is a miscoverage of the verification
     layer, a probability, like ``FlowReachConfig.epsilon`` and ``beta``, which
-    are checked to lie in (0, 1). A target of 1.5 lets every check that
-    detects nothing answer UNSAT with an epsilon_total above 1, a statement
-    with no content under a verdict that reads as safe; a negative target
-    gives a negative epsilon_total. Both are refused when the configuration
-    is built."""
+    are checked to lie in (0, 1). A target of 1.5 gives an epsilon_total
+    above 1, a statement with no content, so its run can answer UNKNOWN
+    alone; a negative target gives a negative epsilon_total. Both are refused
+    when the configuration is built."""
     for target in (1.5, -0.1):
         with pytest.raises(ValueError):
             ProbVerifyConfig(method="raw_mc_uniform",
@@ -852,15 +881,16 @@ def _assert_joint_confidence(result, pset, beta):
 def test_scenario_unsat_states_the_union_bound_over_every_test_it_ran():
     """Two groups (ANDed): y0 >= 1 holds part of the disc, so its test finds
     a sample there; the OR of y0 >= 5 and y1 >= 5 misses it, so both its
-    tests find none and the answer is UNSAT. The stated joint miscoverage
-    rests on the three tests that ran: epsilon_total is at least 1 - (1 -
-    0.01)(1 - 3 (1 - beta^(1/N))) (exact) and is the documented 1 - (1 -
-    0.01)(1 - 3 ln(1/beta)/N); delta_total is the set's confidence times
+    tests find none and the answer is UNSAT. Each group has its own try, with
+    b = beta/2. The stated joint miscoverage rests on the three tests that
+    ran: epsilon_total is at least 1 - (1 - 0.01)(1 - 3 (1 - b^(1/N))) (exact)
+    and is the documented 1 - (1 - 0.01)(1 - 3 ln(1/b)/N); delta_total is the
+    set's confidence times
     1 - beta; n_samples_used is N; q is the radius; the AMLS fields are
     unset. beta = 1e-4 is not the default. Catches a beta handed on as
     1 - beta, an epsilon_total that is not the product rule (the larger of
-    the two epsilons), the epsilon of the certifying group stated alone, a
-    joint confidence that is not the product, and a set without a whitening
+    the two epsilons), the epsilon of the certifying group stated alone, all
+    of beta for each group, a joint confidence that is not the product, and a set without a whitening
     transform read as if it had one."""
     beta, n = 1e-4, 500
     pset = _disc_set()
@@ -870,8 +900,8 @@ def test_scenario_unsat_states_the_union_bound_over_every_test_it_ran():
         method="scenario", n_samples=n, beta=beta, seed=0))
     assert result.verdict == "UNSAT"
     assert mpmath.mpf(result.epsilon_total) >= _joint(
-        3 * _scenario_bound(beta, n))
-    _assert_documented_epsilon_total(result, 3 * math.log(1 / beta) / n)
+        3 * _scenario_bound(beta / 2, n))
+    _assert_documented_epsilon_total(result, 3 * math.log(2 / beta) / n)
     _assert_joint_confidence(result, pset, beta)
     assert result.n_samples_used == n
     assert result.q == _RADIUS

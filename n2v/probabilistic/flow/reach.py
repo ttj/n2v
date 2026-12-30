@@ -25,13 +25,13 @@ Coordinate frame:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Optional, Union
+from typing import TYPE_CHECKING, Callable, Optional, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v.probabilistic._draws import check_width
+from n2v.probabilistic._draws import check_width, question
 from n2v.probabilistic.flow.calibrate import calibrate
 from n2v.probabilistic.flow.forward import forward_in_equal_batches
 from n2v.probabilistic.flow.sampling import sample_box
@@ -39,6 +39,10 @@ from n2v.probabilistic.flow.scores import FlowScore
 from n2v.probabilistic.flow.sets import AffineTransform, ProbabilisticSet
 from n2v.probabilistic.flow.train import _train_flow, _train_flow_tight
 from n2v.sets import Box
+from n2v.specs.types import Spec
+
+if TYPE_CHECKING:
+    from n2v.nn.neural_network import NeuralNetwork
 
 
 @dataclass(frozen=True)
@@ -59,7 +63,10 @@ class FlowReachConfig:
             :attr:`ProbVerifyConfig.amls_bounded_eps_2_target` (the
             *verification-layer* η used by AMLS-bounded / raw-MC). The
             joint guarantee is
-            ``epsilon_total = 1 - (1 - epsilon)(1 - eps_2_target)``;
+            ``epsilon_total = 1 - (1 - epsilon)(1 - eps_2_target)``,
+            under the assumption that the learned distribution of the
+            outputs is the true one inside the set (see
+            ``VerificationResult.epsilon_total``);
             ``FlowReachConfig.epsilon`` controls only the conformal layer
             (the calibrated reach set), and
             ``ProbVerifyConfig.amls_bounded_eps_2_target`` controls only
@@ -157,9 +164,19 @@ class FlowReachConfig:
             )
 
 
+def _calibration_seed(cal_seed: int, flow_seed: int) -> int:
+    """The seed of the calibration draws, never one that gives the training draws.
+
+    The bound needs calibration draws that are independent of the trained
+    flow. The generator reads the lower 32 bits of a seed, so two seeds are
+    the same one where they agree in those."""
+    seed = cal_seed + 1_000_000
+    return seed if (seed - flow_seed) % 2 ** 32 else seed + 2_000_000
+
+
 def flow_reach(
-    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module],
-    input_box: Box,
+    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module, 'NeuralNetwork'],
+    input_box: Union[Box, Spec],
     config: Optional[FlowReachConfig] = None,
     **kwargs,
 ) -> ProbabilisticSet:
@@ -177,11 +194,14 @@ def flow_reach(
 
     Args:
         model: Either a numpy callable (``y_np = model(x_np)`` — any
-            framework) or a PyTorch ``nn.Module``. ``nn.Module`` keeps
-            its device for the forward pass.
+            framework), a PyTorch ``nn.Module``, or a
+            :class:`~n2v.nn.NeuralNetwork`, which gets each draw in the
+            shape that it reads. A module keeps its device for the
+            forward pass.
         input_box: :class:`n2v.sets.Box` defining the input region; the
             flow is trained on outputs of samples drawn uniformly from
-            this box.
+            this box. A :class:`~n2v.specs.types.Spec` with one region
+            stands for the box of that region.
         config: :class:`FlowReachConfig` with hyperparameters. ``None``
             (the default) builds a config from any ``**kwargs`` passed,
             falling back to all-defaults when no kwargs are given. The
@@ -201,6 +221,7 @@ def flow_reach(
 
     Raises:
         ValueError: A side of the box is too narrow for float32 draws.
+        UnsupportedError: A module with a Dropout or a BatchNorm in training mode.
 
     Note:
         The model gets the samples in batches of a fixed size, see
@@ -215,7 +236,8 @@ def flow_reach(
 
         - flow training uses ``flow_seed`` (default ``seed``).
         - calibration sampling uses ``cal_seed + 1_000_000`` (default
-          ``seed + 1_000_000``).
+          ``seed + 1_000_000``), and ``cal_seed + 3_000_000`` where that
+          is the training seed, so the two samples never share their draws.
         - test sampling (diagnostic) uses ``cal_seed + 2_000_000``.
 
     Example:
@@ -253,6 +275,7 @@ def flow_reach(
     if config is None:
         config = FlowReachConfig(**kwargs)
 
+    model, input_box, _ = question(model, input_box)
     flow_seed = (config.flow_seed
                  if config.flow_seed is not None else config.seed)
     cal_seed = (config.cal_seed
@@ -267,7 +290,7 @@ def flow_reach(
     ub_t = torch.as_tensor(np.asarray(input_box.ub, dtype=np.float64).reshape(-1))
     x_tr = sample_box(lb_t, ub_t, n_samples=config.n_train, seed=flow_seed).float()
     x_ca = sample_box(lb_t, ub_t, n_samples=config.m,
-                      seed=cal_seed + 1_000_000).float()
+                      seed=_calibration_seed(cal_seed, flow_seed)).float()
     x_te = sample_box(lb_t, ub_t, n_samples=2_000,
                       seed=cal_seed + 2_000_000).float()
 

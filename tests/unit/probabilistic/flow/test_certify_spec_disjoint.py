@@ -9,9 +9,11 @@ ran a hypothesis test on N samples). Unexecuted HalfSpaces do not
 consume error budget. So
 ``epsilon_2 == sum(g.epsilon_2 for g in per_group_results)`` over the
 executed prefix of groups, where each ``g.epsilon_2`` already aggregates
-its executed-HalfSpaces sum.
+its executed-HalfSpaces sum. Every group is a try of its own at an UNSAT, so
+each one is tested with ``beta_2 / len(spec_groups)``.
 """
 from __future__ import annotations
+import itertools
 import math
 import numpy as np
 import pytest
@@ -68,7 +70,8 @@ def test_no_group_disjoint_means_not_unsat():
 
 
 def test_spec_epsilon_is_bonferroni_across_executed_hs():
-    """epsilon_2_spec = sum over EXECUTED (group, hs) of log(1/beta_2)/n_samples.
+    """epsilon_2_spec = sum over EXECUTED (group, hs) of
+    log(n_groups/beta_2)/n_samples.
 
     Group 0 has two unreachable HalfSpaces (both disjoint → group 0 is
     disjoint → spec UNSAT, early-exit before group 1). Within group 0,
@@ -87,8 +90,8 @@ def test_spec_epsilon_is_bonferroni_across_executed_hs():
         flow_ode=flow, threshold_q=3.0, spec_groups=groups,
         n_samples=500, beta_2=0.001, seed=0,
     )
-    # 2 executed halfspaces × log(1000)/500 (group 1 skipped via spec early exit)
-    assert result.epsilon_2 == pytest.approx(2 * math.log(1000) / 500, rel=1e-6)
+    # 2 executed halfspaces × log(2000)/500 (group 1 skipped via spec early exit)
+    assert result.epsilon_2 == pytest.approx(2 * math.log(2000) / 500, rel=1e-6)
 
 
 def test_spec_early_exit_on_first_disjoint_group():
@@ -110,8 +113,9 @@ def test_spec_early_exit_on_first_disjoint_group():
     assert result.certifying_group_idx == 0
     assert len(result.per_group_results) == 1  # early exit
     # epsilon is Bonferroni over EXECUTED HalfSpaces only — group 1
-    # never ran a hypothesis test so it does not consume error budget.
-    assert result.epsilon_2 == pytest.approx(1 * math.log(1000) / 500, rel=1e-6)
+    # never ran a hypothesis test. It keeps its half of beta_2, because
+    # another sample could have led to its test.
+    assert result.epsilon_2 == pytest.approx(1 * math.log(2000) / 500, rel=1e-6)
 
 
 def test_empty_spec_raises():
@@ -184,6 +188,67 @@ def test_spec_hands_the_adaptive_keywords_to_every_group():
     assert r.unsat_certified is True
     assert r.per_group_results[0].per_hs_results[0].n_samples_used == 900
     assert abs(r.epsilon_2 - math.log(1000.0) / 900) <= 1e-15
+
+
+# The next two tests compute the chance of a wrong certificate exactly. A spec
+# with several groups gives the test several tries at an UNSAT. An UNSAT of
+# group j is wrong where the group holds more of the set than the stated
+# epsilon, and the worst groups hold just that much and share no point. A
+# group that holds the share p is missed by N samples with probability
+# (1 - p)^N.
+@pytest.mark.parametrize("beta", [0.2, 0.01, 0.001])
+@pytest.mark.parametrize("n_groups", [1, 2, 3, 6])
+def test_a_spec_with_several_groups_is_wrong_no_more_often_than_beta(n_groups, beta):
+    """The groups before j are hit and group j is missed by the same N
+    samples. The chance of that is the sum over the subsets of the earlier
+    groups with alternating signs. With all of beta for every group it is
+    0.232 for two groups at beta = 0.2."""
+    from n2v.probabilistic.flow.scenario_verify import certify_spec_disjoint
+    n, hit, missed = 100_000, [_at_least(0, -2.0)], [_at_least(0, 1.25)]
+    shares = []
+    for j in range(n_groups):
+        r = certify_spec_disjoint(_RecordingIdentityFlow(), 1.0, [hit] * j + [missed] * (n_groups - j),
+                                  n_samples=n, beta_2=beta, seed=0)
+        assert r.certifying_group_idx == j
+        shares.append(r.epsilon_2)
+    wrong = math.fsum((-1) ** size * max(0.0, 1 - shares[j] - math.fsum(earlier)) ** n
+                      for j in range(n_groups) for size in range(j + 1)
+                      for earlier in itertools.combinations(shares[:j], size))
+    assert 0 < wrong <= beta
+
+
+def test_two_groups_with_an_escalated_test_are_wrong_no_more_often_than_beta():
+    """The first group is re-run with M = 4000 samples, so its failure adds
+    little to the stated epsilon and the second group has a try of its own at
+    nearly the full beta: 0.346 at beta = 0.2, if every group gets all of
+    beta. The first group is missed by all N + M samples, or it is missed by
+    the N and hit by the M, and the second one is missed by the N."""
+    from n2v.probabilistic.flow.scenario_verify import certify_spec_disjoint
+    n, m, beta = 40, 4000, 0.2
+    # Margins of a million times the distance are beyond the threshold of 10.
+    second = [HalfSpace(1e6 * _at_least(0, 1.25).G, 1e6 * _at_least(0, 1.25).g)]
+
+    def certify(first):
+        return certify_spec_disjoint(_RecordingIdentityFlow(), 1.0, [[first], second], n_samples=n, beta_2=beta,
+                                     seed=0, adaptive_threshold=10.0, adaptive_n_samples=m)
+
+    r = certify(_at_least(0, 1.25))
+    assert r.certifying_group_idx == 0 and r.n_samples_used == m
+    p1 = r.epsilon_2
+    r = certify(_at_least(0, 0.97))
+    tests = [test for group in r.per_group_results for test in group.per_hs_results]
+    assert r.certifying_group_idx == 1 and [test.n_samples_used for test in tests] == [m, n]
+    p2 = r.epsilon_2
+    wrong = (1 - p1) ** (n + m) + (1 - p1 - p2) ** n * (1 - (1 - p1) ** m)
+    assert 0 < wrong <= beta
+
+
+@pytest.mark.parametrize("beta", [0.0, 1.0, 1.5])
+def test_the_beta_of_the_spec_is_a_probability(beta):
+    """A beta of 1.5 is not taken for the 0.75 of each of two groups."""
+    from n2v.probabilistic.flow.scenario_verify import certify_spec_disjoint
+    with pytest.raises(ValueError, match="beta_2"):
+        certify_spec_disjoint(_RecordingIdentityFlow(), 1.0, [[_at_least(0, 1.25)]] * 2, n_samples=10, beta_2=beta)
 
 
 class _RecordingLatentFlow:

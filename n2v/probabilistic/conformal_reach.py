@@ -20,13 +20,13 @@ sessions, or even remote HTTP-API callables. Sibling to
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, Literal, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Literal, Optional, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v.probabilistic._draws import check_dtype, draw_type, draw_uniform
+from n2v.probabilistic._draws import check_dtype, draw_type, draw_uniform, question
 from n2v.probabilistic.conformal import conformal_inference
 from n2v.probabilistic.surrogates.naive import NaiveSurrogate
 from n2v.probabilistic.surrogates.clipping_block import (
@@ -34,7 +34,11 @@ from n2v.probabilistic.surrogates.clipping_block import (
 )
 from n2v.sets import Box
 from n2v.sets.probabilistic_box import ProbabilisticBox
-from n2v.utils.model_preprocessing import model_number_type
+from n2v.specs.types import Spec
+from n2v.utils.model_preprocessing import model_number_type, refuse_training_mode
+
+if TYPE_CHECKING:
+    from n2v.nn.neural_network import NeuralNetwork
 
 logger = logging.getLogger(__name__)
 
@@ -180,9 +184,11 @@ def _module_as_numpy_callable(model: nn.Module) -> Callable:
 
     Device-aware: the wrapped callable forwards on the module's device
     (preserving GPU acceleration) and converts the output back to a CPU
-    numpy array. Local to this module; promote to a shared helper if a
-    third consumer ever appears.
+    numpy array. A module in training mode is refused. Local to this module;
+    promote to a shared helper if a third consumer ever appears.
     """
+    refuse_training_mode(model)
+
     def fn(x_np: np.ndarray) -> np.ndarray:
         with torch.no_grad():
             try:
@@ -199,8 +205,8 @@ def _module_as_numpy_callable(model: nn.Module) -> Callable:
 
 
 def conformal_reach(
-    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module],
-    input_box: Box,
+    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module, 'NeuralNetwork'],
+    input_box: Union[Box, Spec],
     config: Optional[ConformalReachConfig] = None,
     **kwargs,
 ) -> ProbabilisticBox:
@@ -216,11 +222,15 @@ def conformal_reach(
     Args:
         model: Either a numpy callable (``y_np = model(x_np)`` — any
             framework: PyTorch via wrapper, TensorFlow, JAX, ONNX
-            session, remote API, ...) or a PyTorch ``nn.Module``.
+            session, remote API, ...), a PyTorch ``nn.Module``, or a
+            :class:`~n2v.nn.NeuralNetwork`, which gets each draw in the
+            shape that it reads.
             ``nn.Module`` keeps its device for the forward pass (GPU
             acceleration preserved).
         input_box: :class:`n2v.sets.Box` defining the input region;
-            samples are drawn uniformly from it.
+            samples are drawn uniformly from it. A
+            :class:`~n2v.specs.types.Spec` with one region stands for the
+            box of that region.
         config: :class:`ConformalReachConfig` with hyperparameters.
             ``None`` (the default) builds a config from any ``**kwargs``
             passed, falling back to all-defaults when no kwargs are
@@ -236,6 +246,9 @@ def conformal_reach(
         - Lower and upper bounds on the reachable set.
         - Guarantee parameters (``m``, ``ell``, ``epsilon``).
         - Computed coverage and confidence levels.
+
+    Raises:
+        UnsupportedError: A module with a Dropout or a BatchNorm in training mode.
 
     Notes:
         - ``'clipping_block'`` surrogate is generally tighter than
@@ -284,6 +297,7 @@ def conformal_reach(
     if config is None:
         config = ConformalReachConfig(**kwargs)
 
+    model, input_box, _ = question(model, input_box)
     if not isinstance(input_box, Box):
         raise TypeError(
             f"input_box must be a Box, got {type(input_box).__name__}"

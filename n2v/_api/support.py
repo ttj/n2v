@@ -38,12 +38,16 @@ def check_support(model, *, method: str = 'approx', set_type: type = Star,
         The report. Printing it shows the table.
 
     Raises:
-        ValueError: An unknown method, or a key of `layer_methods` that is
+        ValueError: A method other than these two ('split' and 'backward'
+            decide by the whole question what they take), or a key of `layer_methods` that is
             no layer reference of this network and no layer type.
         TypeError: torch.fx cannot trace the model.
     """
     if method not in ('approx', 'exact'):
-        raise ValueError(f"method must be 'approx' or 'exact', got {method!r}")
+        whole = (f". Whether {method!r} takes a network depends on the property as well: "
+                 f"n2v.verify(model, spec, methods={method!r}) names what it does not take"
+                 if method in ('split', 'backward') else "")
+        raise ValueError(f"method must be 'approx' or 'exact', got {method!r}{whole}")
     net = model if isinstance(model, NeuralNetwork) else NeuralNetwork(model)
     graph = net.graph
     references = layer_references(graph)

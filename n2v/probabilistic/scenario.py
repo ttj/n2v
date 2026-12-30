@@ -51,11 +51,14 @@ from n2v.probabilistic.clopper_pearson import (
     _uniform,
     _verify,
 )
+from n2v.probabilistic._draws import question
 from n2v.probabilistic.conformal_reach import _batched_inference
 from n2v.sets.box import Box
 from n2v.sets.probabilistic_box import ProbabilisticBox
+from n2v.specs.types import Spec
 
 if TYPE_CHECKING:
+    from n2v.nn.neural_network import NeuralNetwork
     from n2v.utils.verify_specification import VerificationResult
 
 
@@ -153,9 +156,9 @@ class ScenarioReachConfig(ClopperPearsonConfig):
 
 
 def scenario_verify(
-    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module],
-    inputs: Union[Box, Sampler],
-    spec,
+    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module, 'NeuralNetwork'],
+    inputs: Union[Box, Sampler, Spec],
+    spec=None,
     config: Optional[ScenarioConfig] = None,
     **kwargs,
 ) -> "VerificationResult":
@@ -202,8 +205,8 @@ def _check_single_inputs(model_fn, x, y, lb, ub, support) -> None:
 
 
 def scenario_reach(
-    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module],
-    input_box: Box,
+    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module, 'NeuralNetwork'],
+    input_box: Union[Box, Spec],
     config: Optional[ScenarioReachConfig] = None,
     **kwargs,
 ) -> ProbabilisticBox:
@@ -220,8 +223,10 @@ def scenario_reach(
     :func:`~n2v.probabilistic.clopper_pearson_reach`.
 
     Args:
-        model: A numpy callable ``y = model(x)`` on batches, or an ``nn.Module``.
-        input_box: Input region, sampled uniformly.
+        model: A numpy callable ``y = model(x)`` on batches, an ``nn.Module``, or a
+            :class:`~n2v.nn.NeuralNetwork`, which gets each draw in the shape that it reads.
+        input_box: Input region, sampled uniformly: a :class:`Box`, or a
+            :class:`~n2v.specs.types.Spec` with one region, whose box is taken.
         config: :class:`ScenarioReachConfig`, or pass its fields as kwargs.
 
     Returns:
@@ -234,6 +239,7 @@ def scenario_reach(
             that the batches gave. See ``check_oracle`` in the config.
     """
     config = _resolve(ScenarioReachConfig, config, kwargs)
+    model, input_box, _ = question(model, input_box)
     if not isinstance(input_box, Box):
         raise TypeError(f"input_box must be a Box, got {type(input_box).__name__}")
     n = config.n_samples

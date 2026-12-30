@@ -472,18 +472,16 @@ def test_flow_reach_draws_each_sample_with_its_documented_seed():
 
 @pytest.mark.parametrize("overrides", [
     pytest.param(dict(seed=5), id="default-seeds"),
-    pytest.param(dict(seed=0, flow_seed=1_000_000), id="flow_seed=cal_seed+1e6",
-                 marks=known_bug(13, "flow_reach seeds the training sample with "
-                                     "flow_seed and the calibration sample with "
-                                     "cal_seed + 1_000_000, so flow_seed = cal_seed "
-                                     "+ 1_000_000 makes them the same points: the "
-                                     "flow is fitted to its calibration data and "
-                                     "the stated confidence does not hold")),
+    pytest.param(dict(seed=0, flow_seed=1_000_000), id="flow_seed=cal_seed+1e6"),
+    pytest.param(dict(seed=0, flow_seed=1_000_000 + 2 ** 32), id="flow_seed=cal_seed+1e6+2^32"),
+    pytest.param(dict(seed=-1_000_001, flow_seed=2 ** 32 - 1), id="a-negative-seed"),
 ])
 def test_training_and_calibration_samples_share_no_point(overrides):
     """The conformal guarantee needs calibration scores exchangeable with a
     fresh output's score, so the flow (the score function) must not be fitted
-    to the calibration points, whatever seeds the caller chooses."""
+    to the calibration points, whatever seeds the caller chooses. The random
+    generator reads the lower 32 bits of a seed, so two seeds that differ by
+    2^32 give the same points as well."""
     model = _RecordingCallable()
     cfg = _tiny(**overrides)
     flow_reach(model, Box(_LB, _UB), cfg)

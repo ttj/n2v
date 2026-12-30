@@ -16,6 +16,7 @@ from n2v.nn.reach import (
     dummy_shapes, network_breakdown, reach_pytorch_model, trace_and_check, with_layers_for_calls,
 )
 from n2v.sets import Box, Hexatope, Octatope, Star, Zono
+from n2v.utils.flat_samples import on_flat_samples
 from n2v.utils.model_loader import load_onnx
 from n2v.utils.model_preprocessing import model_device, model_number_type, refuse_training_mode
 
@@ -197,6 +198,11 @@ class NeuralNetwork:
         """
         with torch.no_grad():
             return self.model(x)
+
+    def on_flat_samples(self, input_set) -> nn.Module:
+        """The module for a method that draws flat samples from the Box
+        `input_set`: it gives each sample the shape that the network reads."""
+        return on_flat_samples(self.model, self.input_size, input_set)
 
     def reach(
         self,

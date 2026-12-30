@@ -183,10 +183,8 @@ class SpecDisjointResult:
         per_group_results: list of GroupDisjointResult, one per group
             processed before early-exit. May be shorter than len(spec_groups)
             when a disjoint group is found early.
-        epsilon_2: Bonferroni bound over ALL HalfSpace tests planned
-            across all groups — sum over groups of |group| times
-            log(1/beta_2)/n_samples. Conservative: uses the full planned
-            count, not the count actually executed.
+        epsilon_2: Bonferroni bound over the HalfSpace tests that ran:
+            the sum of log(len(spec_groups)/beta_2)/n_samples over them.
         n_samples_used: the sample count of the largest test that ran
             (the escalated count where a test escalated).
     """
@@ -1282,15 +1280,17 @@ def certify_spec_disjoint(
     (``certify_group_disjoint``) on each group, returning as soon as
     one succeeds (early exit).
 
-    Bonferroni over ALL HalfSpace hypothesis tests actually performed,
-    summing each per-HS epsilon_2 (which respects adaptive escalation
-    when it triggers).
+    Every group is a try of its own at an UNSAT, so each gets an equal part
+    of ``beta_2``. Bonferroni over ALL HalfSpace hypothesis tests actually
+    performed, summing each per-HS epsilon_2 (which respects adaptive
+    escalation when it triggers).
 
     Args:
         flow_ode: trained FlowODE.
         threshold_q: calibrated conformal threshold.
         spec_groups: list[list[HalfSpace]] in canonical n2v form.
-        n_samples, beta_2: scenario parameters.
+        n_samples, beta_2: scenario parameters. ``beta_2`` is the
+            failure probability of the whole answer.
         t, n_ode_steps, ode_method, ode_atol, ode_rtol, seed: passed
             through to layer 2 (and ultimately layer 1).
         adaptive_threshold, adaptive_n_samples: forwarded to layer 2
@@ -1303,10 +1303,16 @@ def certify_spec_disjoint(
         SpecDisjointResult.
 
     Raises:
-        ValueError: if ``spec_groups`` is empty.
+        ValueError: if ``spec_groups`` is empty or ``beta_2`` is not in
+            (0, 1).
     """
     if len(spec_groups) == 0:
         raise ValueError("spec_groups must be non-empty")
+    if not (0.0 < beta_2 < 1.0):
+        raise ValueError(f"beta_2 must be in (0, 1), got {beta_2}")
+    # The sum of the epsilons below does not cover the further tries: a failed
+    # group whose test escalated adds next to nothing to it.
+    beta_2 = beta_2 / len(spec_groups)
 
     per_group_results = []
     certifying_group_idx = None

@@ -59,6 +59,31 @@ print(result.verdict, "bound", result.epsilon_total)
 UNSAT bound 0.0027592882584505448
 ```
 
+## Use the network and the property of a proof
+
+The two objects that [`n2v.verify`](#n2v.verify) takes also go into the sampled methods. The question is stated once, and both kinds of answer are about the same box and the same unsafe outputs:
+
+```python
+import torch
+import torch.nn as nn
+
+torch.manual_seed(0)
+net = n2v.NeuralNetwork(nn.Sequential(nn.Linear(2, 8), nn.ReLU(), nn.Linear(8, 2)).eval())
+large = n2v.HalfSpace(np.array([[-1.0, 0.0]]), np.array([-2.0]))  # output 1 >= 2
+spec = n2v.Spec.from_box(np.array([-1.0, -1.0]), np.array([1.0, 1.0]), large)
+
+print(n2v.verify(net, spec).verdict)
+result = n2v.clopper_pearson_verify(net, spec, n_samples=5000, beta=1e-6, tau=0.02, seed=0)
+print(result.verdict, "bound", result.epsilon_total)
+```
+
+```text
+UNSAT
+UNSAT bound 0.0027592882584505448
+```
+
+The first `UNSAT` is a proof for every input of the box. The second one bounds the share of unsafe inputs. A network with an input shape, such as one for images, gets each draw in that shape. A property with several input regions is refused, because each region needs a draw of its own: ask for `n2v.Spec((region,))` for each `region` of `spec.regions`. `n2v.scenario_verify` takes the same arguments, and `n2v.conformal_reach`, `n2v.clopper_pearson_reach`, `n2v.scenario_reach` and `n2v.flow_reach` take the box from the property.
+
 ## Use your own property and input distribution
 
 The property can be any function that returns one flag per output, true for a violation. The inputs can come from any sampler. Here the input is a point with Gaussian noise, and a violation is a change of the largest output:

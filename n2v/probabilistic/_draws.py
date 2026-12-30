@@ -10,17 +10,49 @@ points, and a certificate would say little about the box. Such a box is refused,
 and so is one with an infinite side, which has no uniform distribution.
 """
 
-from typing import Callable, Optional, Union
+from typing import Callable, Optional, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
 
 from n2v.sets.box import Box
+from n2v.specs.types import Spec
+from n2v.utils.flat_samples import on_flat_samples
 from n2v.utils.model_preprocessing import model_number_type
 
 MIN_NUMBERS_PER_SIDE = 1024
 _TYPES = ('float16', 'float32', 'float64')
+
+
+def question(model, inputs) -> Tuple[Union[Callable, nn.Module], object, Optional[list]]:
+    """What a sampled method draws from and calls, for the objects that `n2v.verify` takes.
+
+    A NeuralNetwork stands for its module, and a Spec for the box of its region and its unsafe set.
+    With either of them, a module gets each draw in the shape that it reads. A module with a box, a
+    function and a sampler are returned as they are.
+
+    Returns:
+        The model, the input set, and the unsafe set of a Spec (None without one).
+
+    Raises:
+        ValueError: A Spec that states more than one box and one unsafe set.
+    """
+    unsafe = None
+    if isinstance(inputs, Spec):
+        if len(inputs.regions) > 1:
+            raise ValueError(f"the property has {len(inputs.regions)} input regions, and a sampled method draws from "
+                             f"one box. Ask for each region on its own, with Spec((region,))")
+        if inputs.assertions is not None or inputs.tensors is not None:
+            raise ValueError("the property has asserts that its box and its unsafe set do not hold, and a sampled "
+                             "method reads only those two. n2v.verify answers it")
+        region = inputs.regions[0]
+        inputs, unsafe = Box(region.lb, region.ub), region.prop
+        model = on_flat_samples(model, None, inputs)
+    # A NeuralNetwork, known by its method: its module imports this package.
+    if not isinstance(model, nn.Module) and hasattr(model, 'on_flat_samples'):
+        model = model.on_flat_samples(inputs)
+    return model, inputs, unsafe
 
 
 def check_dtype(dtype, owner: str) -> None:

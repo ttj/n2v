@@ -26,7 +26,7 @@ import torch.nn as nn
 from n2v._budget import TimeIsUp, check_time, out_of_memory, time_limit
 from n2v.errors import UnsupportedError
 from n2v.nn.neural_network import NeuralNetwork
-from n2v.nn.reach import ReachConfig, reach, sample_shape, trace_model
+from n2v.nn.reach import ReachConfig, reach, trace_model
 from n2v.nn.relational import falsify_relational, replayed_pair, verify_relational
 from n2v.reachability.registry import RULES, layer_word
 from n2v.refine import decide
@@ -40,6 +40,7 @@ from n2v.specs.types import InputRegion, Spec, unsafe_groups
 from n2v.utils.falsify import FalsifyConfig
 from n2v.utils.falsify import entry_without_a_value, model_types, replayed
 from n2v.utils.falsify import falsify as search_box
+from n2v.utils.flat_samples import sample_shape
 from n2v.utils.load_vnnlib import load_vnnlib
 from n2v.utils.lpsolver import LPFailure
 from n2v.utils.model_loader import load_onnx

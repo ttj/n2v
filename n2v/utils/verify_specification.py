@@ -80,12 +80,21 @@ class VerificationResult:
 
         epsilon_total: Probabilistic dispatch only. Joint conformal +
             scenario miscoverage bound:
-            ``epsilon_total = 1 - (1 - epsilon_1)(1 - epsilon_2)``. From
+            ``epsilon_total = 1 - (1 - epsilon_1)(1 - epsilon_2)``.
+            ``epsilon_2`` is measured on the learned distribution of the
+            outputs. The probability that a random input violates the
+            property is therefore at most ``epsilon_total + gamma``, where
+            ``gamma`` is the total variation distance between the learned
+            and the true distribution inside the set. n2v does not check
+            ``gamma``, so the bound is an estimate unless ``gamma`` is
+            known. From
             a direct sampling method, the bound on the probability that a
-            random input violates the property, for every verdict.
+            random input violates the property, for every verdict. An
+            'UNSAT' on one ProbabilisticBox has the ``epsilon`` of the box.
         delta_total: Probabilistic dispatch only. Joint confidence:
             ``delta_total = delta_1 * delta_2``. From
-            a direct sampling method, ``1 - beta``.
+            a direct sampling method, ``1 - beta``. An 'UNSAT' on one
+            ProbabilisticBox has the ``confidence`` of the box.
         n_samples_used: Probabilistic dispatch only. The sample count of
             the largest scenario test that ran (the escalated count where
             a test escalated). From a direct sampling method, the
@@ -170,12 +179,16 @@ class ProbVerifyConfig:
           * ``'scenario'`` (default): scenario-style sampling on the
             conformal level set; the canonical paper method.
           * ``'amls'``: Adaptive Multi-Level Splitting; detection-style.
+            It states no share: its 'UNSAT' means that the search found
+            nothing.
           * ``'amls_bounded'``: bounded variant returning a tight
             ``epsilon_2`` upper bound. Requires
             ``amls_bounded_eps_2_target``.
           * ``'amls_bounded_union'``: AMLS-bounded estimating per-group
             union mass directly.
-          * ``'is_tilted'``: tilted importance-sampling estimator.
+          * ``'is_tilted'``: tilted importance-sampling estimator. It
+            states no share: its 'UNSAT' means that the search found
+            nothing.
           * ``'raw_mc_uniform'``: raw uniform Monte Carlo over the
             conformal level set. Requires ``amls_bounded_eps_2_target``.
 
@@ -183,9 +196,9 @@ class ProbVerifyConfig:
             ``'is_tilted'``, ``'raw_mc_uniform'``; per-level for AMLS
             methods (overridable per-method below).
         beta: Confidence level for the per-method significance.
-            Default ``0.001``. ``'amls_bounded'``, ``'amls_bounded_union'``
-            and ``'raw_mc_uniform'`` divide it equally among the groups of
-            the property.
+            Default ``0.001``. ``'scenario'``, ``'amls_bounded'``,
+            ``'amls_bounded_union'`` and ``'raw_mc_uniform'`` divide it
+            equally among the groups of the property.
         seed: RNG seed for the verification phase. Default ``0``.
 
         t: ODE end-time. Defaults to the calibrated score's time and
@@ -219,7 +232,9 @@ class ProbVerifyConfig:
             (for 'amls_bounded' with a group of several half-spaces the
             sum of the members' bounds takes the place of the target
             where it is larger, and the confidence falls by beta for each
-            further member, averaged over the groups);
+            further member, averaged over the groups), under the
+            assumption on the learned distribution that
+            :class:`VerificationResult` states;
             ``FlowReachConfig.epsilon`` controls only the conformal layer
             (the calibrated reach set), and this field controls only the
             verification layer (the spec-disjointness test).
@@ -351,7 +366,8 @@ def verify_specification(
           * ``'UNSAT'`` — provably disjoint (sound) or certifiably
             disjoint within ``epsilon_total`` confidence (probabilistic).
           * ``'UNKNOWN'`` — over-approximation cannot rule out
-            intersection (sound) or sampling cannot certify (probabilistic).
+            intersection (sound) or sampling cannot certify (probabilistic),
+            which includes a stated share of 1 or more and a confidence of 0.
 
         ``'SAT'`` is not produced by this function — it comes from the
         falsifier lane (:func:`n2v.utils.falsify.falsify`) finding a
@@ -414,6 +430,9 @@ def verify_specification(
     if verbose:
         print(f"spec:    {spec_summary(spec)}")
         print(f"verdict: {verdict}")
+    if verdict == 'UNSAT' and len(sets) == 1 and isinstance(sets[0], ProbabilisticBox):
+        # The box holds all but a share of the outputs, so the verdict says as much.
+        return VerificationResult(verdict, epsilon_total=sets[0].epsilon, delta_total=sets[0].confidence)
     return VerificationResult(verdict=verdict)
 
 
@@ -487,7 +506,10 @@ def _verify_specification_probabilistic(
     For methods that don't produce an ``epsilon_2`` per construction
     (``'amls'``, ``'is_tilted'``), ``epsilon_total`` is ``None`` — only
     the conformal-layer ``epsilon`` from the set itself applies, and
-    the verification is detection-style (UNKNOWN on any detection).
+    the verification is detection-style (UNKNOWN on any detection). These
+    methods state no share: their UNSAT means that the search found nothing.
+    An answer with an ``epsilon_total`` of 1 or more or a ``delta_total``
+    of 0 is UNKNOWN.
     """
     import time
 
@@ -650,11 +672,8 @@ def _verify_specification_probabilistic(
         # Unreachable — ProbVerifyConfig.__post_init__ enforces method.
         raise ValueError(f"unknown probabilistic method {method!r}")
 
-    verdict: Literal['SAT', 'UNSAT', 'UNKNOWN'] = (
-        'UNSAT' if unsat else 'UNKNOWN'
-    )
-
-    # Joint guarantee. Conformal layer carries
+    # Joint guarantee, up to the distance between the learned and the true
+    # distribution (see VerificationResult.epsilon_total). Conformal layer carries
     # (epsilon_1=prob_set.epsilon, delta_1=prob_set.confidence). The
     # verification layer contributes (eps_2, delta_2=1-beta) when its
     # certify method produces a finite-sample eps_2.
@@ -665,6 +684,12 @@ def _verify_specification_probabilistic(
     else:
         epsilon_total = 1.0 - (1.0 - eps_1) * (1.0 - eps_2)
     delta_total = prob_set.confidence * delta_2
+
+    # A share of 1 or more or a confidence of 0 says nothing, also where no
+    # sample was unsafe: such an answer would hold for every network. The
+    # detection-style methods state no share, and their verdict is the search's.
+    says_something = (epsilon_total is None or epsilon_total < 1.0) and delta_total > 0.0
+    verdict: Literal['SAT', 'UNSAT', 'UNKNOWN'] = 'UNSAT' if unsat and says_something else 'UNKNOWN'
 
     total_time = time.time() - t_start
 

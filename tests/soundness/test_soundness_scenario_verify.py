@@ -15,7 +15,8 @@ The promise checked here:
   property violated on a known share of the set is never 'verified';
 * the stated miscoverage is the documented scenario bound ln(1/beta)/N, never
   below the smallest value N samples support at confidence 1 - beta, which is
-  1 - beta^(1/N), and a group or a spec states the sum over every test it ran;
+  1 - beta^(1/N), and a group or a spec states the sum over every test it ran,
+  where each group of a spec is tested with an equal part of beta;
 * a certificate keeps its stated confidence: over independent seeds, a region
   that holds more of the flow set than the stated miscoverage is certified no
   more often than beta allows (a binomial tail), for every sampling strategy
@@ -676,7 +677,7 @@ def test_spec_is_unsat_only_through_a_group_disjoint_from_the_set(spec, unsat, i
     each, three seeds). The stated epsilon is the sum over every half-space
     test that ran, the failed groups before the certifying one included
     (here 3 tests when group 0 fails at its only member and group 1 certifies
-    with two). Catches the first group that is hit taken as certifying, a
+    with two), each at an equal part of beta for each group. Catches the first group that is hit taken as certifying, a
     loop that stops after the first group, groups combined by OR, and the
     certifying group's epsilon stated alone (the tests of the earlier groups
     dropped from the union bound)."""
@@ -686,7 +687,7 @@ def test_spec_is_unsat_only_through_a_group_disjoint_from_the_set(spec, unsat, i
         assert r.certifying_group_idx == idx
         executed = sum(len(g.per_hs_results) for g in r.per_group_results)
         assert executed == ran
-        assert abs(r.epsilon_2 - ran * _LOG) <= 1e-15
+        assert abs(r.epsilon_2 - ran * math.log(len(spec) * 1000.0) / _N) <= 1e-15
 
 
 # --------------------------------------------------------------------------- #
@@ -728,9 +729,10 @@ def test_verify_specification_scenario_unsat_states_the_union_bound_over_every_t
     """Public route, a spec of two groups: the first holds part of the set
     (hit), the second is the OR of two raw half-spaces that miss it. The answer
     is UNSAT, and the stated joint miscoverage rests on all three tests that
-    ran: it is at least 1 - (1 - 0.01)(1 - 3 (1 - beta^(1/N))), the union
-    bound over three tests at the smallest miscoverage each supports (mpmath),
-    and it is the documented 1 - (1 - 0.01)(1 - 3 ln(1/beta)/N) within the
+    ran, each with b = beta/2 as there are two groups: it is at least
+    1 - (1 - 0.01)(1 - 3 (1 - b^(1/N))), the union bound over three tests at
+    the smallest miscoverage each supports (mpmath), and it is the documented
+    1 - (1 - 0.01)(1 - 3 ln(1/b)/N) within the
     rounding of its float evaluation; delta_total is the set's confidence
     times 1 - beta.
     Catches the epsilon of the certifying group stated alone. A raw half-space
@@ -742,9 +744,9 @@ def test_verify_specification_scenario_unsat_states_the_union_bound_over_every_t
     result = verify_specification(pset, spec, config=ProbVerifyConfig(n_samples=_N, seed=0))
     assert result.verdict == "UNSAT"
     with mpmath.workdps(50):
-        least = 1 - (1 - mpmath.mpf(0.01)) * (1 - 3 * _exact_scenario_bound(0.001, _N))
+        least = 1 - (1 - mpmath.mpf(0.01)) * (1 - 3 * _exact_scenario_bound(0.0005, _N))
         assert mpmath.mpf(result.epsilon_total) >= least
-        documented = float(1 - (1 - mpmath.mpf(0.01)) * (1 - 3 * mpmath.log(1000) / _N))
+        documented = float(1 - (1 - mpmath.mpf(0.01)) * (1 - 3 * mpmath.log(2000) / _N))
     assert abs(result.epsilon_total - documented) <= 4 * math.ulp(1.0)
     _, confidence = compute_guarantee(1000, 999, 0.01)
     assert abs(result.delta_total - confidence * (1 - 0.001)) <= 1e-15

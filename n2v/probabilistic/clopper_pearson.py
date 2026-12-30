@@ -31,15 +31,16 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v.probabilistic._draws import check_dtype, draw_type, draw_uniform
+from n2v.probabilistic._draws import check_dtype, draw_type, draw_uniform, question
 from n2v.probabilistic.conformal_reach import _batched_inference
 from n2v.sets.box import Box
 from n2v.sets.halfspace import HalfSpace
 from n2v.sets.probabilistic_box import ProbabilisticBox
-from n2v.specs.types import in_unsafe_region, unsafe_groups
+from n2v.specs.types import Spec, in_unsafe_region, unsafe_groups
 from n2v.utils.model_preprocessing import model_number_type, refuse_training_mode
 
 if TYPE_CHECKING:
+    from n2v.nn.neural_network import NeuralNetwork
     from n2v.utils.verify_specification import VerificationResult
 
 Sampler = Callable[[int, np.random.Generator], np.ndarray]
@@ -473,6 +474,11 @@ def _verify(model, inputs, spec, config, bound) -> "VerificationResult":
     from n2v.utils.verify_specification import VerificationResult
 
     started = time.perf_counter()
+    model, inputs, unsafe = question(model, inputs)
+    if (spec is None) == (unsafe is None):
+        raise TypeError("the unsafe set is missing: give spec, or a Spec as inputs" if spec is None else
+                        "the unsafe set is given twice: the Spec given as inputs states it, so leave spec out")
+    spec = unsafe if spec is None else spec
     sampler = _uniform(inputs, model, config.dtype) if isinstance(inputs, Box) else inputs
     x = np.asarray(sampler(config.n_samples, _stream(config.seed, _VERIFY_STREAM)))
     if isinstance(model, nn.Module):
@@ -501,9 +507,9 @@ def _verify(model, inputs, spec, config, bound) -> "VerificationResult":
 
 
 def clopper_pearson_verify(
-    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module],
-    inputs: Union[Box, Sampler],
-    spec,
+    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module, 'NeuralNetwork'],
+    inputs: Union[Box, Sampler, Spec],
+    spec=None,
     config: Optional[ClopperPearsonConfig] = None,
     **kwargs,
 ) -> "VerificationResult":
@@ -511,10 +517,13 @@ def clopper_pearson_verify(
     counterexample.
 
     Args:
-        model: A numpy callable ``y = model(x)`` on batches, or an ``nn.Module``,
-            which must be in eval mode. NaN outputs count as violations.
-        inputs: A :class:`Box` (sampled uniformly) or a sampler
-            ``sampler(n, rng) -> (n, ...)`` for any other input distribution.
+        model: A numpy callable ``y = model(x)`` on batches, an ``nn.Module``,
+            which must be in eval mode, or a :class:`~n2v.nn.NeuralNetwork`, which gets
+            each draw in the shape that it reads. NaN outputs count as violations.
+        inputs: A :class:`Box` (sampled uniformly), a sampler
+            ``sampler(n, rng) -> (n, ...)`` for any other input distribution, or a
+            :class:`~n2v.specs.types.Spec` with one region, as for :func:`n2v.verify`.
+            It states the box and the unsafe region, so ``spec`` is left out.
         spec: The unsafe region, as for :func:`verify_specification` (a
             ``HalfSpace``, a list of them, or a VNN-LIB property), or a function
             that maps a batch of outputs to one violation flag per draw.
@@ -537,6 +546,7 @@ def clopper_pearson_verify(
         >>> result = clopper_pearson_verify(model, Box(lb, ub),
         ...                                 lambda y: y.argmax(1) != label)
         >>> result.verdict, result.epsilon_total
+        >>> clopper_pearson_verify(net, spec)           # the objects of n2v.verify(net, spec)
     """
     return _verify(model, inputs, spec, _resolve(ClopperPearsonConfig, config, kwargs),
                    clopper_pearson_upper)
@@ -556,8 +566,8 @@ def _box_outputs(y):
 
 
 def clopper_pearson_reach(
-    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module],
-    input_box: Box,
+    model: Union[Callable[[np.ndarray], np.ndarray], nn.Module, 'NeuralNetwork'],
+    input_box: Union[Box, Spec],
     config: Optional[ClopperPearsonReachConfig] = None,
     **kwargs,
 ) -> ProbabilisticBox:
@@ -573,8 +583,10 @@ def clopper_pearson_reach(
     fixed first and the coverage follows. The result is therefore the same type.
 
     Args:
-        model: A numpy callable ``y = model(x)`` on batches, or an ``nn.Module``.
-        input_box: Input region, sampled uniformly.
+        model: A numpy callable ``y = model(x)`` on batches, an ``nn.Module``, or a
+            :class:`~n2v.nn.NeuralNetwork`, which gets each draw in the shape that it reads.
+        input_box: Input region, sampled uniformly: a :class:`Box`, or a
+            :class:`~n2v.specs.types.Spec` with one region, whose box is taken.
         config: :class:`ClopperPearsonReachConfig`, or pass its fields as kwargs.
 
     Returns:
@@ -585,6 +597,7 @@ def clopper_pearson_reach(
             which case nothing can be certified.
     """
     config = _resolve(ClopperPearsonReachConfig, config, kwargs)
+    model, input_box, _ = question(model, input_box)
     if not isinstance(input_box, Box):
         raise TypeError(f"input_box must be a Box, got {type(input_box).__name__}")
     sampler, n = _uniform(input_box, model, config.dtype), config.n_samples
