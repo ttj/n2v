@@ -516,3 +516,9 @@ class TestEdgeCases:
 
         # ell=1 gives smallest threshold, smallest inflation
         assert guarantee.threshold >= 0
+
+
+@pytest.mark.parametrize("ell", [0, 6])
+def test_confidence_refuses_rank_outside_the_calibration_sample(ell):
+    with pytest.raises(ValueError, match=rf"ell={ell}"):
+        compute_confidence(5, ell, 0.25)

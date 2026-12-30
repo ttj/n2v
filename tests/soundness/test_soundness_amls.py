@@ -72,7 +72,6 @@ from n2v.probabilistic.flow.sets import ProbabilisticSet
 from n2v.sets.halfspace import HalfSpace
 from n2v.utils.verify_specification import (ProbVerifyConfig,
                                             verify_specification)
-from tests.known_bugs import known_bug
 
 # --------------------------------------------------------------------------- #
 # Geometry: a 2-D latent, data y = z + C, unsafe sets written in the latent    #
@@ -617,7 +616,7 @@ def test_ode_options_reach_the_flow(kind):
     y = (1 + 4 * 0.5) z = 3 z, so U = {y0 >= 6} is z0 >= 2 (Gaussian mass
     0.0228, mean count 34 of 1500; in the ball q = 2.5 mass 0.0124, mean 19).
     A flow left at one of its defaults moves the data elsewhere: 100 Euler
-    points give 7.24 z, RK4 7.0 z, dopri5 7.39 z, t = 1 gives 5 z, so the mean
+    steps give 7.24 z, RK4 7.0 z, dopri5 7.39 z, t = 1 gives 5 z, so the mean
     count is 155 to 313, far above the binomial window ([7, 71] and [1, 47]).
     Catches an ODE option that is not forwarded. Failure probability of a
     correct implementation: 2e-8 (the window) plus 8e-9 (no first-level
@@ -660,16 +659,10 @@ def test_same_seed_repeats_the_run_and_another_seed_does_not(kind):
         f"{kind}: seeds 5 and 6 give the same run (final_phi {first.final_phi})")
 
 
-_SEED_NONE = "amls_certify_spec with seed=None hands None to every half-space " \
-             "and the estimator seeds its generator with 0 for None, so every " \
-             "half-space runs with the same random stream: the runs are not " \
-             "decoupled as documented"
-
-
 @pytest.mark.parametrize("layout,seed", [
     ("one-group", 9),
     ("two-groups", 9),
-    pytest.param("one-group", None, marks=known_bug(13, _SEED_NONE)),
+    ("one-group", None),
 ], ids=["one-group-seed-9", "two-groups-seed-9", "one-group-seed-None"])
 def test_two_copies_of_one_halfspace_run_with_different_seeds(layout, seed):
     """``amls_certify_spec`` documents a different seed per half-space "so
@@ -678,8 +671,7 @@ def test_two_copies_of_one_halfspace_run_with_different_seeds(layout, seed):
     different runs, also when the caller gives no seed. Catches a half-space
     counter that never advances or restarts in every group. The first sample
     reaches the set, so its smallest level function value differs between
-    two independent streams with probability one. Today ``seed=None`` gives
-    the same run twice."""
+    two independent streams with probability one."""
     hs = _at_least(A, 0.75)
     spec = [[hs, hs]] if layout == "one-group" else [[hs], [hs]]
     r = amls_certify_spec(_Shift(), spec, n_samples_per_level=80, seed=seed,
@@ -998,11 +990,8 @@ def test_returned_estimate_and_bound_follow_the_documented_formulas(config):
 
 
 # --------------------------------------------------------------------------- #
-# 5. Defects of today's library                                                #
+# 5. Chains, bounds and certificates                                           #
 # --------------------------------------------------------------------------- #
-_STALL = "a chain that cannot move (n_mcmc_steps=0) still credits a factor " \
-         "quantile per level, so a run that never left its first sample " \
-         "reports an estimate near quantile ** max_levels (1.6e-28)"
 
 
 def _stall_outcome(route, steps, seed):
@@ -1022,50 +1011,44 @@ def _stall_outcome(route, steps, seed):
     return result.verdict, _ball_slab(3.0, math.inf, 4.0)
 
 
-@pytest.mark.parametrize("route,steps", [
-    ("estimator", 10),
-    pytest.param("estimator", 0, marks=known_bug(13, _STALL)),
-    ("amls_bounded", 10),
-    ("amls_bounded", 0),
-    ("amls_bounded_union", 10),
-    ("amls_bounded_union", 0),
-])
-def test_a_chain_that_cannot_move_is_not_read_as_a_tiny_mass(route, steps,
-                                                             cpu_only):
+@pytest.mark.parametrize("route", ["estimator", "amls_bounded", "amls_bounded_union"])
+def test_a_chain_that_cannot_move_is_refused_and_a_short_one_claims_no_tiny_mass(route, cpu_only):
     """The splitting levels estimate each conditional probability by moving
-    the kept samples with the Markov chain. With ``n_mcmc_steps = 0`` no sample
-    ever moves: the run cannot estimate anything below its first level. The
-    library must then refuse (``ValueError``) or answer without reading the
-    stall as a tiny mass: the unbounded bound stays above 1e-4 times the
-    true mass 1.35e-3, and a bounded certificate at the target 1e-4 is not
-    given (verdict not UNSAT). The neighbour with the default 10 steps keeps
-    both. Five seeds; with N = 100 the first level misses the set in 88 % of
-    them.
-
-    A correct implementation fails: the certificate needs a bound below the
-    target, i.e. below the true mass, which beta = 1e-7 allows with
-    probability 1e-7 per seed; the unbounded bound is 7.7 standard deviations
-    from 1e-4 times the mass (see the rare-set cases). Before issue #170
-    seed 0 already failed: pi_upper 5e-27 for the estimator (still so) and
-    UNSAT for both bounded methods."""
+    the kept samples with the Markov chain. With ``n_mcmc_steps = 0`` no
+    sample moves, and the run cannot estimate anything below its first level.
+    With the default 10 steps the unbounded value stays above 1e-4 times the
+    true mass 1.35e-3 (7.7 standard deviations away), and there is no bounded
+    certificate at the target 1e-4. With N = 100 the first level misses the
+    set in 88 % of the runs."""
+    with pytest.raises(ValueError, match="n_mcmc_steps"):
+        _stall_outcome(route, 0, 0)
     for seed in range(5):
-        try:
-            outcome, mass = _stall_outcome(route, steps, seed)
-        except ValueError:
-            return  # refusing a chain that cannot move keeps the promise
+        outcome, mass = _stall_outcome(route, 10, seed)
         if route == "estimator":
-            assert outcome >= 1e-4 * mass, (
-                f"seed {seed}: pi_upper {outcome:.3e} for a set of mass "
-                f"{mass:.3e} (n_mcmc_steps={steps})")
+            assert outcome >= 1e-4 * mass, f"seed {seed}: pi_upper {outcome:.3e} for a set of mass {mass:.3e}"
         else:
-            assert outcome != "UNSAT", (
-                f"{route}, seed {seed}: UNSAT at target 1e-4 for a set of "
-                f"mass {mass:.3e} in the ball (n_mcmc_steps={steps})")
+            assert outcome != "UNSAT", f"{route}, seed {seed}: UNSAT at target 1e-4 for a set of mass {mass:.3e}"
 
 
-@pytest.mark.parametrize("kind,route,steps", [
-    ("bounded", amls_bounded_certify_spec, 10), ("union", amls_bounded_certify_spec_union, 10),
-    ("bounded", amls_bounded_certify_spec, 0), ("union", amls_bounded_certify_spec_union, 0)])
+@pytest.mark.parametrize("route", [amls_bounded_certify_spec, amls_bounded_certify_spec_union])
+def test_the_certificate_samples_take_the_time_grid_and_type_of_the_chains(route):
+    """The chains and the certificate must speak about one map: the same
+    number of solver steps, in the number type of the flow."""
+    seen = set()
+
+    class Flow(FlowODE):
+        def inverse(self, z, *args, n_steps, **kwargs):
+            seen.add((n_steps, z.dtype))
+            return z
+
+    r = route(Flow(torch.nn.Linear(2, 2).double()), [[FAR]], q=2.0, eps_2_target=0.05, beta=0.01,
+              n_samples_per_level=50, max_levels=2, n_ode_steps=4, seed=0, device="cpu")
+    assert r.unsat_certified and seen == {(4, torch.float64)}
+
+
+@pytest.mark.parametrize("kind,route", [
+    ("bounded", amls_bounded_certify_spec), ("union", amls_bounded_certify_spec_union)])
+@pytest.mark.parametrize("steps", [1, 10])
 def test_the_estimate_of_the_levels_may_miss_and_the_certificate_does_not(kind, route, steps):
     """After the first level ``pi_upper`` is an estimate and may lie below the
     true mass (2.2e-5 for the cell set, in several of 100 runs with N = 200).
@@ -1091,18 +1074,11 @@ def test_the_bound_of_the_first_level_keeps_its_confidence():
     assert len(misses) < threshold, f"below the true mass {mass:.3e} in {len(misses)} of 100 runs"
 
 
-_OUT_OF_BALL = "the bounded estimators keep the best level function value " \
-               "over every proposal, also those rejected for leaving the " \
-               "ball, so a set no latent of the ball reaches is reported " \
-               "detected, with a witness outside the image of the ball " \
-               "(a false UNKNOWN)"
-
-
 @pytest.mark.parametrize("distance,kind", [
     (2.0, "bounded"),
     (2.0, "union"),
-    pytest.param(0.2, "bounded", marks=known_bug(13, _OUT_OF_BALL)),
-    pytest.param(0.2, "union", marks=known_bug(13, _OUT_OF_BALL)),
+    (0.2, "bounded"),
+    (0.2, "union"),
 ])
 def test_a_set_the_ball_cannot_reach_is_not_detected(distance, kind):
     """The bounded estimators estimate the mass under the latent restricted to

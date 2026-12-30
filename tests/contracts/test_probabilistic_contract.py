@@ -54,7 +54,7 @@ from n2v.sets import Box, HalfSpace, ProbabilisticBox
 from n2v.sets.base import is_probabilistic
 from n2v.utils.verify_specification import (ProbVerifyConfig,
                                             verify_specification)
-from tests.known_bugs import DID_NOT_RAISE, deferred_bug, known_bug
+from tests.known_bugs import deferred_bug, known_bug
 
 
 def _at_least(row, bound):
@@ -677,8 +677,6 @@ def test_is_tilted_never_answers_unsat_without_a_bound():
 @pytest.mark.parametrize("fields, share", [
     pytest.param({"method": "scenario", "n_samples": 1}, math.log(1000), id="scenario-1-sample"),
     pytest.param({"method": "scenario", "n_samples": 5}, math.log(1000) / 5, id="scenario-5-samples"),
-    pytest.param({"method": "raw_mc_uniform", "n_samples": 200, "amls_bounded_eps_2_target": 1.5}, 1.5,
-                 id="raw-monte-carlo-target-above-1"),
 ])
 def test_a_share_of_one_or_more_never_answers_unsat(fields, share):
     """"At most 685 % of the inputs are unsafe" holds for every network, so
@@ -788,21 +786,17 @@ def test_prob_verify_config_refuses_a_value_outside_its_range(fields):
         ProbVerifyConfig(**fields)
 
 
-@known_bug(13, "ProbVerifyConfig accepts an amls_bounded_eps_2_target outside "
-               "(0, 1): with 1.5 a raw Monte Carlo run states an "
-               "epsilon_total of 1.495, with -0.1 it states epsilon_total -0.089",
-           raises=DID_NOT_RAISE)
-def test_prob_verify_config_refuses_a_target_that_is_not_a_probability():
+@pytest.mark.parametrize("method", ["amls_bounded", "amls_bounded_union", "raw_mc_uniform"])
+@pytest.mark.parametrize("target", [1.5, 1.0, 0.0, -0.1, math.nan, math.inf])
+def test_prob_verify_config_refuses_a_target_that_is_not_a_probability(method, target):
     """``amls_bounded_eps_2_target`` is a miscoverage of the verification
     layer, a probability, like ``FlowReachConfig.epsilon`` and ``beta``, which
     are checked to lie in (0, 1). A target of 1.5 gives an epsilon_total
     above 1, a statement with no content, so its run can answer UNKNOWN
     alone; a negative target gives a negative epsilon_total. Both are refused
     when the configuration is built."""
-    for target in (1.5, -0.1):
-        with pytest.raises(ValueError):
-            ProbVerifyConfig(method="raw_mc_uniform",
-                             amls_bounded_eps_2_target=target)
+    with pytest.raises(ValueError, match="amls_bounded_eps_2_target"):
+        ProbVerifyConfig(method=method, amls_bounded_eps_2_target=target)
 
 
 # --------------------------------------------------------------------------- #
@@ -1082,21 +1076,13 @@ def test_a_detector_states_no_epsilon_and_is_unknown_when_it_detects(
         assert result.n_samples_used == n
 
 
-_LEVELS_ARE_THE_MAXIMUM = known_bug(
-    13, "amls_levels_used reports amls_max_levels, the configured maximum, "
-        "not the levels the run used: a region the first sample meets uses "
-        "one level and is reported as 5")
-
-
 @pytest.mark.parametrize("method, pset, region, levels, used", [
     pytest.param("amls", _standard_normal_set, lambda: _at_least([1.0], 5.0),
                  2, (2,), id="amls-nothing-detected"),
     pytest.param("amls", _disc_set, _inside, 5, (0, 1),
-                 id="amls-detected-by-the-first-sample",
-                 marks=_LEVELS_ARE_THE_MAXIMUM),
+                 id="amls-detected-by-the-first-sample"),
     pytest.param("amls_bounded", _disc_set, _inside, 5, (0, 1),
-                 id="amls_bounded-detected-by-the-first-sample",
-                 marks=_LEVELS_ARE_THE_MAXIMUM),
+                 id="amls_bounded-detected-by-the-first-sample"),
 ])
 def test_amls_reports_the_levels_its_run_used(method, pset, region, levels,
                                               used):
@@ -1286,3 +1272,10 @@ def test_verbose_prints_the_verdict_and_the_stated_epsilon(method, capsys):
         assert printed == []
     else:
         assert printed == [f"eps_total: {result.epsilon_total:.6e}"]
+
+
+def test_amls_union_reports_first_population_when_it_detects_immediately():
+    config = ProbVerifyConfig(method="amls_bounded_union", n_samples=100, amls_max_levels=5,
+                              amls_bounded_eps_2_target=0.05, seed=0)
+    result = verify_specification(_disc_set(), _inside(), config=config)
+    assert (result.amls_levels_used, result.n_samples_used) == (1, 100)

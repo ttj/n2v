@@ -606,3 +606,31 @@ class TestOperationsKeepTheImageAndTheGuarantee:
         total = a.minkowski_sum(b)
         assert total.confidence <= min(a.confidence, b.confidence), (
             total.confidence, a.confidence, b.confidence)
+
+
+@pytest.mark.parametrize("m,ell,epsilon", [(10, 1, 0.1), (24, 12, 0.45), (23, 22, 0.1),
+                                               (1000, 1000, 0.1), (80, 50, 0.001)])
+def test_rank_confidence_rounds_down_on_every_path(m, ell, epsilon):
+    from n2v.probabilistic.conformal import compute_confidence
+    from n2v.probabilistic.flow.calibrate import compute_guarantee
+
+    box = ProbabilisticBox([0.], [1.], m, ell, epsilon)
+    assert box.confidence == compute_confidence(m, ell, epsilon) == compute_guarantee(m, ell, epsilon)[1]
+    allowed_miss = min(Fraction(epsilon), 1 - Fraction(box.coverage))
+    exact = _binomial_confidence(m, ell, allowed_miss)
+    assert 0 < Fraction(box.confidence) <= exact
+    assert box.confidence == pytest.approx(float(exact), rel=1e-13, abs=0)
+
+
+def test_probabilistic_sum_rounds_epsilon_up_and_confidence_down():
+    a = ProbabilisticBox([0.], [1.], 1000, 999, 0.01)
+    b = ProbabilisticBox([0.], [1.], 1000, 999, 0.02)
+    total = a.minkowski_sum(b)
+    assert Fraction(total.epsilon) >= Fraction(a.epsilon) + Fraction(b.epsilon)
+    assert Fraction(total.confidence) <= Fraction(a.confidence) + Fraction(b.confidence) - 1
+
+
+def test_combined_coverage_rounds_down():
+    a = ProbabilisticBox([0.], [1.], 100_000, 100_000, 0.0001)
+    total = a.minkowski_sum(a)
+    assert Fraction(total.coverage) <= 1 - 2 * Fraction(a.epsilon)

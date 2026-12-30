@@ -85,10 +85,10 @@ def solve_lp_batch_gpu(
             else CPU).
 
     Returns:
-        ``list[float]`` of certified bounds.
+        ``list[float]`` of certified bounds, paired with the duals when requested.
     """
     if not objectives:
-        return []
+        return ([], []) if return_duals else []
 
     objs = [np.asarray(o, dtype=np.float64).reshape(-1) for o in objectives]
     n = objs[0].shape[0]
@@ -249,7 +249,8 @@ def solve_lp_primal_population_gpu(
             Y = torch.clamp_min(Y + sigma * (torch.bmm(At, X_bar) - bt), 0.0)
             X = X_new
 
-        return X.double().cpu().numpy().reshape(B, n)
+        # The float32 clamps may lie outside the original float64 box.
+        return np.clip(X.double().cpu().numpy().reshape(B, n), lbp, ubp)
 
 
 # --------------------------------------------------------------------------- #

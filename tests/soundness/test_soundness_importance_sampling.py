@@ -64,7 +64,6 @@ from n2v.probabilistic.flow.sets import ProbabilisticSet
 from n2v.sets.halfspace import HalfSpace
 from n2v.utils.verify_specification import (ProbVerifyConfig,
                                             verify_specification)
-from tests.known_bugs import known_bug
 
 
 # --------------------------------------------------------------------------- #
@@ -407,26 +406,16 @@ def test_tilted_verdict_does_not_depend_on_the_order_of_the_groups():
 # --------------------------------------------------------------------------- #
 # Samples are the flow's images of latents from the stated distribution       #
 # --------------------------------------------------------------------------- #
-_FLOAT64_FLOW = ("draws its latents in float32 whatever the flow's dtype, so "
-                 "a FlowODE held in float64 raises RuntimeError (mat1 and mat2 "
-                 "must have the same dtype) instead of answering or refusing "
-                 "the flow")
 
 
 @pytest.mark.parametrize("estimator, dim, flow_kind", [
     pytest.param("is_tilted", 2, "float32", id="tilted-prior-2d"),
     pytest.param("is_tilted", 2, "no-parameters",
                  id="tilted-prior-2d-flow-without-parameters"),
-    pytest.param("is_tilted", 2, "float64", id="tilted-prior-2d-flow-in-float64",
-                 marks=known_bug(5, "the tilted sampler moves its latents to "
-                                    "the flow's device but not to its dtype: "
-                                    "it " + _FLOAT64_FLOW,
-                                 raises=RuntimeError)),
+    pytest.param("is_tilted", 2, "float64", id="tilted-prior-2d-flow-in-float64"),
     pytest.param("raw_mc", 1, "float32", id="plain-ball-1d"),
     pytest.param("raw_mc", 2, "float32", id="plain-ball-2d"),
-    pytest.param("raw_mc", 2, "float64", id="plain-ball-2d-flow-in-float64",
-                 marks=known_bug(5, "plain Monte Carlo " + _FLOAT64_FLOW,
-                                 raises=RuntimeError)),
+    pytest.param("raw_mc", 2, "float64", id="plain-ball-2d-flow-in-float64"),
 ])
 def test_samples_are_the_flow_images_at_the_requested_time(estimator, dim,
                                                            flow_kind):
@@ -518,12 +507,6 @@ def test_clopper_pearson_upper_is_the_exact_binomial_bound():
                                    500, beta, "k=0 n=500")
 
 
-@known_bug(13, "the Clopper-Pearson bound of plain Monte Carlo is the float64 "
-               "Beta quantile at 1 - beta, rounded to nearest with no outward "
-               "step: at beta = 1e-6 the rounding of 1 - beta puts it 5.6e-14 "
-               "below the exact bound (n = 500, no hit), so a target between "
-               "the two is certified though the bound at the stated "
-               "confidence exceeds it")
 def test_a_target_just_below_the_exact_bound_is_not_certified():
     """With no hit in n = 500 samples the exact (1 - beta) bound is
     1 - beta^(1/n); a target strictly below it (the largest float64 below
@@ -807,10 +790,7 @@ def test_plain_monte_carlo_is_reproducible_for_a_seed():
         _RecordingFlow(), [_quadrant()], q=0.0, device="cpu"), id="radius-zero"),
     pytest.param(lambda: raw_mc_estimate_union_mass(
         _RecordingFlow(), [_quadrant()], q=2.0, n_samples=0, device="cpu"),
-        id="no-sample", marks=known_bug(
-            23, "plain Monte Carlo with n_samples=0 divides by the sample count "
-                "and raises ZeroDivisionError instead of refusing the count "
-                "with ValueError", raises=ZeroDivisionError)),
+        id="no-sample"),
 ])
 def test_plain_monte_carlo_refuses_an_input_it_cannot_read(call):
     """A beta outside (0, 1), a group or spec group with no half-space,

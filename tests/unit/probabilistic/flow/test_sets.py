@@ -171,7 +171,6 @@ from math import comb  # noqa: E402
 import torch.nn as nn  # noqa: E402
 from scipy.stats import binom  # noqa: E402
 
-from tests.known_bugs import known_bug  # noqa: E402
 
 _MEAN3 = np.array([8.0, -4.0, 0.75])
 _STD3 = np.array([4.0, 0.25, 1.5])
@@ -301,11 +300,7 @@ class TestEstimateCoverage:
         "module-without-parameters-or-buffers",
         "module-with-buffers-only",
         "numpy-callable",
-        pytest.param("float64-module", marks=known_bug(
-            13, "estimate_coverage feeds float32 samples to an nn.Module without "
-               "casting them to the module's dtype, so a float64 model raises a "
-               "torch RuntimeError (mat1 and mat2 must have the same dtype)",
-            raises=RuntimeError)),
+        "float64-module",
     ])
     def test_coverage_is_the_fraction_of_the_box_mapped_into_the_set(self, kind):
         """estimate_coverage samples the input box, runs the model, whitens

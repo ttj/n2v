@@ -16,13 +16,15 @@ from typing import Optional, Union
 import numpy as np
 import torch
 
+from n2v.probabilistic._binomial import binomial_limit
 from n2v.probabilistic.flow.amls import _push_through_flow, _resolve_device
 from n2v.probabilistic.flow.amls_bounded import (
     AMLSBoundedResult,
     AMLSBoundedSpecResult,
     _phi_union_torch,
 )
-from n2v.probabilistic.flow.scenario_verify import sample_truncated_gaussian_ball
+from n2v.probabilistic.flow.ode import _flow_dtype
+from n2v.probabilistic.flow.scenario_verify import _failure_share, sample_truncated_gaussian_ball
 
 
 def _clopper_pearson_upper(
@@ -30,12 +32,7 @@ def _clopper_pearson_upper(
 ) -> float:
     if n_total <= 0:
         return 1.0
-    if n_success >= n_total:
-        return 1.0
-    from scipy.stats import beta as _beta_dist  # here, because it takes long to load
-    return float(_beta_dist.ppf(
-        1.0 - beta, n_success + 1, n_total - n_success,
-    ))
+    return binomial_limit(n_success, n_total, beta)
 
 
 def raw_mc_estimate_union_mass(
@@ -60,13 +57,15 @@ def raw_mc_estimate_union_mass(
     treat both estimators interchangeably. ``levels_used`` is fixed at
     1 (no splitting) and ``adaptive_step_used`` is always False.
     """
+    if isinstance(n_samples, bool) or not isinstance(n_samples, (int, np.integer)) or n_samples <= 0:
+        raise ValueError(f'n_samples must be a positive integer, got {n_samples!r}')
     if not (0.0 < beta < 1.0):
         raise ValueError(f'beta must be in (0, 1), got {beta}')
     if not halfspaces:
         raise ValueError('halfspaces must be non-empty')
 
     dev = _resolve_device(device)
-    dtype = torch.float32
+    dtype = _flow_dtype(flow_ode)
 
     halfspaces_torch: list = []
     dim: int | None = None
@@ -80,8 +79,8 @@ def raw_mc_estimate_union_mass(
                 f'all halfspaces must share input dim; got {G_np.shape[1]} '
                 f'vs. {dim}'
             )
-        G_t = torch.from_numpy(G_np.astype(np.float32)).to(dev)
-        g_t = torch.from_numpy(g_np.astype(np.float32)).to(dev)
+        G_t = torch.tensor(G_np, device=dev, dtype=dtype)
+        g_t = torch.tensor(g_np, device=dev, dtype=dtype)
         halfspaces_torch.append((G_t, g_t))
     assert dim is not None
 
@@ -94,7 +93,7 @@ def raw_mc_estimate_union_mass(
         torch.manual_seed(seed_int)
 
     z_np = sample_truncated_gaussian_ball(q=q, dim=dim, n_samples=n_samples)
-    z = torch.as_tensor(z_np.astype(np.float32), device=dev, dtype=dtype)
+    z = torch.as_tensor(z_np, device=dev, dtype=dtype)
 
     y = _push_through_flow(
         flow_ode, z, t=t, n_steps=n_ode_steps,
@@ -147,7 +146,7 @@ def raw_mc_certify_spec(
     try of its own, so each gets an equal part of ``beta``.
     """
     dev = _resolve_device(device)
-    beta = beta / max(1, len(spec_groups))
+    beta = _failure_share(beta, max(1, len(spec_groups)))
 
     per_hs_results: list = []
     detected_any = False

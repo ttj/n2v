@@ -567,3 +567,18 @@ def test_spatial_layer_encloses_cancelling_product(kind):
     assert out.estimate_bounds()[1].item() >= 1
     spec = LinearSpec([[-1.0]], [-0.5])
     assert verify_refine(star, net, spec, **CPU_CONFIG).status != Status.UNSAT
+
+
+def test_relu_upper_row_ignores_an_unused_unbounded_predicate():
+    star = Star([[0., 1., 0.]], predicate_lb=[-1., -np.inf], predicate_ub=[1., np.inf])
+    out, _ = relaxed_reach(star, [ReluLayer()])
+    assert out.C[-1, 0] == pytest.approx(-0.5)
+    assert out.C[-1, 1] == 0 and out.C[-1, 2] == 1
+    assert 0.5 <= out.d[-1, 0] < 0.500001
+
+
+def test_relu_keeps_the_new_predicate_bounds_when_rows_bound_the_input():
+    star = Star([[0., 1.]], [[1.], [-1.]], [[1.], [1.]])
+    out, _ = relaxed_reach(star, [ReluLayer()])
+    assert out.predicate_lb[-1, 0] == 0.
+    assert out.predicate_ub[-1, 0] == pytest.approx(1.)

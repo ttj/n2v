@@ -47,7 +47,6 @@ from n2v.utils.lpsolver import LPFailure
 from n2v.utils.verify_specification import verify_specification
 from tests._oracles import rational as R
 from tests.cell_support import replay_onnx, save_onnx
-from tests.known_bugs import DID_NOT_RAISE, known_bug
 
 F = Fraction
 
@@ -503,9 +502,6 @@ def test_a_generous_time_budget_on_the_real_clock_does_not_cut_the_search():
     assert result.verdict == "VERIFIED", result
 
 
-@known_bug(19, "verify_bab accepts any value of branch and runs the "
-               "sensitivity rule for a value it does not know",
-           raises=DID_NOT_RAISE)
 def test_an_unknown_branch_rule_is_refused():
     """DESIGN rule 4: unknown options raise. branch='widset' (a misspelt
     'widest') must raise ValueError instead of running another rule."""
@@ -629,15 +625,11 @@ def test_input_sensitivity_declines_sets_it_cannot_read(sets):
         assert star_input_sensitivity([star], spec, 3) is None
 
 
-@known_bug(19, "star_input_sensitivity reads columns 1..n of V as the n "
-               "inputs, but Star.from_bounds gives a zero-width input no "
-               "predicate, so with a relaxation predicate behind them the "
-               "scores belong to other inputs (unit harm: the split side)")
 def test_input_sensitivity_with_a_zero_width_input_scores_the_right_inputs():
     """x1 fixed at 5/8 (zero width): its score does not matter (it is never
     split), but inputs 0 and 2 must keep their own scores, 4 and 4 by hand,
-    or the function must answer None. Today the columns shift by one and
-    input 2 is scored with the relaxation variable of neuron c (1)."""
+    or the function must answer None: the columns of the set shift by one
+    there, and input 2 must not get the score of neuron c (1)."""
     lb, ub = _S_LB.copy(), _S_UB.copy()
     lb[1] = ub[1] = 0.625
     out = NeuralNetwork(_S_NET.torch()).reach(Star.from_bounds(lb, ub),
@@ -1272,9 +1264,6 @@ class _Wrapped(nn.Module):
         return self.inner(x)
 
 
-@known_bug(23, "verify_bab_relu calls list(model), so a model that is not an "
-               "nn.Sequential raises TypeError ('object is not iterable') "
-               "instead of a refusal", raises=TypeError)
 def test_relu_bab_refuses_a_model_that_is_not_a_sequential():
     """A module that wraps the Sequential is outside the documented support
     (DESIGN section 13: Linear/Flatten/ReLU nn.Sequential): the call must

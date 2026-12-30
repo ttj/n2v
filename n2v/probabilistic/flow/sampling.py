@@ -45,6 +45,8 @@ def sample_l_inf_ball(
         ``(n_samples, dim)`` float32 tensor. Same dtype/device as
         ``x_center`` via broadcasting.
     """
+    if tuple(x_center.shape) != (dim,):
+        raise ValueError(f"x_center.shape={tuple(x_center.shape)} does not match dim={dim}")
     gen = torch.Generator().manual_seed(seed)
     perturbations = (
         torch.rand(n_samples, dim, generator=gen) * 2 - 1
@@ -80,14 +82,20 @@ def sample_box(
         ``(n_samples, dim)`` tensor. Same dtype/device as ``lb``.
 
     Raises:
-        ValueError: if ``lb.shape != ub.shape`` or any ``lb[i] > ub[i]``.
+        ValueError: if the bounds differ in shape, are nonfinite or are out of order.
     """
     if lb.shape != ub.shape:
         raise ValueError(
             f"lb.shape {tuple(lb.shape)} != ub.shape {tuple(ub.shape)}"
         )
-    if (lb > ub).any():
-        raise ValueError("lb must be <= ub componentwise")
+    for name, side in (("lb", lb), ("ub", ub)):
+        bad = ~torch.isfinite(side)
+        if bad.any():
+            raise ValueError(f"{name} must be finite, got {side[bad][0].item()}")
+    reversed_bounds = lb > ub
+    if reversed_bounds.any():
+        lo, hi = lb[reversed_bounds][0].item(), ub[reversed_bounds][0].item()
+        raise ValueError(f"lb must be <= ub, got lb={lo}, ub={hi}")
 
     dim = lb.shape[0]
     gen = torch.Generator().manual_seed(seed)

@@ -22,15 +22,61 @@ Optimization", Mathematical Programming, 2019.
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING, localcontext
+from fractions import Fraction
 from typing import Callable, Optional, Tuple
 
 import numpy as np
 import torch
 
+from n2v.probabilistic._binomial import float_up, power
+from n2v.probabilistic.flow.ode import _flow_dtype
 from n2v.sets.halfspace import HalfSpace
 
 
 _REJECTION_DIM_THRESHOLD = 30
+
+
+def _failure_share(beta, groups):
+    """Divide a failure budget without spending more than beta."""
+    if not 0 < beta < 1:
+        raise ValueError(f"beta must be in (0, 1), got {beta!r}")
+    return -float_up(-Fraction(float(beta)) / groups)
+
+
+def sum_risk_bounds(values):
+    """Sum miscoverage bounds with one upward rounding."""
+    return float_up(sum(Fraction(float(v)) for v in values))
+
+
+def joint_guarantee(epsilon_1, delta_1, epsilon_2, beta_2):
+    """Round joint miscoverage up and joint confidence down."""
+    risk = None
+    if epsilon_2 is not None:
+        covered = (1 - Fraction(float(epsilon_1))) * (1 - Fraction(float(epsilon_2)))
+        risk = float_up(1 - covered)
+    confidence = Fraction(float(delta_1)) * max(0, 1 - Fraction(beta_2))
+    return risk, -float_up(-confidence)
+
+
+def _scenario_bound(beta, n):
+    """Round -log(beta)/n up, including the logarithm and float conversion."""
+    with localcontext() as ctx:
+        ctx.prec = 40
+        ctx.rounding = ROUND_CEILING
+        bound = (-Decimal.from_float(float(beta)).ln()).next_plus() / int(n)
+        return float_up(bound)
+
+
+def _scenario_confidence(beta, n, epsilon):
+    # The log bound has slack. Check that it covers the displayed 1 - beta.
+    confidence = 1.0 - float(beta)
+    if Fraction(confidence) + Fraction(float(beta)) > 1:
+        with localcontext(prec=40, rounding=ROUND_CEILING):
+            missed = power(max(Decimal(0), 1 - Decimal.from_float(epsilon)), int(n))
+            if missed + Decimal.from_float(float(confidence)) > 1:
+                return math.nextafter(confidence, 0.)
+    return confidence
 
 
 def _qmc_sample_latents(
@@ -229,7 +275,8 @@ def sample_truncated_gaussian_ball(
 
     - 'chi': sample direction uniformly on the sphere, sample radius
       from chi distribution with `dim` degrees of freedom truncated to
-      [0, q] via inverse CDF sampling. Exact for any dimension.
+      [0, q] via inverse CDF sampling or rejection on the log radius
+      for a very small lower tail.
 
     By default, 'rejection' is used for dim <= 30, 'chi' for higher dim.
 
@@ -245,7 +292,7 @@ def sample_truncated_gaussian_ball(
     Raises:
         ValueError: If q <= 0 or method is invalid.
     """
-    if q <= 0:
+    if not q > 0:
         raise ValueError(f"q must be positive, got {q}")
 
     if method is None:
@@ -294,13 +341,30 @@ def _sample_chi(q: float, dim: int, n_samples: int) -> np.ndarray:
     norms = np.linalg.norm(g, axis=1, keepdims=True)
     directions = g / norms
 
-    # Sample radii from chi distribution truncated to [0, q]
-    # Inverse CDF: r = chi.ppf(U * chi.cdf(q))
-    u = np.random.rand(n_samples)
     cdf_q = chi.cdf(q, df=dim)
-    radii = chi.ppf(u * cdf_q, df=dim)
+    # The inverse uses a squared radius, which can underflow even at a
+    # representable probability in dimension one.
+    if cdf_q < math.sqrt(np.finfo(float).tiny) / (2.0 ** -54):
+        # For t = log(q/r) >= 0 the log density relative to t=0 is
+        # -dim*t - q²*expm1(-2t)/2. Its tangent at zero gives an
+        # exponential envelope in the lower tail, even when CDF(q) is zero.
+        radii = np.empty(n_samples)
+        pending = np.arange(n_samples)
+        while pending.size:
+            t = np.random.exponential(1 / (dim - q * q), pending.size)
+            log_accept = -0.5 * q * q * (2 * t + np.expm1(-2 * t))
+            keep = np.log1p(-np.random.rand(pending.size)) <= log_accept
+            radii[pending[keep]] = q * np.exp(-t[keep])
+            pending = pending[~keep]
+    else:
+        u = np.random.rand(n_samples)
+        u[u == 0] = 2.0 ** -54
+        radii = chi.ppf(u * cdf_q, df=dim)
 
-    return radii[:, None] * directions
+    samples = radii[:, None] * directions
+    if q < np.finfo(float).tiny and not samples.any(axis=1).all():
+        raise ValueError(f"q={q} is too small to represent a nonzero sample in dim={dim}")
+    return samples
 
 
 # sample_empirical_latent_ball gives up after this many candidates in a row outside the ball.
@@ -515,7 +579,7 @@ def scenario_verify_halfspace(
         z_samples_np = sample_truncated_gaussian_ball(
             q=threshold_q, dim=dim, n_samples=n_samples,
         )
-    z_samples = torch.tensor(z_samples_np, dtype=torch.float32)
+    z_samples = torch.tensor(z_samples_np, dtype=_flow_dtype(flow_ode))
 
     # Map to data space via inverse flow
     with torch.no_grad():
@@ -537,8 +601,8 @@ def scenario_verify_halfspace(
     margins = y_raw_np @ w - b
 
     # Compute scenario certificate values
-    epsilon_2 = -math.log(beta_2) / n_samples
-    delta_2 = 1.0 - beta_2
+    epsilon_2 = _scenario_bound(beta_2, n_samples)
+    delta_2 = _scenario_confidence(beta_2, n_samples, epsilon_2)
 
     # A failed integration is no observation: neither a violation nor safe.
     failed = ~np.isfinite(margins)
@@ -596,15 +660,7 @@ def scenario_verify_halfspace(
             # Explicitly verify the spec is violated at the real output.
             # preimage.y_achieved is f(preimage.x) from the final step.
             actual_margin = float(preimage.y_achieved @ w - b)
-            if actual_margin > 0:
-                # Defensive bounds check (should be true by construction).
-                lb, ub = input_set_bounds
-                assert np.all(preimage.x >= lb - 1e-6), (
-                    f"preimage.x below lower bound: x={preimage.x}, lb={lb}"
-                )
-                assert np.all(preimage.x <= ub + 1e-6), (
-                    f"preimage.x above upper bound: x={preimage.x}, ub={ub}"
-                )
+            if actual_margin > 0 and _in_input_box(preimage.x, input_set_bounds):
                 return ScenarioResult(
                     verified=False,
                     outcome='falsified',
@@ -786,7 +842,7 @@ def verify_robustness(
         z_samples_np = sample_truncated_gaussian_ball(
             q=threshold_q, dim=dim, n_samples=n_samples,
         )
-    z_samples = torch.tensor(z_samples_np, dtype=torch.float32)
+    z_samples = torch.tensor(z_samples_np, dtype=_flow_dtype(flow_ode))
 
     with torch.no_grad():
         y_samples = flow_ode.inverse(
@@ -822,11 +878,10 @@ def verify_robustness(
             worst_class = k
             worst_idx = max_margin_idx
 
-    epsilon_2 = -math.log(beta_2) / n_samples
-    delta_2 = 1.0 - beta_2
+    epsilon_2 = _scenario_bound(beta_2, n_samples)
+    delta_2 = _scenario_confidence(beta_2, n_samples, epsilon_2)
 
-    epsilon_total = 1.0 - (1.0 - epsilon_1) * (1.0 - epsilon_2)
-    delta_total = delta_1 * delta_2
+    epsilon_total, delta_total = joint_guarantee(epsilon_1, delta_1, epsilon_2, float(beta_2))
 
     if worst_margin <= 0:
         return RobustnessResult(
@@ -882,15 +937,7 @@ def verify_robustness(
                     spec_violated = True
                     break
 
-            if spec_violated:
-                # Defensive bounds check.
-                lb, ub = input_set_bounds
-                assert np.all(preimage.x >= lb - 1e-6), (
-                    f"preimage.x below lower bound: x={preimage.x}, lb={lb}"
-                )
-                assert np.all(preimage.x <= ub + 1e-6), (
-                    f"preimage.x above upper bound: x={preimage.x}, ub={ub}"
-                )
+            if spec_violated and _in_input_box(preimage.x, input_set_bounds):
                 outcome = 'falsified'
                 genuine_input = preimage.x
             # else: outcome remains 'unknown'
@@ -907,6 +954,12 @@ def verify_robustness(
         n_classes=n_classes,
         n_samples_used=n_samples,
     )
+
+
+def _in_input_box(x, bounds):
+    lb, ub = bounds
+    point = np.asarray(x, dtype=np.float64)
+    return np.all((point >= lb) & (point <= ub))
 
 
 def preimage_search(
@@ -945,9 +998,14 @@ def preimage_search(
     Returns:
         PreimageResult with the best input discovered.
     """
-    lb, ub = input_set_bounds
-    lb_t = torch.tensor(lb, dtype=torch.float32)
-    ub_t = torch.tensor(ub, dtype=torch.float32)
+    lb, ub = (np.asarray(side, dtype=np.float64) for side in input_set_bounds)
+    # Search only over float32 points of the original box.
+    lo, hi = lb.astype(np.float32), ub.astype(np.float32)
+    np.nextafter(lo, np.float32(np.inf), out=lo, where=lo < lb)
+    np.nextafter(hi, np.float32(-np.inf), out=hi, where=hi > ub)
+    if np.any(lo > hi):
+        return PreimageResult(False, None, None, float('inf'))
+    lb_t, ub_t = torch.from_numpy(lo), torch.from_numpy(hi)
     y_target_t = torch.tensor(y_target, dtype=torch.float32)
     dim_in = lb.shape[0]
 
@@ -961,7 +1019,7 @@ def preimage_search(
 
     for restart in range(n_restarts):
         # Random initialization inside the bounds
-        x_init = lb_t + torch.rand(dim_in) * (ub_t - lb_t)
+        x_init = torch.clamp(lb_t + torch.rand(dim_in, dtype=lb_t.dtype) * (ub_t - lb_t), lb_t, ub_t)
         x = x_init.clone().unsqueeze(0).requires_grad_(True)
 
         optimizer = torch.optim.Adam([x], lr=lr)
@@ -1083,29 +1141,15 @@ def certify_halfspace_disjoint(
     if seed is not None:
         np.random.seed(seed)
 
-    # 1. Sample latent points. Strategy dispatch:
-    #    - 'uniform'        : truncated Gaussian on the ball ||z|| <= q.
-    #    - 'qmc'            : Sobol QMC on full N(0, I_d) (no ball truncation).
-    #    - 'qmc+antithetic' : Sobol QMC paired with -z (ceil(N/2) Sobol
-    #                         points, mirrored to N total). Each sample
-    #                         is marginally N(0, I_d).
     if sampling_strategy == 'uniform':
         z_samples_np = sample_truncated_gaussian_ball(
             q=threshold_q, dim=G.shape[1], n_samples=n_samples,
         )
-        z_samples = torch.tensor(z_samples_np, dtype=torch.float32)
-    elif sampling_strategy == 'qmc':
-        z_samples = _qmc_sample_latents(
-            n_samples=n_samples, dim=G.shape[1], seed=seed,
-            device='cpu', dtype=torch.float32,
-        )
-        z_samples_np = z_samples.numpy().astype(np.float64)
-    elif sampling_strategy == 'qmc+antithetic':
-        z_samples = _qmc_sample_latents(
-            n_samples=n_samples, dim=G.shape[1], seed=seed,
-            device='cpu', dtype=torch.float32, antithetic=True,
-        )
-        z_samples_np = z_samples.numpy().astype(np.float64)
+    elif sampling_strategy in ('qmc', 'qmc+antithetic'):
+        z_samples_np = _qmc_sample_latents(
+            n_samples=n_samples, dim=G.shape[1], seed=seed, device='cpu', dtype=torch.float64,
+            antithetic=sampling_strategy == 'qmc+antithetic',
+        ).numpy()
     else:
         raise ValueError(
             f"unsupported sampling_strategy: {sampling_strategy!r} "
@@ -1113,6 +1157,7 @@ def certify_halfspace_disjoint(
         )
 
     # 2. Push through flow inverse (vectorized single integration)
+    z_samples = torch.tensor(z_samples_np, dtype=_flow_dtype(flow_ode))
     with torch.no_grad():
         y_samples = flow_ode.inverse(
             z_samples, t=t, n_steps=n_ode_steps,
@@ -1133,7 +1178,7 @@ def certify_halfspace_disjoint(
     # 6. Disjoint iff every sample has max margin > 0 (none inside polyhedron)
     disjoint = bool(worst_margin > 0)
 
-    epsilon_2 = math.log(1.0 / beta_2) / n_samples
+    epsilon_2 = _scenario_bound(beta_2, n_samples)
     result = HalfSpaceDisjointResult(
         disjoint=disjoint,
         worst_sample=y_samples_np[worst_idx],
@@ -1247,7 +1292,7 @@ def certify_group_disjoint(
         # Sum per-HS epsilon_2 to respect adaptive escalation per-HS.
         # Bonferroni still holds because each HS test is an independent
         # hypothesis test and the bound is the sum of per-test epsilons.
-        epsilon_2=sum(r.epsilon_2 for r in per_hs_results),
+        epsilon_2=sum_risk_bounds(r.epsilon_2 for r in per_hs_results),
         n_samples_used=max((r.n_samples_used for r in per_hs_results), default=n_samples),
     )
 
@@ -1312,7 +1357,7 @@ def certify_spec_disjoint(
         raise ValueError(f"beta_2 must be in (0, 1), got {beta_2}")
     # The sum of the epsilons below does not cover the further tries: a failed
     # group whose test escalated adds next to nothing to it.
-    beta_2 = beta_2 / len(spec_groups)
+    beta_2 = _failure_share(beta_2, len(spec_groups))
 
     per_group_results = []
     certifying_group_idx = None
@@ -1339,7 +1384,7 @@ def certify_spec_disjoint(
         certifying_group_idx=certifying_group_idx,
         per_group_results=per_group_results,
         # Sum per-group epsilon_2 to respect adaptive escalation per-HS.
-        epsilon_2=sum(g.epsilon_2 for g in per_group_results),
+        epsilon_2=sum_risk_bounds(g.epsilon_2 for g in per_group_results),
         n_samples_used=max((g.n_samples_used for g in per_group_results), default=n_samples),
     )
 

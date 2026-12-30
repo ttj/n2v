@@ -102,6 +102,8 @@ class DeflationPCA:
         if X.ndim == 1:
             X = X.reshape(1, -1)
 
+        if X.ndim != 2 or not X.size:
+            raise ValueError(f"X must contain samples and features, got X.shape={X.shape}")
         t, n = X.shape
 
         actual_components = self.n_components
@@ -127,19 +129,22 @@ class DeflationPCA:
             a = self._find_principal_direction(Z)
 
             # Check if remaining variance is negligible (Algorithm 1 threshold)
-            variance = np.mean((Z @ a) ** 2)
-            if self.variance_threshold is not None and variance < self.variance_threshold:
-                if self.verbose:
-                    logger.debug(f"  Variance {variance:.2e} below threshold {self.variance_threshold:.2e}, stopping")
-                self.components_ = self.components_[:idx]
-                break
+            if self.variance_threshold is not None:
+                variance = np.mean((Z @ a) ** 2)
+                if variance < self.variance_threshold:
+                    if self.verbose:
+                        logger.debug("  Variance %.2e below threshold %.2e, stopping",
+                                     variance, self.variance_threshold)
+                    self.components_ = self.components_[:idx]
+                    break
 
             self.components_[idx] = a
 
             # Deflate: remove component along this direction
             # z_j = z_j - (a^T z_j) * a
-            projections = Z @ a  # Shape: (t,), projection coefficients
-            Z = Z - np.outer(projections, a)  # Remove projections
+            if idx + 1 < actual_components:
+                projections = Z @ a  # Shape: (t,), projection coefficients
+                Z = Z - np.outer(projections, a)  # Remove projections
 
         self.n_components_fitted_ = self.components_.shape[0]
         self._is_fitted = True
@@ -168,24 +173,25 @@ class DeflationPCA:
         a = np.random.randn(n)
         a = a / np.linalg.norm(a)
 
-        # Precompute Z^T @ Z for efficiency (only if t < n)
-        # Otherwise compute Z @ a and Z^T @ (Z @ a) separately
-        use_gram = (t < n)
-        if use_gram and t * n < 1e8:  # Memory limit check
+        # Cache a Gram matrix only when it costs at most two data matrices.
+        gram = None
+        if t < n <= 2 * t and n * n < 100_000_000:
             try:
-                ZtZ = Z.T @ Z  # Shape: (n, n) - may be large but saves time
+                gram = Z.T @ Z
             except MemoryError:
-                use_gram = False
+                pass
+        if gram is None:
+            # Avoid converting the whole matrix on each product with the float64 direction.
+            Z = Z.astype(np.float64, copy=False)
 
         prev_objective = -np.inf
 
         for iteration in range(self.max_iter):
             # Compute gradient
-            if use_gram:
-                gradient = (2 / t) * ZtZ @ a
+            if gram is not None:
+                gradient = (2 / t) * (gram @ a)
             else:
-                Za = Z @ a  # Shape: (t,)
-                gradient = (2 / t) * Z.T @ Za  # Shape: (n,)
+                gradient = (2 / t) * (Z.T @ (Z @ a))
 
             # Gradient ascent step
             a_new = a + self.learning_rate * gradient
@@ -228,6 +234,8 @@ class DeflationPCA:
 
         if X.ndim == 1:
             X = X.reshape(1, -1)
+        if X.ndim != 2 or X.shape[1] != self.mean_.size:
+            raise ValueError(f"X must have width {self.mean_.size}, got X.shape={X.shape}")
 
         # Center and project
         X_centered = X - self.mean_

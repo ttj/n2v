@@ -72,16 +72,19 @@ from typing import List, Optional, Union
 import numpy as np
 import torch
 
+from n2v.probabilistic.flow.ode import _flow_dtype
+
 # Reuse helpers from the unconstrained AMLS module to keep the two
 # implementations in lockstep.
 from n2v.probabilistic.flow.amls import (
+    _check_steps,
+    _chain_generator,
+    _first_level_upper,
     _phi_halfspace_torch,
     _push_through_flow,
     _resolve_device,
 )
-from n2v.probabilistic.flow.scenario_verify import (
-    sample_truncated_gaussian_ball,
-)
+from n2v.probabilistic.flow.scenario_verify import _failure_share, sample_truncated_gaussian_ball
 
 
 def _phi_union_torch(
@@ -214,10 +217,10 @@ def amls_bounded_estimate_halfspace_mass(
     g_np = np.asarray(halfspace.g, dtype=np.float64).flatten()
     dim = G_np.shape[1]
     N = n_samples_per_level
-    dtype = torch.float32
+    dtype = _flow_dtype(flow_ode)
 
-    G_t = torch.from_numpy(G_np.astype(np.float32)).to(dev)
-    g_t = torch.from_numpy(g_np.astype(np.float32)).to(dev)
+    G_t = torch.tensor(G_np, device=dev, dtype=dtype)
+    g_t = torch.tensor(g_np, device=dev, dtype=dtype)
 
     # Optional: scale the proposal step size by q / sqrt(d) so that the
     # ratio of step length to ball radius is roughly constant across
@@ -227,25 +230,20 @@ def amls_bounded_estimate_halfspace_mass(
     else:
         eff_step = mcmc_step_size
 
-    # Pre-compute ||z|| <= q test constant on device.
-    q_sq_t = torch.tensor(q * q, device=dev, dtype=dtype)
-
     if hasattr(flow_ode, 'to'):
         flow_ode = flow_ode.to(dev)
 
-    seed_int = 0 if seed is None else (int(seed) & 0x7FFFFFFF)
-    gen = torch.Generator(device=dev).manual_seed(seed_int)
-    if seed is not None:
-        torch.manual_seed(seed_int)
+    gen = _chain_generator(dev, seed, n_mcmc_steps, mcmc_step_size)
+    _check_steps(n_ode_steps)
 
     # ---- Level 0: initial truncated-Gaussian sample on ||z|| <= q ----
     # ``sample_truncated_gaussian_ball`` uses the global numpy RNG;
     # seed it for reproducibility alongside the per-device torch
     # generator.
     if seed is not None:
-        np.random.seed(seed_int)
+        np.random.seed(gen.initial_seed())
     z_np = sample_truncated_gaussian_ball(q=q, dim=dim, n_samples=N)
-    z = torch.as_tensor(z_np.astype(np.float32), device=dev, dtype=dtype)
+    z = torch.as_tensor(z_np, device=dev, dtype=dtype)
 
     y = _push_through_flow(
         flow_ode, z, t=t, n_steps=n_ode_steps,
@@ -262,11 +260,7 @@ def amls_bounded_estimate_halfspace_mass(
     if bool(in_U_mask.any().item()):
         n_in = int(in_U_mask.sum().item())
         pi_hat = n_in / N
-        from scipy.stats import beta as _beta_dist
-        if n_in == N:
-            pi_upper = 1.0
-        else:
-            pi_upper = float(_beta_dist.ppf(1.0 - beta, n_in + 1, N - n_in))
+        pi_upper = _first_level_upper(n_in, N, beta)
         best_phi = float(best_phi_t.item())
         best_y = best_y_t.detach().cpu().numpy().astype(np.float64)
         return AMLSBoundedResult(
@@ -347,10 +341,10 @@ def amls_bounded_estimate_halfspace_mass(
 
             # ---- BOUNDED-AMLS DIFFERENCE ----
             # In-ball indicator on the proposal. Proposals with
-            # ||z'||² > q² are unconditionally rejected, mirroring
+            # ||z'|| > q are unconditionally rejected, mirroring
             # the truncated-Gaussian target's support boundary.
             z_prop_norm_sq = (z_prop * z_prop).sum(dim=1)
-            in_ball = z_prop_norm_sq <= q_sq_t
+            in_ball = torch.linalg.vector_norm(z_prop, dim=1, dtype=torch.float64) <= q
 
             log_alpha = 0.5 * (
                 (z_cur * z_cur).sum(dim=1) - z_prop_norm_sq
@@ -371,8 +365,8 @@ def amls_bounded_estimate_halfspace_mass(
             # level set, and pass MH ratio.
             accept = mh_pass & level_pass & in_ball
 
-            cur_best_idx = torch.argmin(phi_prop)
-            cur_best_phi = phi_prop[cur_best_idx]
+            # An out-of-ball proposal cannot witness a point of this set.
+            cur_best_phi, cur_best_idx = phi_prop.masked_fill(~in_ball, torch.inf).min(dim=0)
             improve = cur_best_phi < best_phi_t
             best_phi_t = torch.where(improve, cur_best_phi, best_phi_t)
             best_y_t = torch.where(
@@ -496,7 +490,7 @@ def amls_bounded_estimate_union_mass(
         raise ValueError(f'beta must be in (0, 1), got {beta}')
 
     dev = _resolve_device(device)
-    dtype = torch.float32
+    dtype = _flow_dtype(flow_ode)
 
     # Convert each halfspace to torch tensors on the resolved device.
     halfspaces_torch: List = []
@@ -510,8 +504,8 @@ def amls_bounded_estimate_union_mass(
             raise ValueError(
                 f'all halfspaces must share input dim; got {G_np.shape[1]} '
                 f'vs. {dim}')
-        G_t = torch.from_numpy(G_np.astype(np.float32)).to(dev)
-        g_t = torch.from_numpy(g_np.astype(np.float32)).to(dev)
+        G_t = torch.tensor(G_np, device=dev, dtype=dtype)
+        g_t = torch.tensor(g_np, device=dev, dtype=dtype)
         halfspaces_torch.append((G_t, g_t))
 
     N = n_samples_per_level
@@ -524,20 +518,17 @@ def amls_bounded_estimate_union_mass(
     else:
         eff_step = mcmc_step_size
 
-    q_sq_t = torch.tensor(q * q, device=dev, dtype=dtype)
-
     if hasattr(flow_ode, 'to'):
         flow_ode = flow_ode.to(dev)
 
-    seed_int = 0 if seed is None else (int(seed) & 0x7FFFFFFF)
-    gen = torch.Generator(device=dev).manual_seed(seed_int)
+    gen = _chain_generator(dev, seed, n_mcmc_steps, mcmc_step_size)
+    _check_steps(n_ode_steps)
     if seed is not None:
-        torch.manual_seed(seed_int)
-        np.random.seed(seed_int)
+        np.random.seed(gen.initial_seed())
 
     # ---- Level 0: initial truncated-Gaussian sample on ||z|| <= q ----
     z_np = sample_truncated_gaussian_ball(q=q, dim=dim, n_samples=N)
-    z = torch.as_tensor(z_np.astype(np.float32), device=dev, dtype=dtype)
+    z = torch.as_tensor(z_np, device=dev, dtype=dtype)
 
     y = _push_through_flow(
         flow_ode, z, t=t, n_steps=n_ode_steps,
@@ -554,11 +545,7 @@ def amls_bounded_estimate_union_mass(
     if bool(in_U_mask.any().item()):
         n_in = int(in_U_mask.sum().item())
         pi_hat = n_in / N
-        from scipy.stats import beta as _beta_dist
-        if n_in == N:
-            pi_upper = 1.0
-        else:
-            pi_upper = float(_beta_dist.ppf(1.0 - beta, n_in + 1, N - n_in))
+        pi_upper = _first_level_upper(n_in, N, beta)
         best_phi = float(best_phi_t.item())
         best_y = best_y_t.detach().cpu().numpy().astype(np.float64)
         return AMLSBoundedResult(
@@ -639,7 +626,7 @@ def amls_bounded_estimate_union_mass(
 
             # In-ball indicator on the proposal (bounded-AMLS condition).
             z_prop_norm_sq = (z_prop * z_prop).sum(dim=1)
-            in_ball = z_prop_norm_sq <= q_sq_t
+            in_ball = torch.linalg.vector_norm(z_prop, dim=1, dtype=torch.float64) <= q
 
             log_alpha = 0.5 * (
                 (z_cur * z_cur).sum(dim=1) - z_prop_norm_sq
@@ -658,8 +645,8 @@ def amls_bounded_estimate_union_mass(
 
             accept = mh_pass & level_pass & in_ball
 
-            cur_best_idx = torch.argmin(phi_prop)
-            cur_best_phi = phi_prop[cur_best_idx]
+            # An out-of-ball proposal cannot witness a point of this set.
+            cur_best_phi, cur_best_idx = phi_prop.masked_fill(~in_ball, torch.inf).min(dim=0)
             improve = cur_best_phi < best_phi_t
             best_phi_t = torch.where(improve, cur_best_phi, best_phi_t)
             best_y_t = torch.where(
@@ -764,15 +751,16 @@ def _independent_samples_needed(eps: float, beta: float) -> int:
 
 
 def _group_passes_independent_samples(
-    flow_ode, group, *, q, n, batch, seed, dev, **ode_options,
+    flow_ode, group, *, q, n, batch, seed, dev, n_steps, method, **ode_options,
 ) -> bool:
     """Do ``n`` new independent samples of the ball all miss the group?
 
     The samples follow the normal law restricted to ``||z|| <= q``, the law
     that the calibrated set has.
     """
-    halfspaces = [(torch.as_tensor(np.asarray(hs.G, dtype=np.float32), device=dev),
-                   torch.as_tensor(np.asarray(hs.g, dtype=np.float32).flatten(), device=dev))
+    dtype = _flow_dtype(flow_ode)
+    halfspaces = [(torch.tensor(np.asarray(hs.G, dtype=np.float64), device=dev, dtype=dtype),
+                   torch.tensor(np.asarray(hs.g, dtype=np.float64).flatten(), device=dev, dtype=dtype))
                   for hs in group]
     dim = halfspaces[0][0].shape[1]
     if hasattr(flow_ode, 'to'):
@@ -781,8 +769,8 @@ def _group_passes_independent_samples(
         np.random.seed(seed)
     while n > 0:
         size = min(n, batch)
-        z = sample_truncated_gaussian_ball(q=q, dim=dim, n_samples=size).astype(np.float32)
-        y = _push_through_flow(flow_ode, torch.as_tensor(z, device=dev), **ode_options)
+        z = torch.tensor(sample_truncated_gaussian_ball(q=q, dim=dim, n_samples=size), device=dev, dtype=dtype)
+        y = _push_through_flow(flow_ode, z, n_steps=n_steps, method=method, **ode_options)
         if not bool((_phi_union_torch(y, halfspaces) > 0.0).all()):
             return False
         n -= size
@@ -862,7 +850,7 @@ def amls_bounded_certify_spec(
     arguments.
     """
     dev = _resolve_device(device)
-    beta = math.nextafter(beta / max(1, len(spec_groups)), 0.0)
+    beta = _failure_share(beta, max(1, len(spec_groups)))
     n = _independent_samples_needed(eps_2_target, beta)
 
     # SEED=47 convention: every halfspace runs with the same seed. The
@@ -963,7 +951,7 @@ def amls_bounded_certify_spec_union(
     keyword arguments.
     """
     dev = _resolve_device(device)
-    beta = math.nextafter(beta / max(1, len(spec_groups)), 0.0)
+    beta = _failure_share(beta, max(1, len(spec_groups)))
     n = _independent_samples_needed(eps_2_target, beta)
 
     per_hs_results: list = []

@@ -119,8 +119,7 @@ class TestContourCompleteness:
                    "as no contour at all")
     def test_default_bounds_hold_a_set_away_from_the_origin(self):
         """The unit circle at (10, 10), no bounds given: the returned contour
-        must trace it. Today the default grid [-3, 3]^2 misses it and the
-        result is an empty list."""
+        must trace it. A square around the origin would miss it."""
         s = _mk(BallScore(torch.tensor([10.0, 10.0])))
         paths = s.boundary_2d(resolution=300)
         off, gap = _distance_to_circle(paths, (10.0, 10.0), 1.0)
@@ -136,11 +135,7 @@ import pytest  # noqa: E402
 class TestCallerPlottingState:
     @pytest.mark.parametrize("backend", [
         pytest.param("agg", id="caller-on-agg"),
-        pytest.param("svg", id="caller-on-svg", marks=known_bug(
-            13, "boundary_2d calls matplotlib.use('Agg') on every call, so it "
-                "switches the whole process to the Agg backend and leaves it "
-                "there: a caller who plots with another backend (svg, pdf, a "
-                "notebook's inline backend) loses it")),
+        pytest.param("svg", id="caller-on-svg"),
     ])
     def test_boundary_2d_leaves_the_callers_backend_and_figures_alone(self, backend):
         """boundary_2d draws its contour on a figure of its own; the

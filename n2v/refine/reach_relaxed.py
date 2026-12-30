@@ -33,7 +33,9 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from n2v.errors import UnsupportedError
 from n2v.sets.star import Star
+from n2v.utils.ns_certificate import _add_dir, _div_dir, stored_row_slack
 from n2v.refine.types import NeuronKey, NeuronMeta, Phase
 from n2v.refine.tighten import neuron_bounds
 
@@ -136,14 +138,15 @@ def extract_layers(model, in_shape: Optional[tuple] = None) -> List[Layer]:
     modules, or one such module on its own. A subclass of these that
     overrides ``forward()`` is rejected, and so is any module with an
     instance-level ``forward`` or a forward (pre-)hook, and any registered
-    global module forward hook: the walk reads ``.children()`` and cannot see
+    global module forward hook: the walk reads the sequence and cannot see
     what these compute, so the layer list would describe a different function
     from ``model(x)``, the function the counterexample checks run. The layers
     are the eval-mode function (``Dropout`` is skipped as the identity).
 
     ``Flatten`` must use its default dims (``start_dim=1, end_dim=-1``; it is
     skipped, since the star's basis is flat throughout), and ``Unflatten``
-    must unflatten dim 1 of a flat ``(N, n)`` activation. ``BatchNorm2d``
+    must unflatten dim 1 of a flat ``(N, n)`` activation to explicit sizes.
+    ``Linear`` needs a flat activation. ``BatchNorm2d``
     must track running statistics (without them it normalizes with the
     batch's own statistics even in eval mode, which is not an affine map).
     Conv-type modules need a (C, H, W) shape, from ``in_shape`` or a
@@ -192,7 +195,7 @@ def extract_layers(model, in_shape: Optional[tuple] = None) -> List[Layer]:
             else:
                 yield c
 
-    # SOUNDNESS: layers are read from .children(), which cannot see what a
+    # SOUNDNESS: iterating over the sequence cannot see what a
     # custom forward() does (functional activations, skip connections,
     # reordering). Only accept models whose forward() IS the child chain.
     if _stock_sequential(model):
@@ -234,6 +237,8 @@ def extract_layers(model, in_shape: Optional[tuple] = None) -> List[Layer]:
                 f"Dropout/Conv2d/ConvTranspose2d/AvgPool2d/BatchNorm2d, got "
                 f"{type(m).__name__} (or a subclass that overrides forward())")
         if isinstance(m, nn.Linear):
+            if shape is not None and len(shape) != 1:
+                raise UnsupportedError(f"nn.Linear needs a flat input, got shape={shape}")
             W = m.weight.detach().cpu().numpy().astype(np.float64)
             b = (
                 m.bias.detach().cpu().numpy().astype(np.float64)
@@ -261,6 +266,8 @@ def extract_layers(model, in_shape: Optional[tuple] = None) -> List[Layer]:
                 raise TypeError("extract_layers: nn.Unflatten must unflatten "
                                 "dim 1 of a flat (N, n) activation")
             shape = tuple(int(v) for v in m.unflattened_size)
+            if any(v <= 0 for v in shape):
+                raise UnsupportedError(f"nn.Unflatten needs explicit positive sizes, got unflattened_size={shape}")
             continue
         elif isinstance(m, (nn.Conv2d, nn.ConvTranspose2d, nn.AvgPool2d, nn.BatchNorm2d)):
             # BatchNorm2d in eval mode is affine (per-channel scale+shift):
@@ -443,7 +450,8 @@ def _relu_layer_relaxed(
     cui = np.fromiter((ui for _, _, ui in crossing), dtype=np.float64, count=m)
     Gc = Vpre[ci, 1 : nVar + 1].astype(np.float64)     # (m, nVar) preact gens
     cc = Vpre[ci, 0].astype(np.float64)                # preact centers
-    lam = cui / (cui - cli)
+    # A slope at least u/(u-l) covers (u, u). One is always enough.
+    lam = np.minimum(1.0, _div_dir(cui, _add_dir(cui, -cli, -1.0), 1.0))
     ar = np.arange(m)
 
     # neuron outputs become the fresh variables
@@ -476,7 +484,21 @@ def _relu_layer_relaxed(
     extra_rows[1::2] = A_iii
     extra_d = np.empty(2 * m, dtype=np.float64)
     extra_d[0::2] = -cc
-    extra_d[1::2] = lam * (cc - cli)
+    # Cover the products in the stored row over the whole predicate box.
+    # Without a finite error bound the horizontal face y <= u still holds.
+    rhs = np.full(m, np.inf)
+    if S.predicate_lb is None or S.predicate_ub is None:
+        S, _ = S.with_finite_predicate_box()
+    if S.predicate_lb is not None and S.predicate_ub is not None:
+        extent = np.maximum(np.abs(S.predicate_lb), np.abs(S.predicate_ub)).ravel()
+        if not np.isfinite(extent).all():
+            extent[~Gc.any(axis=0)] = 0.0
+        with np.errstate(over="ignore", invalid="ignore"):
+            size = np.abs(A_iii[:, :nVar]) @ extent + np.abs(lam * cc) + np.abs(lam * cli)
+            rhs = _add_dir(lam * cc - lam * cli, stored_row_slack(size, 2, 2, extent.sum()), 1.0)
+    wide = ~np.isfinite(rhs)
+    extra_rows[1::2][wide, :nVar] = 0.0
+    extra_d[1::2] = np.where(wide, cui, rhs)
 
     # (i) alpha_new >= 0 is enforced by the predicate box below.
     new_lb = np.zeros(m, dtype=np.float64)

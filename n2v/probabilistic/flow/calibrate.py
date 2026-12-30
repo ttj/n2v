@@ -9,6 +9,8 @@ from typing import Tuple
 
 import torch
 
+from n2v.probabilistic._binomial import calibration_confidence, check_rank
+
 
 def calibrate(scores: torch.Tensor, ell: int) -> torch.Tensor:
     """
@@ -21,6 +23,7 @@ def calibrate(scores: torch.Tensor, ell: int) -> torch.Tensor:
     Returns:
         Scalar tensor: the ell-th smallest score.
     """
+    check_rank(len(scores), ell)
     sorted_scores, _ = scores.sort()
     return sorted_scores[ell - 1]
 
@@ -38,9 +41,6 @@ def compute_guarantee(m: int, ell: int, epsilon: float) -> Tuple[float, float]:
 
     Returns:
         (coverage, confidence) where coverage = 1-epsilon and
-        confidence = 1 - betacdf(1-epsilon, ell, m+1-ell).
+        confidence = 1 - betacdf(1-epsilon, ell, m+1-ell), rounded down.
     """
-    coverage = 1.0 - epsilon
-    from scipy.stats import beta as beta_dist  # here, because it takes long to load
-    confidence = 1.0 - beta_dist.cdf(coverage, ell, m + 1 - ell)
-    return (coverage, float(confidence))
+    return 1.0 - float(epsilon), calibration_confidence(m, ell, epsilon)

@@ -219,6 +219,12 @@ class ProbabilisticSet:
         scores = self.score_fn(y)
         return scores <= self.threshold
 
+    def _default_bounds(self):
+        """A cube of half-width 3q about the origin."""
+        center = torch.zeros(self.dim)
+        radius = self.threshold * 3.0
+        return center - radius, center + radius
+
     def estimate_volume(
         self,
         n_samples: int = 1_000_000,
@@ -230,23 +236,14 @@ class ProbabilisticSet:
         Args:
             n_samples: Number of MC samples.
             bounding_box: (low, high) tensors defining the sampling region.
-                If None, uses a heuristic based on the threshold.
+                Defaults to a cube of half-width 3q about the origin.
 
         Returns:
             (volume_estimate, standard_error)
         """
-        if bounding_box is not None:
-            low, high = bounding_box
-            samples = (
-                torch.rand(n_samples, self.dim) * (high - low) + low
-            )
-            sampling_volume = (high - low).prod().item()
-        else:
-            radius = self.threshold * 3.0
-            samples = (
-                torch.rand(n_samples, self.dim) * 2 * radius - radius
-            )
-            sampling_volume = (2 * radius) ** self.dim
+        low, high = self._default_bounds() if bounding_box is None else bounding_box
+        samples = torch.rand(n_samples, self.dim, device=low.device) * (high - low) + low
+        sampling_volume = (high - low).double().prod().item()
 
         with torch.no_grad():
             inside = self.contains(samples).float()
@@ -271,7 +268,7 @@ class ProbabilisticSet:
         Args:
             resolution: Grid resolution per dimension.
             bounds: (low, high) tensors for the grid extent.
-                If None, uses a heuristic.
+                Defaults to the same square as ``estimate_volume``.
 
         Returns:
             List of (N, 2) numpy arrays, each a contour path.
@@ -284,18 +281,11 @@ class ProbabilisticSet:
                 f"boundary_2d only works for dim=2, got dim={self.dim}"
             )
 
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.figure import Figure
 
-        if bounds is not None:
-            low, high = bounds
-            x_min, y_min = low[0].item(), low[1].item()
-            x_max, y_max = high[0].item(), high[1].item()
-        else:
-            r = self.threshold * 3.0
-            x_min, y_min = -r, -r
-            x_max, y_max = r, r
+        low, high = self._default_bounds() if bounds is None else bounds
+        x_min, y_min = low[0].item(), low[1].item()
+        x_max, y_max = high[0].item(), high[1].item()
 
         xs = np.linspace(x_min, x_max, resolution)
         ys = np.linspace(y_min, y_max, resolution)
@@ -311,7 +301,7 @@ class ProbabilisticSet:
         zz = scores.reshape(resolution, resolution)
 
         # Use matplotlib contour to extract paths
-        fig, ax = plt.subplots()
+        ax = Figure().subplots()
         cs = ax.contour(xx, yy, zz, levels=[self.threshold])
 
         paths = []
@@ -320,8 +310,6 @@ class ProbabilisticSet:
                 arr = np.asarray(seg)
                 if arr.ndim == 2 and arr.shape[0] > 0:
                     paths.append(arr)
-
-        plt.close(fig)
 
         return paths
 

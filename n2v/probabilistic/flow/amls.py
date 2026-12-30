@@ -52,6 +52,9 @@ from typing import Optional, Union
 import numpy as np
 import torch
 
+from n2v.probabilistic._binomial import binomial_limit
+from n2v.probabilistic.flow.ode import _flow_dtype
+
 
 @dataclass
 class AMLSResult:
@@ -91,6 +94,33 @@ def _resolve_device(device: Optional[Union[str, torch.device]]) -> torch.device:
     if device is None:
         return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     return torch.device(device)
+
+
+def _first_level_upper(k, n, beta):
+    """Clopper-Pearson at the reported binary64 confidence 1 - beta."""
+    confidence = 1.0 - beta
+    return binomial_limit(k, n, 1.0 - confidence) if confidence < 1.0 else 1.0
+
+
+def _check_steps(n_ode_steps):
+    if isinstance(n_ode_steps, bool) or not isinstance(n_ode_steps, (int, np.integer)) or n_ode_steps < 1:
+        raise ValueError(f'n_ode_steps must be a positive integer, got {n_ode_steps!r}')
+
+
+def _chain_generator(device, seed, n_mcmc_steps, mcmc_step_size):
+    """Start a separate random stream for a chain that can move."""
+    if isinstance(n_mcmc_steps, bool) or not isinstance(n_mcmc_steps, (int, np.integer)) or n_mcmc_steps <= 0:
+        raise ValueError(f'n_mcmc_steps must be a positive integer, got {n_mcmc_steps!r}')
+    if not 0 < mcmc_step_size < math.inf:
+        raise ValueError(f'mcmc_step_size must be finite and positive, got {mcmc_step_size!r}')
+    gen = torch.Generator(device=device)
+    if seed is None:
+        gen.seed()
+    else:
+        seed_int = int(seed) & 0x7FFFFFFF
+        gen.manual_seed(seed_int)
+        torch.manual_seed(seed_int)
+    return gen
 
 
 def _phi_halfspace_torch(
@@ -183,7 +213,7 @@ def amls_estimate_halfspace_mass(
         mcmc_step_size: random-walk MH proposal scale (std of the
             Gaussian step in latent z-space).
         beta: confidence parameter for the asymptotic upper bound.
-        seed: RNG seed; controls latent draw and MCMC proposals.
+        seed: Seed for the latent draw and proposals. None draws a fresh seed.
         t, n_ode_steps, ode_method, ode_atol, ode_rtol: passed to
             ``flow_ode.inverse``.
         device: torch device for flow integration, halfspace evaluation,
@@ -211,15 +241,15 @@ def amls_estimate_halfspace_mass(
 
     dev = _resolve_device(device)
 
-    # Halfspace dimensions; G/g move to-device as float32 tensors.
+    # Match the flow for the samples and the halfspace rows.
     G_np = np.asarray(halfspace.G, dtype=np.float64)
     g_np = np.asarray(halfspace.g, dtype=np.float64).flatten()
     dim = G_np.shape[1]
     N = n_samples_per_level
-    dtype = torch.float32
+    dtype = _flow_dtype(flow_ode)
 
-    G_t = torch.from_numpy(G_np.astype(np.float32)).to(dev)
-    g_t = torch.from_numpy(g_np.astype(np.float32)).to(dev)
+    G_t = torch.tensor(G_np, device=dev, dtype=dtype)
+    g_t = torch.tensor(g_np, device=dev, dtype=dtype)
 
     # Move the flow_ode to the chosen device. FlowODE inherits from
     # nn.Module so .to(device) is a no-op or a parameter migration.
@@ -229,10 +259,8 @@ def amls_estimate_halfspace_mass(
     # Per-device torch Generator drives ALL randomness (latents, MCMC
     # proposals, MH uniforms, resample indices). No numpy RNG, no
     # host-device sync in the MCMC hot loop.
-    seed_int = 0 if seed is None else (int(seed) & 0x7FFFFFFF)
-    gen = torch.Generator(device=dev).manual_seed(seed_int)
-    if seed is not None:
-        torch.manual_seed(seed_int)
+    gen = _chain_generator(dev, seed, n_mcmc_steps, mcmc_step_size)
+    _check_steps(n_ode_steps)
 
     # ---- Level 0: initial sample ----
     z = torch.randn(N, dim, device=dev, dtype=dtype, generator=gen)
@@ -253,11 +281,7 @@ def amls_estimate_halfspace_mass(
     if bool(in_U_mask.any().item()):
         n_in = int(in_U_mask.sum().item())
         pi_hat = n_in / N
-        from scipy.stats import beta as _beta_dist
-        if n_in == N:
-            pi_upper = 1.0
-        else:
-            pi_upper = float(_beta_dist.ppf(1.0 - beta, n_in + 1, N - n_in))
+        pi_upper = _first_level_upper(n_in, N, beta)
         best_phi = float(best_phi_t.item())
         best_y = best_y_t.detach().cpu().numpy().astype(np.float64)
         return AMLSResult(

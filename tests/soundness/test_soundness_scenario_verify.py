@@ -278,11 +278,7 @@ class _IdentityFlow:
 
 @pytest.mark.parametrize("dim, q", [
     pytest.param(1000, 10.0, id="d1000-q10"),
-    pytest.param(2000, 20.0, id="d2000-q20", marks=known_bug(
-        13, "sample_truncated_gaussian_ball draws the chi radius as chi.ppf(U chi.cdf(q, d)); "
-            "chi.cdf(q, d) is 0 in double precision when the ball holds less than about 1e-308 "
-            "of the normal (d = 2000, q = 20: 4.6e-354), so every sample is the centre of the "
-            "ball and the scenario check certifies a half-space that holds half of the set")),
+    pytest.param(2000, 20.0, id="d2000-q20"),
 ])
 def test_chi_sampler_reaches_the_rim_when_the_ball_holds_a_tiny_share_of_the_normal(dim, q):
     """The chi method promises the truncated Gaussian in any dimension ("Exact for any
@@ -1077,10 +1073,6 @@ def test_a_real_output_on_the_boundary_of_the_property_is_not_a_violation(entry)
 _UB_TENTH = np.array([0.1, 0.1])     # 0.1 rounds up in float32
 
 
-@known_bug(13, "preimage_search projects onto the input box cast to float32 by "
-               "rounding to nearest, so the returned input can lie above an "
-               "upper bound (0.1 becomes 0.10000000149) and 'falsified' carries "
-               "a witness outside the input set")
 def test_preimage_witness_lies_in_a_box_whose_bounds_float32_cannot_hold():
     """The box [0, 0.1]^2 and f(x) = x; the target (0.1001, 0.05) pulls x_0 onto
     the upper bound. The returned input must lie in the box given, compared in
@@ -1094,10 +1086,6 @@ def test_preimage_witness_lies_in_a_box_whose_bounds_float32_cannot_hold():
 
 
 @pytest.mark.parametrize("entry", ["halfspace", "robustness"])
-@known_bug(13, "scenario_verify_halfspace and verify_robustness answer 'falsified' "
-               "with a genuine input outside the input box when a bound is not "
-               "representable in float32 (preimage_search projects onto the "
-               "float32-rounded box, and their own check of the box allows 1e-6)")
 def test_falsified_witness_lies_in_a_box_whose_bounds_float32_cannot_hold(entry):
     """The same box through both callers: identity flow and identity target;
     the property y_0 <= 0.05 (halfspace) or class 0 above class 1

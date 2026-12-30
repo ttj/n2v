@@ -230,6 +230,10 @@ def violation_lp(
     if nVar == 0:
         return np.zeros(0), float(np.max(spec.margins(S.V[:, 0])))
 
+    if not S._has_finite_predicate_box():
+        S, empty = S.with_finite_predicate_box(lp_solver=lp_solver)
+        if empty:
+            return None
     A, b, lb, ub, f = _epigraph_system(S, spec, include_Cd=include_Cd)
     x, _, status, _ = solve_lp(
         f=f, A=A, b=b, lb=lb, ub=ub, lp_solver=lp_solver, minimize=True
@@ -306,7 +310,7 @@ def certified_prune_wave(stars: List[Star], spec: LinearSpec,
             _, rhs0 = outward_spec_rows(G, widened, S.V)
             out[i] = bool(np.any(rhs0 < 0.0))
             continue
-        if S.predicate_lb is None or S.predicate_ub is None:
+        if not S._has_finite_predicate_box():
             continue                        # no finite box -> cannot certify here
         idxs.append(i)
         plb = S.predicate_lb.flatten()
@@ -384,7 +388,7 @@ def violation_witness_wave(
     results: List[Optional[Tuple[np.ndarray, float]]] = [None] * len(stars)
     idxs, mats = [], []
     for i, S in enumerate(stars):
-        if S.num_generators == 0 or S.predicate_lb is None or S.predicate_ub is None:
+        if S.num_generators == 0 or not S._has_finite_predicate_box():
             results[i] = violation_lp(S, spec, include_Cd=True,
                                       lp_solver=lp_solver)
             continue

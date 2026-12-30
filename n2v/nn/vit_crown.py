@@ -27,7 +27,7 @@ import re
 import numpy as np
 
 from n2v.nn import crown_reach as cr
-from n2v.utils.ns_certificate import _add_dir, require_gradual_underflow
+from n2v.utils.ns_certificate import _add_dir, _div_dir, require_gradual_underflow
 from n2v.utils.onnx_validate import make_onnx_forward
 
 # CIFAR-10 normalization baked OUTSIDE the ONNX (the ONNX input is the normalized
@@ -404,22 +404,35 @@ def to_ops(model):
 # =========================================================================== #
 #  instance helpers + verdict                                                  #
 # =========================================================================== #
-def norm_img(img01):
+def _image(img01):
     img01 = np.asarray(img01, dtype=np.float64)
+    if img01.shape != (3, 32, 32):
+        raise ValueError(f"expected img01.shape=(3, 32, 32), got {img01.shape}")
+    return img01
+
+
+def norm_img(img01):
+    img01 = _image(img01)
     return ((img01 - MEAN[:, None, None]) / STD[:, None, None]).reshape(-1)
 
 
 def eps_box(img01, eps=1.0 / 255):
     """Raw [3,32,32] in [0,1] -> normalized per-pixel (lb,ub) in (c,h,w) C-order."""
-    img01 = np.asarray(img01, dtype=np.float64)
-    lo = np.clip(img01 - eps, 0, 1); hi = np.clip(img01 + eps, 0, 1)
-    lb = ((lo - MEAN[:, None, None]) / STD[:, None, None]).reshape(-1)
-    ub = ((hi - MEAN[:, None, None]) / STD[:, None, None]).reshape(-1)
-    return lb, ub
+    require_gradual_underflow()
+    img01 = _image(img01)
+
+    def end(direction):
+        pixel = np.clip(_add_dir(img01, direction * eps, direction), 0, 1)
+        centered = _add_dir(pixel, -MEAN[:, None, None], direction)
+        return _div_dir(centered, STD[:, None, None], direction).reshape(-1)
+
+    return end(-1.0), end(1.0)
 
 
 def margin_spec(label):
     """C (9x10): row r is logit_label - logit_other_r (argmax preservation)."""
+    if not isinstance(label, (int, np.integer)) or isinstance(label, bool) or not 0 <= label < 10:
+        raise ValueError(f"expected label in 0..9, got {label!r}")
     others = [i for i in range(10) if i != label]
     C = np.zeros((9, 10))
     for r, i in enumerate(others):
@@ -440,6 +453,8 @@ def crown_margins(ops, lb, ub, C, offset=None, refine=True, refine_iters=2,
     if offset is None:
         offset = np.zeros(C.shape[0])
     offset = np.asarray(offset, dtype=np.float64).reshape(-1)
+    if offset.size != C.shape[0]:
+        raise ValueError(f"expected one offset (g) per row of C, got {offset.size} for {C.shape[0]} rows")
     if refine:
         cl, cu, mmaps = cr.refine_bounds(ops, lb, ub, iters=refine_iters,
                                          max_dim=refine_max_dim)

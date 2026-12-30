@@ -37,13 +37,8 @@ Every case runs on the CPU: the ``dual_gpu`` bound engine runs on CPU torch
 (an autouse fixture patches ``gpu_available``, as ``engine_device`` does for
 its CPU parameter).
 
-Defects of today's library are marked with strict expected failures (see the
-markers): a Sequential that holds one module instance at two positions is
-extracted with that module once (a false UNSAT end to end); the triangle's
-upper row is stored rounded to nearest, so it can cut the vertex (u, u) of a
-crossing neuron by one unit in the last place; an nn.Unflatten size with -1
-crashes the extraction; an nn.Linear on an image activation is accepted and
-fails later inside the reach.
+An nn.Unflatten size with -1 and an nn.Linear on an image activation are
+refused by the extraction.
 
 Convention: SAT = unsafe (the unsafe region is ``G y <= g``), UNSAT = safe.
 """
@@ -66,7 +61,6 @@ from n2v.sets.star import Star
 from tests._oracles import rational as R
 from tests._oracles.membership import uncovered
 from tests.cell_support import constrained_star, samples
-from tests.known_bugs import known_bug
 
 A, I = Phase.ACTIVE, Phase.INACTIVE
 
@@ -700,36 +694,23 @@ _MODELS = {
     "float32-model": (lambda: _dyadic(nn.Sequential(
         nn.Linear(3, 4), nn.ReLU(), nn.Linear(4, 2)), 29), None),
 }
-_MARKED_MODELS = {
-    "unflatten-size-minus-one": (lambda: _dyadic(nn.Sequential(
+_REFUSED_MODELS = {
+    "unflatten-size-minus-one": lambda: _dyadic(nn.Sequential(
         nn.Linear(3, 8), nn.Unflatten(1, (2, -1, 2)), nn.Conv2d(2, 1, 1),
-        nn.Flatten(), nn.ReLU(), nn.Linear(4, 1)).double(), 30), None,
-        known_bug(23, "extract_layers tracks an nn.Unflatten size that holds "
-                      "-1 as the shape itself, and the next conv-type layer "
-                      "is built on a tensor of negative size: a torch "
-                      "RuntimeError where the model torch runs is due an "
-                      "answer or a clear refusal", raises=RuntimeError),
-        RuntimeError),
-    "linear-on-an-image-activation": (lambda: _dyadic(nn.Sequential(
+        nn.Flatten(), nn.ReLU(), nn.Linear(4, 1)).double(), 30),
+    "linear-on-an-image-activation": lambda: _dyadic(nn.Sequential(
         nn.Linear(3, 8), nn.Unflatten(1, (2, 2, 2)), nn.Linear(2, 3),
-        nn.Flatten(), nn.ReLU(), nn.Linear(12, 1)).double(), 31), None,
-        known_bug(23, "extract_layers accepts an nn.Linear after a (C, H, W) "
-                      "activation, which torch applies along the last axis, "
-                      "as a dense map of the flat vector; the reach then "
-                      "fails inside Star.affine_map with a ValueError about "
-                      "a column count instead of a refusal at extraction",
-                  raises=ValueError), ValueError),
+        nn.Flatten(), nn.ReLU(), nn.Linear(12, 1)).double(), 31),
 }
 
 
-def _composition_params():
-    out = [pytest.param(name, id=name) for name in _MODELS]
-    out += [pytest.param(name, id=name, marks=spec[2])
-            for name, spec in _MARKED_MODELS.items()]
-    return out
+@pytest.mark.parametrize("name", _REFUSED_MODELS)
+def test_extraction_refuses_a_shape_it_cannot_follow(name):
+    with pytest.raises(NotImplementedError):
+        extract_layers(_REFUSED_MODELS[name]())
 
 
-@pytest.mark.parametrize("name", _composition_params())
+@pytest.mark.parametrize("name", _MODELS)
 def test_extracted_layers_compute_the_model(name):
     """Single points (stars with no predicate variable) reached through the
     extracted layers land exactly on the float64 torch output of the model
@@ -741,22 +722,11 @@ def test_extracted_layers_compute_the_model(name):
     conv that changes the shape before a pool, and an image-input Sequential
     with ``in_shape``. Catches a bare module read as no layer, the tracked
     shape not flattened or not updated, a BatchNorm2d copy left in training
-    mode, and a module left out or read twice. For the marked models a
-    refusal (TypeError or NotImplementedError) is a correct answer too."""
-    if name in _MODELS:
-        make, in_shape = _MODELS[name]
-        refusal_ok = False
-    else:
-        make, in_shape = _MARKED_MODELS[name][:2]
-        refusal_ok = True
+    mode, and a module left out or read twice."""
+    make, in_shape = _MODELS[name]
     model = make()
     reference = copy.deepcopy(model).double().eval()
-    try:
-        layers = extract_layers(model, in_shape=in_shape)
-    except (TypeError, NotImplementedError):
-        if refusal_ok:
-            return
-        raise
+    layers = extract_layers(model, in_shape=in_shape)
     n_in = 30 if in_shape else 3
     lo, hi = ((_image_bounds(_VARY[0])[0] - 1.0, _image_bounds(_VARY[0])[0] + 1.0)
               if in_shape else (_LO3, _HI3))
@@ -803,13 +773,7 @@ def test_no_search_proves_a_property_a_shared_relu_model_violates(search):
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("g,c", [
     pytest.param(1.0, 0.5, id="dyadic-slope-3/4"),
-    pytest.param(1.375, 0.5, id="slope-15/22", marks=known_bug(
-        19, "_relu_layer_relaxed stores the triangle's upper row (slope "
-            "u/(u-l), its products with the generator row and its right-hand "
-            "side) rounded to nearest with no outward slack, so with exact "
-            "bounds the row can cut the vertex (u, u): the true output at "
-            "x = 1 lies outside the star by 2^-52 in exact arithmetic (the "
-            "core approx ReLU kernel raises the slope and pads the row)")),
+    pytest.param(1.375, 0.5, id="slope-15/22"),
 ])
 def test_triangle_upper_row_holds_the_vertex_u_u_in_exact_arithmetic(g, c):
     """x in [-1, 1], hidden (g x + c, x + 2), identity output; the box

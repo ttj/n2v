@@ -96,14 +96,14 @@ class VerificationResult:
             ProbabilisticBox has the ``confidence`` of the box.
         n_samples_used: Probabilistic dispatch only. The sample count of
             the largest scenario test that ran (the escalated count where
-            a test escalated). From a direct sampling method, the
-            number of draws.
+            a test escalated). For AMLS, the population size times the
+            deepest run's level count. For direct sampling, the number of draws.
         coverage_empirical: Probabilistic dispatch only. Held-out
             empirical coverage; diagnostic, not the guarantee.
         q: Probabilistic dispatch only. Calibrated conformal threshold
             (rank-``ell`` nonconformity score).
         amls_levels_used: AMLS verification method only. Number of
-            adaptive levels used; ``None`` for other methods.
+            adaptive levels used in the deepest run. Other methods give ``None``.
         amls_bounded_eps_2_upper: Bounded-AMLS only. The estimator's
             upper value for the unsafe share. An estimate, not a bound: the
             'UNSAT' rests on independent samples and not on this number.
@@ -204,7 +204,8 @@ class ProbVerifyConfig:
 
         t: ODE end-time. Defaults to the calibrated score's time and
             must agree with it when specified.
-        n_ode_steps: ODE step count. Default ``30``.
+        n_ode_steps: ODE step count for rk4 and euler. AMLS counts grid
+            points, as does dopri5 (at least two points). Default ``30``.
         ode_method: ODE solver. Default ``'rk4'``.
         ode_atol, ode_rtol: ODE tolerances. Defaults ``1e-5``.
 
@@ -223,8 +224,9 @@ class ProbVerifyConfig:
 
         amls_bounded_eps_2_target: AMLS-bounded / raw-MC target ε₂
             (a.k.a. η — the *verification-layer* miscoverage).
-            Required for ``'amls_bounded'``, ``'amls_bounded_union'``,
-            ``'raw_mc_uniform'``.
+            Required for ``'amls_bounded'``, ``'amls_bounded_union'`` and
+            ``'raw_mc_uniform'``, and in (0, 1): a share of one or more
+            says nothing.
 
             *Not* the same as :attr:`FlowReachConfig.epsilon` (a.k.a. α,
             the *conformal-layer* miscoverage of the
@@ -311,13 +313,12 @@ class ProbVerifyConfig:
                 f"ProbVerifyConfig.amls_max_levels must be >= 1, "
                 f"got {self.amls_max_levels}"
             )
-        if self.method in ('amls_bounded', 'amls_bounded_union',
-                           'raw_mc_uniform'):
-            if self.amls_bounded_eps_2_target is None:
-                raise ValueError(
-                    f"method={self.method!r} requires "
-                    f"amls_bounded_eps_2_target to be set"
-                )
+        target = self.amls_bounded_eps_2_target
+        if target is None:
+            if self.method in ('amls_bounded', 'amls_bounded_union', 'raw_mc_uniform'):
+                raise ValueError(f"method={self.method!r} requires amls_bounded_eps_2_target, got None")
+        elif not 0 < target < 1:
+            raise ValueError(f"amls_bounded_eps_2_target must be in (0, 1), got {target!r}")
 
 
 def verify_specification(
@@ -522,7 +523,7 @@ def _verify_specification_probabilistic(
         is_tilted_certify_spec,
     )
     from n2v.probabilistic.flow.raw_mc_uniform import raw_mc_certify_spec
-    from n2v.probabilistic.flow.scenario_verify import certify_spec_disjoint
+    from n2v.probabilistic.flow.scenario_verify import certify_spec_disjoint, joint_guarantee
 
     t_start = time.time()
 
@@ -587,8 +588,6 @@ def _verify_specification_probabilistic(
         )
         unsat = result.unsat_certified
         eps_2 = None  # AMLS is detection-style; no finite-sample eps_2
-        n_used = config.n_samples * config.amls_max_levels
-        amls_levels = config.amls_max_levels
         amls_eps2_upper = None
         amls_detected = None
 
@@ -613,8 +612,6 @@ def _verify_specification_probabilistic(
         )
         unsat = result.unsat_certified
         eps_2 = config.amls_bounded_eps_2_target
-        n_used = config.n_samples * config.amls_max_levels + result.n_independent
-        amls_levels = config.amls_max_levels
         # Best-effort: extract bounded diagnostics (struct shape varies
         # slightly between amls_bounded_certify_spec and *_union).
         amls_eps2_upper = getattr(result, 'eps_2_upper', None)
@@ -660,18 +657,16 @@ def _verify_specification_probabilistic(
         # Unreachable — ProbVerifyConfig.__post_init__ enforces method.
         raise ValueError(f"unknown probabilistic method {method!r}")
 
+    if method in ('amls', 'amls_bounded', 'amls_bounded_union'):
+        amls_levels = max((r.levels_used for group in result.per_hs_results for r in group), default=0)
+        n_used = config.n_samples * amls_levels + getattr(result, 'n_independent', 0)
+
     # Joint guarantee, up to the distance between the learned and the true
     # distribution (see VerificationResult.epsilon_total). Conformal layer carries
     # (epsilon_1=prob_set.epsilon, delta_1=prob_set.confidence). The
     # verification layer contributes (eps_2, delta_2=1-beta) when its
     # certify method produces a finite-sample eps_2.
-    eps_1 = prob_set.epsilon
-    delta_2 = 1.0 - config.beta
-    if eps_2 is None:
-        epsilon_total = None
-    else:
-        epsilon_total = 1.0 - (1.0 - eps_1) * (1.0 - eps_2)
-    delta_total = prob_set.confidence * delta_2
+    epsilon_total, delta_total = joint_guarantee(prob_set.epsilon, prob_set.confidence, eps_2, config.beta)
 
     # A share of 1 or more or a confidence of 0 says nothing, also where no
     # sample was unsafe: such an answer would hold for every network. The

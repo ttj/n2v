@@ -4,6 +4,7 @@ output, from conformal inference.
 """
 
 from decimal import ROUND_FLOOR, Decimal
+from fractions import Fraction
 from typing import Optional, Tuple, Union
 
 import numpy as np
@@ -55,7 +56,7 @@ class ProbabilisticBox:
         Build a probabilistic box from its bounds and its calibration.
 
         The confidence follows from the calibration: it is
-        1 - betacdf(1 - epsilon; ell, m + 1 - ell).
+        1 - betacdf(1 - epsilon; ell, m + 1 - ell), rounded down.
 
         Args:
             lb: Lower bounds: n entries as a vector or a column
@@ -85,9 +86,8 @@ class ProbabilisticBox:
         self.ell = int(ell)
         self.epsilon = float(epsilon)
         self.coverage = 1 - self.epsilon
-        from scipy.stats import beta  # here, because it takes long to load
-        # P(X > 1 - epsilon) for X ~ Beta(ell, m + 1 - ell).
-        self.confidence = float(1 - beta.cdf(1 - self.epsilon, self.ell, self.m + 1 - self.ell))
+        from n2v.probabilistic._binomial import calibration_confidence
+        self.confidence = calibration_confidence(self.m, self.ell, self.epsilon)
 
     @classmethod
     def _with_statement(cls, box: Box, epsilon: float, confidence: float,
@@ -99,7 +99,11 @@ class ProbabilisticBox:
         new.m = m
         new.ell = ell
         new.epsilon = epsilon
-        new.coverage = 1 - epsilon
+        if m is None:
+            from n2v.probabilistic._binomial import float_up
+            new.coverage = -float_up(Fraction(epsilon) - 1)
+        else:
+            new.coverage = 1 - epsilon
         new.confidence = confidence
         return new
 
@@ -175,8 +179,9 @@ class ProbabilisticBox:
                 f"ProbabilisticBox.minkowski_sum takes a Box or a ProbabilisticBox, "
                 f"got {type(other).__name__}")
         box = self._box.minkowski_sum(other._box)
-        epsilon = self.epsilon + other.epsilon
-        confidence = self.confidence + other.confidence - 1
+        from n2v.probabilistic._binomial import float_up
+        epsilon = float_up(Fraction(self.epsilon) + Fraction(other.epsilon))
+        confidence = -float_up(1 - Fraction(self.confidence) - Fraction(other.confidence))
         if epsilon >= 1 or confidence <= 0:
             raise ValueError(
                 f"The sum of these two probabilistic boxes supports no statement: by the union "
@@ -258,19 +263,29 @@ class ProbabilisticBox:
         Raises:
             ValueError: If targets cannot be achieved with m <= max_m
         """
-        from scipy.stats import beta  # here, because it takes long to load
-        epsilon = 1 - target_coverage
+        if isinstance(max_m, bool) or not isinstance(max_m, (int, np.integer)):
+            raise ValueError(f"max_m must be an integer, got {max_m!r}")
+        if not 0 < target_coverage < 1:
+            raise ValueError(f"target_coverage must lie in (0, 1), got {target_coverage!r}")
+        epsilon = 1.0 - float(target_coverage)
+        if 1.0 - epsilon < target_coverage:
+            epsilon = float(np.nextafter(epsilon, 0.0))
 
-        # Binary search for minimum m
-        for m in range(10, max_m + 1):
-            ell = m - 1
-            confidence = 1 - beta.cdf(1 - epsilon, ell, m + 1 - ell)
-            if confidence >= target_confidence:
-                return (m, ell, epsilon)
+        from n2v.probabilistic._binomial import calibration_confidence
+        # The confidence of rank m - 1 increases with m.
+        lo, hi = 10, int(max_m) + 1
+        while lo < hi:
+            m = (lo + hi) // 2
+            if calibration_confidence(m, m - 1, epsilon) >= target_confidence:
+                hi = m
+            else:
+                lo = m + 1
+        if lo <= max_m:
+            return (lo, lo - 1, epsilon)
 
         raise ValueError(
-            f"Cannot achieve coverage={target_coverage}, confidence={target_confidence} "
-            f"with m <= {max_m}"
+            f"Cannot achieve target_coverage={target_coverage}, target_confidence={target_confidence} "
+            f"with max_m={max_m}"
         )
 
 

@@ -9,10 +9,24 @@ The OT-CFM training convention is:
 To map data -> latent (Gaussian), we integrate BACKWARDS from t -> 0.
 """
 
+from numbers import Integral
 from typing import List
 
 import torch
 import torch.nn as nn
+
+from n2v.utils.model_preprocessing import model_number_type
+
+
+def _flow_dtype(flow):
+    """Use the flow's floating parameters or buffers when drawing latents."""
+    return model_number_type(flow) if isinstance(flow, nn.Module) else torch.float32
+
+
+def _time_grid(start, end, n_steps, state):
+    if isinstance(n_steps, bool) or not isinstance(n_steps, Integral) or n_steps < 1:
+        raise ValueError(f"n_steps must be a positive integer, got {n_steps!r}")
+    return torch.linspace(start, end, int(n_steps), device=state.device, dtype=state.dtype)
 
 
 def odeint(*args, **kwargs):
@@ -67,7 +81,7 @@ class FlowODE(nn.Module):
         if t == 0.0:
             return y.clone()
 
-        t_span = torch.linspace(t, 0, n_steps, device=y.device)
+        t_span = _time_grid(t, 0, n_steps, y)
 
         def odefunc(t_val, y_val):
             t_batch = t_val.expand(y_val.shape[0])
@@ -110,7 +124,7 @@ class FlowODE(nn.Module):
         if t == 0.0:
             return z.clone()
 
-        t_span = torch.linspace(0, t, n_steps, device=z.device)
+        t_span = _time_grid(0, t, n_steps, z)
 
         def odefunc(t_val, y_val):
             t_batch = t_val.expand(y_val.shape[0])

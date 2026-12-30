@@ -55,7 +55,6 @@ from n2v.probabilistic.flow.scores import BallScore
 from n2v.probabilistic.flow.sets import AffineTransform, ProbabilisticSet
 from n2v.sets import Box, HalfSpace
 from n2v.utils.verify_specification import ProbVerifyConfig, verify_specification
-from tests.known_bugs import known_bug
 
 
 # --------------------------------------------------------------------------- #
@@ -551,11 +550,7 @@ class _BufferOnlyAffine(nn.Module):
     "numpy-callable-float64-output",
     "module-without-parameters-or-buffers",
     "module-with-buffers-only",
-    pytest.param("float64-module", marks=known_bug(
-        13, "flow_reach feeds float32 samples to an nn.Module without casting "
-           "them to the module's dtype, so a float64 model raises a torch "
-           "RuntimeError (mat1 and mat2 must have the same dtype)",
-        raises=RuntimeError)),
+    "float64-module",
 ])
 def test_flow_reach_answers_for_every_kind_of_model(kind):
     """flow_reach accepts any numpy callable and any nn.Module: a callable

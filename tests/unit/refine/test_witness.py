@@ -341,7 +341,6 @@ from n2v.refine.witness import (  # noqa: E402
     preactivation,
     violation_witness_wave,
 )
-from tests.known_bugs import known_bug  # noqa: E402
 
 _GW1 = [[1.0, 0.5], [-0.5, 1.0], [1.0, -1.0]]
 _GB1 = [0.25, -0.125, 2.0]
@@ -557,11 +556,6 @@ def test_witness_wave_alpha_of_a_float32_exact_box_lies_in_the_box():
     assert -0.375 <= alpha[0] <= 0.125
 
 
-@known_bug(19, "violation_witness_wave returns the float32 population iterate "
-           "as alpha, so a predicate box bound that float32 does not hold "
-           "exactly (0.1) is overshot by the float32 rounding although the "
-           "docstring promises a box-feasible alpha; the counterexample check "
-           "then rejects that candidate")
 def test_witness_wave_alpha_lies_in_the_float64_predicate_box():
     """y = alpha over [-0.3, 0.1], unsafe y >= 1: the minimizer of the worst
     margin is the upper bound 0.1; the returned alpha must lie in the float64
@@ -578,9 +572,6 @@ _ROWS_ONLY = (np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
               np.ones((4, 1)))
 
 
-@known_bug(19, "violation_witness_wave promises to fall back to the exact LP "
-           "for a star without a predicate box, but violation_lp reads the box "
-           "to build its bound on t and fails on None", raises=AttributeError)
 def test_witness_wave_falls_back_for_a_star_without_a_box():
     """A star bounded by its rows alone ([-1, 1]**2, no predicate box), unsafe
     y0 <= 0: the exact fallback's optimum is t = -1."""
@@ -591,9 +582,6 @@ def test_witness_wave_falls_back_for_a_star_without_a_box():
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
-@known_bug(19, "violation_witness_wave sends a star with an infinite predicate "
-           "box to the population solve instead of the exact fallback its "
-           "docstring promises, and returns a NaN witness")
 def test_witness_wave_falls_back_for_a_star_with_an_infinite_box():
     """The same star with an infinite predicate box: a finite witness of the
     polytope with t = -1, not NaN."""
@@ -603,6 +591,12 @@ def test_witness_wave_falls_back_for_a_star_with_an_infinite_box():
     (alpha, t), = violation_witness_wave([S], spec, device="cpu")
     assert np.all(np.isfinite(alpha)) and np.all(np.abs(alpha) <= 1.0 + 1e-9)
     assert t == pytest.approx(-1.0, abs=1e-9)
+
+
+def test_dual_prune_declines_an_infinite_predicate_box():
+    star = Star(*_ROWS_ONLY, [-np.inf, -1.], [np.inf, 1.])
+    spec = LinearSpec([[1., 0.]], [-2.])
+    assert certified_prune_wave([star], spec, device="cpu") == [False]
 
 
 def test_dual_prune_includes_rounding_for_points_and_segments():

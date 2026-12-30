@@ -24,7 +24,6 @@ import n2v.utils.lpsolver_gpu as lpg
 from n2v.utils.lpsolver_gpu import (
     solve_lp_batch_gpu, solve_lp_population_gpu, solve_lp_primal_population_gpu)
 from tests._oracles.rational import vertices
-from tests.known_bugs import known_bug
 
 
 def _cuda_timing_used(*args, **kwargs):
@@ -153,9 +152,6 @@ def test_batch_of_no_objectives_returns_no_bounds():
     assert solve_lp_batch_gpu([], device="cpu") == []
 
 
-@known_bug(17, "solve_lp_batch_gpu with no objectives returns [] even when "
-               "return_duals=True, where the docstring promises the pair "
-               "(bounds, duals); a caller that unpacks the pair fails")
 def test_batch_of_no_objectives_with_duals_returns_the_pair():
     """``return_duals=True`` returns ``(bounds, duals)``, also for an empty
     batch (both empty)."""
@@ -287,6 +283,13 @@ def test_cold_descent_never_returns_a_bound_worse_than_the_box_bound():
         tol = _f32_tolerance(c, np.zeros(len(b)), A, b, lb, ub)
         worse = (float(box) - v) if minimize else (v - float(box))
         assert worse <= tol, (c.tolist(), minimize, v, float(box))
+
+
+def test_primal_population_keeps_nonrepresentable_box_ends():
+    lb = np.array([[-0.1, 0.1]])
+    x = solve_lp_primal_population_gpu(np.zeros((1, 1, 2)), np.zeros((1, 1)), lb, lb,
+                                       np.ones((1, 2)), device="cpu", max_iters=1)
+    np.testing.assert_array_equal(x, lb)
 
 
 def test_primal_population_points_lie_in_their_boxes():

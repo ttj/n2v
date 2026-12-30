@@ -11,7 +11,7 @@ import numpy as np
 from n2v.probabilistic import conformal_reach
 from n2v.probabilistic.dimensionality.deflation_pca import DeflationPCA
 from n2v.sets import Box
-from tests.known_bugs import DID_NOT_RAISE, known_bug
+from tests.known_bugs import known_bug
 
 
 class TestDeflationPCAFit:
@@ -415,7 +415,7 @@ class TestDeflationPCACompareWithSklearn:
 # ---------------------------------------------------------------------------
 # Data whose principal directions are known
 # exactly, the stored mean and components as conformal_reach reads them, the
-# options, the branches of the ascent, the public route, and today's defects.
+# options, the branches of the ascent, the public route, and refusals.
 # ---------------------------------------------------------------------------
 
 def _hadamard(k):
@@ -639,18 +639,13 @@ class TestDeflationPCAOptionsAndBranches:
         assert np.all(gaps <= _DEFAULT_COS_SLACK), f"1 - |cos| = {gaps}"
 
 
-class TestDeflationPCADefects:
-    """Defects of today's library, each with its passing neighbour."""
+class TestDeflationPCASizesAndScales:
+    """Large widths, small scales, and arrays that fit() and transform() must refuse."""
 
-    @known_bug(13, "DeflationPCA.fit crashes with UnboundLocalError when t < n and t*n >= 1e8 (the regime the class is "
-                   "written for, reached from conformal_reach with pca_components on wide outputs): the Gram flag "
-                   "use_gram = (t < n) stays on although the Gram matrix is only built when t*n < 1e8",
-               raises=UnboundLocalError)
     def test_fit_answers_when_samples_times_dimension_reach_1e8(self):
         """t = 10 samples in n = 10**7 dimensions (t*n = 1e8), held in float32 (400 MB) to keep the case small: rank-1
         data 3 + s_i u with u a dyadic unit vector, so the data, their mean and the centred data are exact and the
-        principal direction is u. The 1e8 entries are what the defect needs; the case crashes within a second today
-        and takes a few seconds once the fit answers. The neighbour with t*n < 1e8 is the Gram branch case of
+        principal direction is u. At this size the fit builds no Gram matrix. The branch with one is a case of
         TestDeflationPCAPrincipalDirectionsOracle."""
         t, n = 10, 10_000_000
         u = np.zeros(n, dtype=np.float32)
@@ -661,9 +656,6 @@ class TestDeflationPCADefects:
         pca = DeflationPCA(n_components=1, max_iter=50).fit(X)
         assert 1.0 - abs(float(pca.components_[0].astype(np.float64) @ u_unit)) <= 1e-6
 
-    @known_bug(13, "DeflationPCA.fit with t < n builds the n-by-n matrix Z^T Z (n^2 8 bytes, 80 GB for n = 100000; the "
-                   "measured peak is twice that, 64 MB for t = 5 samples in n = 2000 dimensions), the O(n^2) memory the "
-                   "class docstring says deflation avoids")
     def test_fit_memory_grows_with_samples_times_dimension_not_dimension_squared(self):
         """The class promises PCA without the n-by-n covariance: for t = 5 samples in n = 2000 dimensions (80 kB of
         data), the peak memory numpy reports to tracemalloc during fit stays below 16 times the data plus 1 MB (a
@@ -702,21 +694,17 @@ class TestDeflationPCADefects:
         assert max(worst) <= _DEFAULT_COS_SLACK, f"1 - |cos| per start: {worst}"
 
     @pytest.mark.parametrize("width", [
-        pytest.param(1, marks=known_bug(
-            13, "DeflationPCA.transform answers for a width-1 array after a fit in several dimensions: X - mean_ "
-                "broadcasts the column across all coordinates", raises=DID_NOT_RAISE)),
+        1,
         2,
     ])
     def test_transform_refuses_a_width_that_does_not_fit(self, width):
-        """After a fit in 4 dimensions, transform of an array of another width must refuse with ValueError. Width 2
-        refuses today (numpy cannot broadcast it) and is the passing neighbour."""
+        """After a fit in 4 dimensions, transform of an array of another width must refuse with ValueError. Width 1
+        would broadcast in numpy."""
         X, _ = _principal_data(16, 4, (8.0, 4.0, 2.0), np.array([10.5, -20.25, 0.75, 100.0]))
         pca = DeflationPCA(n_components=2).fit(X)
         with pytest.raises(ValueError):
             pca.transform(np.ones((3, width)))
 
-    @known_bug(13, "DeflationPCA.fit on an empty array (0 rows) answers a NaN mean and no component instead of "
-                   "refusing", raises=DID_NOT_RAISE)
     def test_fit_refuses_an_empty_training_set(self):
         """fit on zero rows must refuse with ValueError: the mean of nothing is undefined. NumPy's warnings about the
         empty mean and fit's own warning about the clamp are silenced so that the refusal is what is checked. The

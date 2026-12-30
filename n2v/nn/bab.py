@@ -27,6 +27,7 @@ from typing import Callable, List, Optional, Sequence
 
 import numpy as np
 
+from n2v.errors import UnsupportedError
 from n2v.utils.lpsolver import LPFailure, _bound_lp_solver, _lp_pad
 from n2v.utils.model_preprocessing import refuse_changed_forward
 from n2v.utils.ns_certificate import require_gradual_underflow
@@ -72,6 +73,11 @@ def star_input_sensitivity(reach_sets, spec, n_input: int) -> Optional[np.ndarra
     score = np.zeros(n_input)
     for s in reach_sets:
         if not isinstance(s, Star) or s.num_generators < n_input:
+            return None
+        # from_bounds starts C with I and -I, one column per varying input.
+        # Appended relaxation columns cannot replace a missing input.
+        if (s.C.shape[0] < 2 * n_input or not np.all(s.C.diagonal()[:n_input] == 1)
+                or not np.all(s.C.diagonal(-n_input)[:n_input] == -1)):
             return None
         G = s.V[:, 1:1 + n_input]          # (dim, n_input) input-pred generators
         for H in groups:                    # H.G: (rows, dim)
@@ -148,6 +154,8 @@ def verify_bab(
         sensitivity_fn / branch: branching heuristic (see module docstring).
         max_nodes / timeout_s: budget; exhausting it yields UNKNOWN.
     """
+    if branch not in ("sensitivity", "widest"):
+        raise ValueError(f"expected branch='sensitivity' or 'widest', got {branch!r}")
     require_gradual_underflow()
     bound_fn = bound_fn or _default_bound_fn
     clock = _clock or time.monotonic
@@ -312,6 +320,10 @@ def verify_bab_relu(
     from n2v.sets import Star
     from n2v.utils.falsify import falsify as _falsify
 
+    from torch.nn import Sequential
+
+    if not isinstance(model, Sequential):
+        raise UnsupportedError(f"expected an nn.Sequential, got model={type(model).__name__}")
     if not 0.0 < relax_factor <= 1.0:
         raise ValueError(
             f"verify_bab_relu: relax_factor must be in (0, 1], got {relax_factor}")

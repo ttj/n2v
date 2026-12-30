@@ -20,7 +20,6 @@ from n2v.probabilistic.surrogates.clipping_block import (
     _project_single_standalone,
 )
 from n2v.sets import Box
-from tests.known_bugs import DID_NOT_RAISE, known_bug
 
 
 class TestNaiveSurrogateFit:
@@ -548,7 +547,7 @@ class TestEdgeCases:
 # ---------------------------------------------------------------------------
 # Independent oracles for the projection,
 # the bounds as the conformal box uses them, the state kept between calls,
-# the public route through conformal_reach, refusals, and today's defects.
+# the public route through conformal_reach, and refusals.
 # ---------------------------------------------------------------------------
 
 # A right triangle with legs of different lengths (4 along x, 2 along y) and its corner at (-1, -0.5), so that
@@ -705,10 +704,6 @@ class TestNaiveSurrogateValues:
         np.testing.assert_array_equal(lb, mean)
         np.testing.assert_array_equal(ub, mean)
 
-    @known_bug(13, "NaiveSurrogate.predict does not check the width of the outputs against the fitted dimension: it "
-                   "answers rows of the fitted width for outputs of another width (and compute_errors broadcasts a "
-                   "width-1 array into wrong errors), where ClippingBlockSurrogate refuses with ValueError",
-               raises=DID_NOT_RAISE)
     def test_predict_refuses_outputs_of_another_width(self):
         """predict of outputs whose width is not the fitted one must refuse with ValueError, as the clipping block does
         (`TestClippingBlockSurrogatePredict::test_predict_raises_if_wrong_dimension` is the passing neighbour). Catches a
@@ -719,14 +714,12 @@ class TestNaiveSurrogateValues:
             surrogate.predict(np.zeros((4, 2)))
 
     @pytest.mark.parametrize("kind", [
-        pytest.param("naive", marks=known_bug(
-            13, "NaiveSurrogate.fit on an empty training set (0 rows) answers a NaN centre instead of refusing",
-            raises=DID_NOT_RAISE)),
+        "naive",
         "clipping_block",
     ])
     def test_fit_refuses_an_empty_training_set(self, kind):
         """fit on zero training outputs must refuse with ValueError: the mean or the hull of nothing is undefined, and
-        a NaN centre turns every later box into NaN. The clipping block refuses today and is the passing neighbour.
+        a NaN centre turns every later box into NaN.
         NumPy's warning about an empty mean is silenced here so that the refusal itself is what is checked."""
         surrogate = NaiveSurrogate() if kind == "naive" else ClippingBlockSurrogate(n_workers=1)
         with warnings.catch_warnings():
@@ -868,12 +861,8 @@ class TestClippingBlockSingleRowsAndOptions:
         assert (batched.batch_size, batched.n_workers, batched.verbose) == (3, 1, True)
 
     @pytest.mark.parametrize("batch_size", [
-        pytest.param(0, marks=known_bug(
-            13, "BatchedClippingBlockSurrogate does not check batch_size: 0 crashes predict with ZeroDivisionError "
-                "instead of a refusal", raises=ZeroDivisionError)),
-        pytest.param(-1, marks=known_bug(
-            13, "BatchedClippingBlockSurrogate does not check batch_size: -1 makes predict return all-zero "
-                "projections, which are not points of the hull, instead of refusing", raises=DID_NOT_RAISE)),
+        0,
+        -1,
         1,
     ])
     def test_batch_size_must_be_positive(self, batch_size):
@@ -894,10 +883,7 @@ class TestClippingBlockSingleRowsAndOptions:
 
     @pytest.mark.parametrize("dtype", [
         np.float64,
-        pytest.param(np.int64, marks=known_bug(
-            13, "ClippingBlockSurrogate.predict allocates its result with the dtype of the outputs (np.zeros_like), so "
-                "the projections of integer outputs are truncated to integers: (4, 4) onto the hull of (0, 0), (5, 0), "
-                "(0, 5) gives (2, 2), at L-infinity distance 2, instead of (2.5, 2.5) at distance 1.5")),
+        np.int64,
     ])
     def test_projection_of_integer_data_is_the_nearest_point(self, dtype):
         """Training outputs and outputs held in an integer array are projected as the same values in floating point:
@@ -1061,3 +1047,10 @@ class TestConformalReachRouteSoundness:
         slack = 1e-12 * (1.0 + np.abs(calibration) + scale)
         escape = np.maximum(lb - calibration, calibration - ub) - slack
         assert np.all(escape <= 0.0), f"{int(np.sum(np.any(escape > 0, axis=1)))} calibration outputs outside the box"
+
+
+def test_batched_projection_of_unsigned_rows_keeps_fractions():
+    surrogate = BatchedClippingBlockSurrogate(batch_size=1, n_workers=1)
+    surrogate.fit(np.array([[0, 0], [5, 0], [0, 5]], dtype=np.uint8))
+    points = np.array([[4, 4], [1, 1]], dtype=np.uint8)
+    np.testing.assert_allclose(surrogate.predict(points), [[2.5, 2.5], [1, 1]])

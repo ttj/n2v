@@ -6,6 +6,10 @@ for Safety-Critical ATC Speech Recognition" (TMLR 2026): with N = 1000 draws,
 beta = 1e-6 and tolerance tau = 0.05, a certificate survives up to 20 violations.
 """
 
+import math
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
+from fractions import Fraction
+
 import numpy as np
 import pytest
 import torch
@@ -14,6 +18,7 @@ from scipy.stats import binom
 
 import n2v
 from n2v.nn import NeuralNetwork
+from n2v.probabilistic._binomial import power
 from n2v.probabilistic import (
     ClopperPearsonConfig,
     ClopperPearsonReachConfig,
@@ -84,6 +89,34 @@ class TestUpperLimit:
     def test_scalar_in_scalar_out(self):
         assert isinstance(clopper_pearson_upper(1, 10, 0.1), float)
         assert clopper_pearson_upper([0, 1], 10, 0.1).shape == (2,)
+
+
+@pytest.mark.parametrize("beta", [1e-20, 1e-6, 0.05, 0.5, 0.99])
+def test_upper_endpoints_bound_the_binomial_tail(beta):
+    n = 31
+    for k, value in enumerate(clopper_pearson_upper(np.arange(n), n, beta)):
+        p = Fraction(value)
+        assert sum(math.comb(n, j) * p**j * (1 - p)**(n - j) for j in range(k + 1)) <= beta
+
+
+@pytest.mark.parametrize("beta", [1e-20, 1e-6, 0.05, 0.5, 0.99])
+def test_lower_endpoints_bound_the_binomial_tail(beta):
+    n = 31
+    for k, value in enumerate(clopper_pearson_lower(np.arange(1, n + 1), n, beta), start=1):
+        p = Fraction(value)
+        assert sum(math.comb(n, j) * p**j * (1 - p)**(n - j) for j in range(k, n + 1)) <= beta
+
+
+@pytest.mark.parametrize("base,n,rounding,side", [
+    ("0.306245", 2, ROUND_CEILING, 1), ("0.262276", 7, ROUND_CEILING, 1),
+    ("0.928026", 4, ROUND_FLOOR, -1), ("0.853621", 3, ROUND_FLOOR, -1)])
+def test_a_power_lies_on_the_side_of_the_rounding(base, n, rounding, side):
+    """Python's own power of these numbers lies on the wrong side."""
+    with localcontext(prec=6, rounding=rounding):
+        exact = Fraction(base) ** n
+        assert (Fraction(Decimal(base) ** n) - exact) * side < 0
+        assert (Fraction(power(Decimal(base), n)) - exact) * side >= 0
+        assert power(Decimal("0.5"), 3) == Decimal("0.125")  # an exact power stays exact
 
 
 class TestSampleDesign:

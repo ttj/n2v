@@ -35,7 +35,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from n2v.probabilistic.flow.ode import odeint
+from n2v.probabilistic.flow.ode import _time_grid, odeint
 
 
 def exact_trace(v_func, t_batch: Tensor, x: Tensor) -> Tensor:
@@ -119,7 +119,7 @@ class LogDetFlowScore:
         """
         self.flow_model = flow_model
         self.t = float(t)
-        self.n_steps = int(n_steps)
+        self.n_steps = n_steps
         self.method = str(method)
         self.atol = float(atol)
         self.rtol = float(rtol)
@@ -160,7 +160,7 @@ class LogDetFlowScore:
         psi0 = y
         L0 = torch.zeros(batch, device=device, dtype=dtype)
 
-        t_span = torch.linspace(self.t, 0.0, self.n_steps, device=device, dtype=dtype)
+        t_span = _time_grid(self.t, 0.0, self.n_steps, y)
 
         if self.method in ('rk4', 'euler'):
             trajectory = odeint(odefunc, (psi0, L0), t_span, method=self.method)

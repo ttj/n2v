@@ -1233,3 +1233,38 @@ class TestScenarioRefusals:
             verify_robustness(flow, 1.0, 0, 3, 0.01, 0.99, 10, 0.01,
                               latent_samples=np.zeros(shape))
         assert flow.calls == []
+
+
+def test_preimage_has_no_float32_point_in_singleton():
+    from n2v.probabilistic.flow.scenario_verify import preimage_search
+
+    bound = np.array([0.1])
+    result = preimage_search(lambda x: x, bound, (bound, bound), n_restarts=1, n_steps=1)
+    assert not result.found and result.x is None
+
+
+def test_joint_scenario_bound_rounds_outward_for_double_flow():
+    from fractions import Fraction
+    from n2v.probabilistic.flow.scenario_verify import verify_robustness
+
+    class DoubleFlow(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("shift", torch.tensor([10., 0.], dtype=torch.float64))
+
+        def inverse(self, z, **kwargs):
+            assert z.dtype == self.shift.dtype
+            return z + self.shift
+
+    r = verify_robustness(DoubleFlow(), 1., 0, 2, 0.01, 0.99, 20, 0.001)
+    assert r.verified
+    assert Fraction(r.epsilon_total) >= 1 - (1 - Fraction(0.01)) * (1 - Fraction(r.epsilon_2))
+    assert Fraction(r.delta_total) <= Fraction(0.99) * (1 - Fraction(0.001))
+
+
+def test_chi_radius_survives_underflow_of_its_square(monkeypatch):
+    from n2v.probabilistic.flow.scenario_verify import sample_truncated_gaussian_ball
+
+    monkeypatch.setattr(np.random, "rand", lambda n: np.full(n, 2.0 ** -53))
+    samples = sample_truncated_gaussian_ball(q=1e-150, dim=1, n_samples=8, method="chi")
+    assert np.all((0 < np.abs(samples)) & (np.abs(samples) <= 1e-150))

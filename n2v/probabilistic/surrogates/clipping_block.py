@@ -121,7 +121,13 @@ class ClippingBlockSurrogate(Surrogate):
         if training_outputs.ndim == 1:
             training_outputs = training_outputs.reshape(1, -1)
 
-        self.vertices = training_outputs.copy()  # Shape: (t, n)
+        if training_outputs.ndim != 2 or not training_outputs.size:
+            raise ValueError(f"Expected nonempty training_outputs, got shape {training_outputs.shape}")
+
+        if training_outputs.dtype.kind in "biu":
+            self.vertices = training_outputs.astype(float)
+        else:
+            self.vertices = training_outputs.copy()
         self.n_samples, self.n_dim = self.vertices.shape
 
         # Compute bounds of convex hull (element-wise min/max of vertices)
@@ -129,6 +135,16 @@ class ClippingBlockSurrogate(Surrogate):
         self.ub = np.max(self.vertices, axis=0)  # Shape: (n,)
 
         self._is_fitted = True
+
+    def _projection_inputs(self, outputs: np.ndarray) -> np.ndarray:
+        """Prepare rows for signed LP coefficients and fractional projections."""
+        if not self._is_fitted:
+            raise RuntimeError("Surrogate must be fitted before predicting")
+        if outputs.ndim == 1:
+            outputs = outputs.reshape(1, -1)
+        if outputs.ndim != 2 or outputs.shape[1] != self.n_dim:
+            raise ValueError(f"Expected outputs of dimension {self.n_dim}, got shape {outputs.shape}")
+        return outputs.astype(float) if outputs.dtype.kind in "biu" else outputs
 
     def predict(self, outputs: np.ndarray) -> np.ndarray:
         """
@@ -138,20 +154,11 @@ class ClippingBlockSurrogate(Surrogate):
             outputs: Array of shape (m, n)
 
         Returns:
-            Projected outputs of shape (m, n)
+            Projected outputs of shape (m, n). Integer inputs give floating-point projections.
         """
-        if not self._is_fitted:
-            raise RuntimeError("Surrogate must be fitted before predicting")
-
-        if outputs.ndim == 1:
-            outputs = outputs.reshape(1, -1)
-
-        m, n = outputs.shape
-        if n != self.n_dim:
-            raise ValueError(f"Output dimension {n} doesn't match fitted dimension {self.n_dim}")
-
-        # Project each output in parallel
-        projections = np.zeros_like(outputs)
+        outputs = self._projection_inputs(outputs)
+        m = outputs.shape[0]
+        projections = np.empty_like(outputs)
 
         if self.n_workers > 1 and m > 1:
             vertices = self.vertices
@@ -289,7 +296,9 @@ class BatchedClippingBlockSurrogate(ClippingBlockSurrogate):
                 ClippingBlockSurrogate (n_workers, verbose).
         """
         super().__init__(**kwargs)
-        self.batch_size = batch_size
+        if isinstance(batch_size, bool) or not isinstance(batch_size, (int, np.integer)) or batch_size <= 0:
+            raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+        self.batch_size = int(batch_size)
 
     def predict(self, outputs: np.ndarray) -> np.ndarray:
         """
@@ -299,16 +308,11 @@ class BatchedClippingBlockSurrogate(ClippingBlockSurrogate):
             outputs: Array of shape (m, n)
 
         Returns:
-            Projected outputs of shape (m, n)
+            Projected outputs of shape (m, n). Integer inputs give floating-point projections.
         """
-        if not self._is_fitted:
-            raise RuntimeError("Surrogate must be fitted before predicting")
-
-        if outputs.ndim == 1:
-            outputs = outputs.reshape(1, -1)
-
-        m, n = outputs.shape
-        projections = np.zeros_like(outputs)
+        outputs = self._projection_inputs(outputs)
+        m = outputs.shape[0]
+        projections = np.empty_like(outputs)
 
         n_batches = (m + self.batch_size - 1) // self.batch_size
 

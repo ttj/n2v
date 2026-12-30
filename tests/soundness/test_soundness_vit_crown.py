@@ -66,7 +66,6 @@ import torch.nn as nn
 from n2v.nn import crown_reach as cr
 from n2v.nn import vit_crown as vc
 from tests._oracles import rational as rat
-from tests.known_bugs import DID_NOT_RAISE, known_bug
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BENCH_MODEL = os.path.join(REPO, "benchmarks", "vit_vnncomp2023", "model.py")
@@ -557,10 +556,7 @@ def test_eps_box_is_the_normalised_clipped_ball(eps):
 
 @pytest.mark.parametrize("slack", [
     "float64",
-    pytest.param("exact", marks=known_bug(
-        7, "eps_box computes the normalised ends (x -+ eps - mean) / std rounded "
-           "to nearest, so about half of them lie one ulp inside the exact "
-           "normalised ball and the box misses its boundary")),
+    "exact",
 ])
 def test_eps_box_holds_the_exact_normalised_ball(slack):
     """On a dyadic image (multiples of 1/256) with eps = 1/64 the clipped
@@ -588,10 +584,7 @@ def test_eps_box_holds_the_exact_normalised_ball(slack):
 
 @pytest.mark.parametrize("shape", [
     "hwc",
-    pytest.param("flat", marks=known_bug(
-        23, "eps_box on a flat image of 3072 values answers with a box of 9216 "
-            "values (every value normalised with all three channel statistics) "
-            "instead of refusing the shape", raises=DID_NOT_RAISE)),
+    "flat",
 ])
 def test_eps_box_refuses_an_image_that_is_not_channels_first(shape):
     """The documented input is a raw (3, 32, 32) image. An image in (h, w, c)
@@ -622,8 +615,6 @@ def test_margin_spec_has_one_row_per_other_class():
         assert {tuple(r) for r in np.asarray(C, dtype=float)} == expected, f"label {label}"
 
 
-@known_bug(23, "margin_spec of a label outside 0 to 9 crashes with IndexError "
-               "instead of refusing the label", raises=IndexError)
 def test_margin_spec_refuses_a_label_outside_the_ten_classes():
     """Label 10 does not exist: the property cannot be stated."""
     with pytest.raises(ValueError):
@@ -862,11 +853,7 @@ def test_verify_halfspace_group_safe_on_an_affine_network(options):
 
 @pytest.mark.parametrize("length", [
     "longer",
-    pytest.param("shorter", marks=known_bug(
-        23, "verify_halfspace_group_safe (crown_margins) broadcasts a threshold "
-            "vector shorter than the rows of G, so a group of two rows with one "
-            "threshold is answered with that threshold for both rows instead of "
-            "refused", raises=DID_NOT_RAISE)),
+    "shorter",
 ])
 def test_a_group_whose_thresholds_do_not_match_its_rows_is_refused(length):
     """G has two rows; g has three (``longer``) or one (``shorter``) entries.

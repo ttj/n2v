@@ -38,6 +38,9 @@ from typing import Optional
 import numpy as np
 import torch
 
+from n2v.probabilistic.flow.ode import _flow_dtype
+from n2v.utils.model_preprocessing import model_device
+
 
 @dataclass
 class ISResult:
@@ -105,14 +108,8 @@ def _push_through_flow(
     #
     # Test doubles may not be nn.Module instances (no .parameters()); in
     # that case we leave ``z`` on its current device and trust the mock.
-    flow_device = None
-    if hasattr(flow_ode, 'parameters'):
-        try:
-            flow_device = next(flow_ode.parameters()).device
-        except StopIteration:
-            flow_device = None
-    if flow_device is not None:
-        z = z.to(flow_device)
+    if isinstance(flow_ode, torch.nn.Module):
+        z = z.to(model_device(flow_ode))
     with torch.no_grad():
         y = flow_ode.inverse(
             z, t=t, n_steps=n_steps,
@@ -186,10 +183,10 @@ def is_tilted_estimate_halfspace_mass(
     # 1-2. Sample z ~ N(0, I) and push through the flow inverse, in chunks
     # to bound memory.
     all_y = np.empty((n_samples, dim), dtype=np.float64)
-    z_all = rng.standard_normal((n_samples, dim)).astype(np.float32)
+    z_all = torch.as_tensor(rng.standard_normal((n_samples, dim)), dtype=_flow_dtype(flow_ode))
     for start in range(0, n_samples, chunk_size):
         stop = min(start + chunk_size, n_samples)
-        z_chunk = torch.from_numpy(z_all[start:stop])
+        z_chunk = z_all[start:stop]
         y_chunk = _push_through_flow(
             flow_ode, z_chunk, t=t, n_steps=n_ode_steps,
             method=ode_method, atol=ode_atol, rtol=ode_rtol,

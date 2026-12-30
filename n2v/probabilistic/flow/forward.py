@@ -13,7 +13,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v.utils.model_preprocessing import refuse_training_mode
+from n2v.utils.model_preprocessing import model_number_type, refuse_training_mode
 
 BATCH_SIZE = 1000
 
@@ -28,12 +28,12 @@ def forward_in_equal_batches(
     with copies of the last row, and their outputs are dropped.
 
     Args:
-        model: A PyTorch module, which runs on its own device, or a function from a
-            NumPy array to a NumPy array.
+        model: A PyTorch module, which runs on its own device in its floating
+            type, or a function from a NumPy array to a NumPy array.
         x: The samples, one per row.
 
     Returns:
-        One row per sample: on the device of a module, or in float32 on the CPU for
+        One float32 row per sample on the module's device, or on the CPU for
         a function. The rows share no memory with an array of the model.
 
     Raises:
@@ -46,13 +46,13 @@ def forward_in_equal_batches(
     if missing:
         x = torch.cat([x, x[-1:].expand(missing, *x.shape[1:])])
     if isinstance(model, nn.Module):
-        x = x.to(_device(model))
+        x = x.to(device=_device(model), dtype=model_number_type(model))
         with torch.no_grad():
             outputs = [model(batch.clone()).clone() for batch in x.split(BATCH_SIZE)]
     else:
         outputs = [torch.tensor(model(batch.detach().cpu().numpy().copy()), dtype=torch.float32)
                    for batch in x.split(BATCH_SIZE)]
-    return torch.cat(outputs)[:n]
+    return torch.cat(outputs)[:n].float()
 
 
 def _device(model: nn.Module) -> torch.device:

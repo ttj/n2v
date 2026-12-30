@@ -31,6 +31,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from n2v.probabilistic._binomial import binomial_limit
 from n2v.probabilistic._draws import check_dtype, draw_type, draw_uniform, question
 from n2v.probabilistic.conformal_reach import _batched_inference
 from n2v.sets.box import Box
@@ -87,27 +88,28 @@ def clopper_pearson_upper(k, n: int, beta: float):
         beta: Allowed failure probability of the bound, in ``(0, 1)``.
 
     Returns:
-        The ``1 - beta`` quantile of ``Beta(k + 1, n - k)``, and 1 when ``k == n``.
+        The ``1 - beta`` quantile of ``Beta(k + 1, n - k)``, rounded outward, and 1 when ``k == n``.
 
     Example:
         >>> round(clopper_pearson_upper(0, 1000, 1e-6), 4)
         0.0137
     """
-    from scipy.stats import beta as _beta_dist  # here, because it takes long to load
-    k = _check_counts(k, n, beta)
-    n = int(n)
-    out = np.where(k == n, 1.0, _beta_dist.isf(beta, k + 1, np.maximum(n - k, 1)))
-    return float(out) if out.ndim == 0 else out
+    return _limits(k, n, beta, lower=False)
 
 
 def clopper_pearson_lower(k, n: int, beta: float):
-    """Lower confidence limit: the violation probability is below it with
-    probability at most ``beta``. See :func:`clopper_pearson_upper`."""
-    from scipy.stats import beta as _beta_dist  # here, because it takes long to load
-    k = _check_counts(k, n, beta)
-    n = int(n)
-    out = np.where(k == 0, 0.0, _beta_dist.ppf(beta, np.maximum(k, 1), n - k + 1))
-    return float(out) if out.ndim == 0 else out
+    """Lower confidence limit, rounded down. The violation probability is below
+    it with probability at most ``beta``. See :func:`clopper_pearson_upper`."""
+    return _limits(k, n, beta, lower=True)
+
+
+def _limits(k, n, beta, lower):
+    counts = _check_counts(k, n, beta)
+    if counts.ndim == 0:
+        return binomial_limit(counts, n, beta, lower=lower)
+    unique, index = np.unique(counts, return_inverse=True)
+    limits = [binomial_limit(i, n, beta, lower=lower) for i in unique]
+    return np.asarray(limits)[index].reshape(counts.shape)
 
 
 def _max_violations(bound, n, beta, tau):

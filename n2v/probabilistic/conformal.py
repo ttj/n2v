@@ -12,6 +12,8 @@ from typing import Optional
 
 import numpy as np
 
+from n2v.probabilistic._binomial import calibration_confidence
+
 
 @dataclass
 class ConformalGuarantee:
@@ -48,14 +50,13 @@ def compute_confidence(m: int, ell: int, epsilon: float) -> float:
         epsilon: Miscoverage level
 
     Returns:
-        Confidence level δ₂
+        Confidence level δ₂, rounded down.
 
     Example:
         >>> compute_confidence(m=8000, ell=7999, epsilon=0.001)
         0.9970...
     """
-    from scipy.stats import beta  # here, because it takes long to load
-    return 1 - beta.cdf(1 - epsilon, ell, m + 1 - ell)
+    return calibration_confidence(m, ell, epsilon)
 
 
 def compute_normalization(
@@ -243,7 +244,7 @@ def conformal_inference(
         inflation = np.nextafter(compute_inflation(tau, np.nextafter(threshold, np.inf)), np.inf)
 
     # Step 5: Compute guarantee
-    coverage = 1 - epsilon
+    coverage = 1 - float(epsilon)
     confidence = compute_confidence(m, ell, epsilon)
 
     return ConformalGuarantee(

@@ -135,8 +135,6 @@ class TestScoreAgnosticEmpiricalCoverage:
 from fractions import Fraction  # noqa: E402
 from math import comb  # noqa: E402
 
-from tests.known_bugs import DID_NOT_RAISE, known_bug  # noqa: E402
-
 
 def _binomial_tail(m, ell, epsilon):
     """P(Bin(m, 1 - epsilon) <= ell - 1) in fractions; 0 for ell <= 0 and 1
@@ -148,18 +146,13 @@ def _binomial_tail(m, ell, epsilon):
 
 class TestRankOutsideOneToM:
     @pytest.mark.parametrize("ell", [
-        pytest.param(0, id="ell=0", marks=known_bug(
-            13, "calibrate(scores, 0) returns the largest score (index -1) "
-                "although no 0-th smallest score exists", raises=DID_NOT_RAISE)),
-        pytest.param(6, id="ell=m+1", marks=known_bug(
-            23, "calibrate(scores, m + 1) raises IndexError instead of a "
-                "ValueError naming the rank", raises=IndexError)),
+        pytest.param(0, id="ell=0"),
+        pytest.param(6, id="ell=m+1"),
     ])
     def test_calibrate_refuses_a_rank_outside_one_to_m(self, ell):
         """There is no ell-th smallest of m = 5 scores for ell = 0 or
-        ell = 6; calibrate must say so with ValueError. Today ell = 0 wraps
-        to the largest score, a threshold for a rank the guarantee is not
-        computed for (a caller thinking in 0-based ranks gets it silently)."""
+        ell = 6; calibrate must say so with ValueError. The index
+        -1 would give the largest score, a threshold for another rank."""
         from n2v.probabilistic.flow.calibrate import calibrate
 
         with pytest.raises(ValueError):
@@ -167,20 +160,15 @@ class TestRankOutsideOneToM:
 
     @pytest.mark.parametrize("ell", [
         pytest.param(5, id="ell=m"),
-        pytest.param(0, id="ell=0", marks=known_bug(
-            13, "compute_guarantee with ell = 0 answers a NaN confidence "
-                "instead of refusing or answering the limit 0")),
-        pytest.param(6, id="ell=m+1", marks=known_bug(
-            13, "compute_guarantee with ell = m + 1 answers a NaN confidence "
-                "instead of refusing or answering the limit 1")),
+        pytest.param(0, id="ell=0"),
+        pytest.param(6, id="ell=m+1"),
     ])
     def test_compute_guarantee_at_and_beyond_the_ends_of_the_rank(self, ell):
         """For ell in [1, m] the confidence is the binomial tail
         P(Bin(m, 1 - epsilon) <= ell - 1) (here m = 5, the end ell = m).
         Outside, compute_guarantee must refuse with ValueError or answer the
         limit of the tail: 0 for ell = 0 (a threshold below every score) and
-        1 for ell = m + 1 (a threshold above every score). Today it answers
-        NaN, which the set then states as its confidence."""
+        1 for ell = m + 1 (a threshold above every score)."""
         from n2v.probabilistic.flow.calibrate import compute_guarantee
 
         m, epsilon = 5, 0.25

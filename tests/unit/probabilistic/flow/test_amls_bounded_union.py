@@ -238,3 +238,24 @@ def test_max_levels_caps_union_loop():
     # fewer if it terminated early); uncapped run uses more.
     assert capped.levels_used <= 2
     assert uncapped.levels_used >= capped.levels_used
+
+
+def test_proposal_on_rounded_radius_is_outside_the_original_ball(monkeypatch):
+    from n2v.probabilistic.flow import amls_bounded
+
+    def origins(q, dim, n_samples):
+        return np.zeros((n_samples, dim))
+
+    def steps(*shape, device, dtype, generator):
+        return torch.ones(*shape, device=device, dtype=dtype)
+
+    monkeypatch.setattr(amls_bounded, "sample_truncated_gaussian_ball", origins)
+    monkeypatch.setattr(torch, "randn", steps)
+    hs = _hs([-1.], -1.)
+    options = dict(q=np.nextafter(1., 0.), n_samples_per_level=20, mcmc_step_size=1.,
+                   n_mcmc_steps=1, max_levels=2, seed=1, device="cpu")
+    single = amls_bounded_estimate_halfspace_mass(_IdentityFlow(), hs, **options)
+    union = amls_bounded_estimate_union_mass(_IdentityFlow(), [hs], **options)
+    for result in (single, union):
+        assert not result.detected_unsafe
+        np.testing.assert_array_equal(result.worst_y, [0.])

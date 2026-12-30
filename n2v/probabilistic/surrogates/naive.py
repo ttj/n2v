@@ -52,6 +52,9 @@ class NaiveSurrogate(Surrogate):
         if training_outputs.ndim == 1:
             training_outputs = training_outputs.reshape(1, -1)
 
+        if training_outputs.ndim != 2 or not training_outputs.size:
+            raise ValueError(f"Expected nonempty training_outputs, got shape {training_outputs.shape}")
+
         self.center = np.mean(training_outputs, axis=0)  # Shape: (n,)
         self.n_dim = self.center.shape[0]
         self._is_fitted = True
@@ -71,6 +74,9 @@ class NaiveSurrogate(Surrogate):
 
         if outputs.ndim == 1:
             outputs = outputs.reshape(1, -1)
+
+        if outputs.ndim != 2 or outputs.shape[1] != self.n_dim:
+            raise ValueError(f"Expected outputs of width {self.n_dim}, got shape {outputs.shape}")
 
         m = outputs.shape[0]
         return np.tile(self.center, (m, 1))  # Shape: (m, n)
