@@ -49,7 +49,7 @@ NeuralNetwork: 4 layers, weights float32
   Tanh_4    Tanh    Linear_3
 
 == The exact method is refused ==
-The exact method has no rule for 1 layer of this network on a Star: Tanh_4. The rule of each is an over-approximation. To accept it there, pass layer_methods={'Tanh_4': 'approx'}, or layer_methods={'Tanh': 'approx'} to accept it at every Tanh layer
+The exact method has no rule for 1 layer of this network on a Star: Tanh_4. The rule of each is an over-approximation. To accept it there, pass config=n2v.ReachConfig(method='exact', layer_methods={'Tanh_4': 'approx'}). With layer_methods={'Tanh': 'approx'} it is accepted at every Tanh layer
 
 == The gap before a run ==
 1 layer without a rule

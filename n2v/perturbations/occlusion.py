@@ -31,6 +31,8 @@ class Occlusion:
                  normalize=None) -> None:
         self._setting = Setting(image, clip, normalize)
         height, width = self.image.shape[1:]
+        if np.ndim(size) != 1:
+            raise TypeError(f"size must be the pair (height, width) of the patch in pixels, got {size!r}")
         self.size = tuple(positive_integer("size", v) for v in size)
         if len(self.size) != 2 or self.size[0] > height or self.size[1] > width:
             raise ValueError(f"The patch {self.size} does not fit into an image of {height}x{width}")
@@ -113,7 +115,8 @@ class Occlusion:
         for position in self.positions if samples else ():
             # The outputs of a ReLU network tend to be worst at corners, so the colors are mixtures of the two
             # ends.
-            patches = [self.values[0], self.values[1]] + [rng.choice(self.values, size=shape) for _ in range(samples - 2)]
+            patches = [self.values[0], self.values[1]]
+            patches += [rng.choice(self.values, size=shape) for _ in range(samples - 2)]
             images = np.stack([self.apply(position, patch) for patch in patches[:samples]])
             found = question.broken(images)
             if found is not None:

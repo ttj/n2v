@@ -79,6 +79,67 @@ A file is read as version 2.0 when it holds a `vnnlib-version` or a `declare-net
 | A decimal compared with one name | The nearest float64 number. For a name of type `real`, and in a file of version 1.0, a proof takes the decimal rounded outward instead, so that an `UNSAT` holds for the decimal as it is written. |
 | Any other stored number | Computed in exact fractions and rounded outward, so that the stored set holds every point that the text accepts. |
 
+A complete file of version 2.1, for the tiny network of the tutorial. Every assert has to hold, so their order does not matter:
+
+```text
+(vnnlib-version <2.1>)
+(declare-network f
+    (declare-input  X real [1, 2])
+    (declare-output Y real [1, 2])
+)
+; the input box
+(assert (and (>= X[0,0] -1.0) (<= X[0,0] 1.0)))
+(assert (and (>= X[0,1] -1.0) (<= X[0,1] 1.0)))
+; the unsafe outputs
+(assert (>= Y[0,0] 3.5))
+```
+
+A file over two networks declares both, and ties their inputs with one equality per entry. This one asks whether the first output of a network moves by 0.1 or more when its weights change:
+
+```python
+import copy
+import tempfile
+from pathlib import Path
+
+import torch
+
+import n2v
+
+two = Path(tempfile.mkdtemp()) / "two.vnnlib"
+two.write_text("""
+(vnnlib-version <2.1>)
+(declare-network f
+    (declare-input  X real [1, 2])
+    (declare-output Y real [1, 2])
+)
+(declare-network g
+    (isomorphic-to f)
+    (declare-input  U real [1, 2])
+    (declare-output V real [1, 2])
+)
+(assert (and (>= X[0,0] -1.0) (<= X[0,0] 1.0)))
+(assert (and (>= X[0,1] -1.0) (<= X[0,1] 1.0)))
+; both networks read the same input
+(assert (== X[0,0] U[0,0]))
+(assert (== X[0,1] U[0,1]))
+; unsafe: the first outputs differ by 0.1 or more
+(assert (or (>= (- Y[0,0] V[0,0]) 0.1) (<= (- Y[0,0] V[0,0]) -0.1)))
+""")
+
+f = n2v.NeuralNetwork.from_onnx("examples/tutorial/data/tiny_network/tiny_network.onnx").model
+g = copy.deepcopy(f)
+with torch.no_grad():
+    for weights in g.parameters():
+        weights.mul_(1.01)
+print(n2v.verify({"f": f, "g": g}, two))
+```
+
+```text
+UNSAT: split: the box of the shared inputs is proved (0.20 s)
+  falsify  UNKNOWN         0.19 s  no counterexample
+  split    UNSAT           0.01 s  the box of the shared inputs is proved
+```
+
 Three kinds of specification are read:
 
 | Kind | Text | How it is used |

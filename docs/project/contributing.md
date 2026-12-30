@@ -27,6 +27,7 @@ The `dev` extra adds pytest and the packages the tests need, among them highspy.
 | `n2v/reachability/rule.py` | what every rule receives, `NodeInputs` and `RuleOptions` |
 | `n2v/nn/layer_ops/dispatcher.py` | `reach_layer`: looks up the rule of one layer in `RULES` and applies it |
 | `n2v/nn/layer_ops/<layer>_reach.py`, `n2v/reachability/layers/<layer>.py` | the rules, one file per layer type. A file whose name starts with an underscore holds helpers that several layer types share |
+| `n2v/refine/` | the proofs by splits. `decide.py` chooses the engine for a network, `graph.py` lists the operations that the splits over the graph know, and `witness.py` checks the points that become counterexamples |
 | `n2v/sets/` | the set types, one file each |
 | `n2v/specs/` | `Spec` and `InputRegion`, the specification of a network |
 | `n2v/utils/` | the ONNX and VNN-LIB loaders, the linear programs, the search for counterexamples |
@@ -66,6 +67,8 @@ An image set has rows of its own. Where the rule of the flat set also answers th
 4. Check that the walk finds it. `n2v.check_support(model, method=..., set_type=...)` prints the rule of every layer without a run.
 5. Add the cell to the support table written out in `tests/contracts/test_reach_coverage.py`. The test `test_the_support_table_is_the_recorded_one` fails when a rule is added, dropped or filed under another method without that table changing with it.
 6. Add a soundness test under `tests/soundness/`, following the section "A soundness cell" of `tests/README.md`: the computed sets must contain the output of the model on sample points, checked against an oracle that is not n2v.
+
+These steps change the source of n2v, and a running Python process sees the change only after a restart. n2v has no function yet that registers the rule of another package at run time. A row that a script adds to `RULES` is not enough for a new layer type: check_support names the rule, and `n2v.reach` refuses the layer, because `layer_word` does not know its class. So work in an editable installation (`pip install -e .`), and test a new rule with a run.
 
 A call of a torch function or of a tensor method becomes a layer when the model is traced. The table `_LAYERS` in `n2v/nn/function_calls.py` holds the layer of each function (`torch.add`, `F.relu`, `torch.cat`). A new function needs an entry there and a line in `tests/soundness/test_soundness_function_calls.py`.
 

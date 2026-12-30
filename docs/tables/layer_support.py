@@ -310,6 +310,7 @@ ANSWERED_CALLS = (
     ("torch.cat((x, -x), dim=1)", lambda x: torch.cat((x, -x), dim=1)),
     ("x.mean(dim=1, keepdim=True)", lambda x: x.mean(dim=1, keepdim=True)),
     ("x.unsqueeze(1)", lambda x: x.unsqueeze(1)),
+    ("x.unsqueeze(1).permute(0, 2, 1) @ x.unsqueeze(1)", lambda x: x.unsqueeze(1).permute(0, 2, 1) @ x.unsqueeze(1)),
     ("torch.flatten(x, 1)", lambda x: torch.flatten(x, 1)),
     ("x.flatten(1)", lambda x: x.flatten(1)),
     ("x.view(x.size(0), -1)", lambda x: x.view(x.size(0), -1)),

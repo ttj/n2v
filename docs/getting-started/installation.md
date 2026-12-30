@@ -29,7 +29,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e third_party/onnx2torch -e .
 ```
 
-The command installs onnx2torch from its folder and n2v itself, together with everything these depend on. The `-e` option installs in editable mode, so the installed library follows the source folder and a later `git pull` updates it.
+The command installs onnx2torch from its folder and n2v itself, together with everything these depend on. With `-e ".[highs]"` in place of `-e .` it also installs highspy, which lets n2v back the claim that a set is empty by a certificate that it checks (see [Optional packages](#optional-packages)). The `-e` option installs in editable mode, so the installed library follows the source folder and a later `git pull` updates it.
 
 ## Check the installation
 
@@ -52,7 +52,7 @@ pytest
 
 ## Dependencies
 
-Step 2 installs the packages of this table. `import n2v` loads all of them except vnnlib.
+Step 2 installs the packages of this table. `import n2v` loads all of them except five, which load when something needs them: cvxpy with an LP solver other than HiGHS, torchdiffeq with the flow-matching method, onnxsim with an ONNX file that computes with shapes or that n2v converts to a newer operator set, vnnlib with the command `n2v verify`, and torchvision with an ONNX file that has a NonMaxSuppression or a RoiAlign node.
 
 | Package | Version | Used for |
 |---|---|---|

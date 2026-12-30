@@ -86,6 +86,36 @@ def _property(spec):
         f"got {type(spec).__name__}")
 
 
+def _wrong_count(backend) -> Optional[ValueError]:
+    """After an error of a method: the count of inputs or outputs of the property that is not the one of the network,
+    found by one run of the network. None where both fit or the run says nothing."""
+    if isinstance(backend, _Relational):
+        return None
+    net = _on_batches(backend).net
+    size = (backend.spec.regions[0] if isinstance(backend, _Linear) else backend).lb.size
+    try:
+        x = torch.zeros((1, *sample_shape(net.model, net.input_size, size)), dtype=model_number_type(net.model),
+                        device=model_device(net.model))
+    except (UnsupportedError, ValueError):
+        return None
+    try:
+        with torch.no_grad():
+            y = net.model(x)
+    except (RuntimeError, ValueError) as error:
+        return ValueError(f"the property has {_counted(size, 'input')} and the network does not run on "
+                          f"{'it' if size == 1 else 'them'}: {error}")
+    if isinstance(backend, _Linear) and isinstance(y, torch.Tensor):
+        for half in (half for region in backend.spec.regions for group in region.unsafe for half in group):
+            if half.G.shape[1] != y.numel():
+                return ValueError(f"the unsafe set has {_counted(half.G.shape[1], 'column')} and the network has "
+                                  f"{_counted(y.numel(), 'output')}")
+    return None
+
+
+def _counted(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
 def _with_tensors(model, tensors: Optional[dict]):
     """The model that has the input and the output vector of a property over
     several tensors (`load_onnx`), and the model as it is for None."""
@@ -795,8 +825,8 @@ def verify(model, spec, *,
     Raises:
         TypeError: `model` or `spec` is of a type that is not read.
         ValueError: An unknown method, `proof_box` or `counterexample_box`,
-            a `timeout` that is not positive, a property that cannot be read, or models that are not those
-            the property declares.
+            a `timeout` that is not positive, a property that cannot be read, a property with another count
+            of inputs or outputs than the network, or models that are not those the property declares.
     """
     if proof_box not in ('outer', 'as_written', 'input_type'):
         raise ValueError(f"proof_box must be 'outer', 'as_written' or 'input_type', got {proof_box!r}")
@@ -864,7 +894,10 @@ def _verify(model, spec, configs: list, proof_box: str, counterexample_box: str,
             outcome, note, found = 'timeout', stopped, None
         except Exception as error:
             if not out_of_memory(error):
-                raise
+                wrong = _wrong_count(backend)
+                if wrong is None:
+                    raise
+                raise wrong from error
             # SOUNDNESS: never an UNSAT, since the sets of a method that was stopped may be incomplete.
             outcome, note, found = 'memory', "out of memory: " + " ".join(str(error).split())[:200], None
         stages.append(Stage(name, outcome, time.perf_counter() - began, note))

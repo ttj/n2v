@@ -21,6 +21,7 @@
 | `torch.cat((x, -x), dim=1)` | Concat | `concat_star_approx` |
 | `x.mean(dim=1, keepdim=True)` | ReduceMean | `reduce_mean_star_exact` |
 | `x.unsqueeze(1)` | Unsqueeze | `unsqueeze_star_exact` |
+| `x.unsqueeze(1).permute(0, 2, 1) @ x.unsqueeze(1)` | MatMul | `matmul_star_approx` |
 | `torch.flatten(x, 1)` | Flatten | `flatten_star_exact` |
 | `x.flatten(1)` | Flatten | `flatten_star_exact` |
 | `x.view(x.size(0), -1)` | view | `reshape_star_exact` |

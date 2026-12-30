@@ -1087,7 +1087,8 @@ def _resolve_layer_methods(graph_module: fx.GraphModule, references: Dict[str, T
             f"The exact method has no rule for {len(gaps)} layer{'s' if len(gaps) > 1 else ''} "
             f"of this network on a {type(input_set).__name__}: {', '.join(layers)}. The rule of "
             f"each is an over-approximation. To accept it there, pass "
-            f"layer_methods={{{by_layer}}}, or layer_methods={{{by_type}}} to accept it at {every}")
+            f"config=n2v.ReachConfig(method={method!r}, layer_methods={{{by_layer}}}). With "
+            f"layer_methods={{{by_type}}} it is accepted at {every}")
     return methods
 
 

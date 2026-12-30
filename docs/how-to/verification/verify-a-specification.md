@@ -144,6 +144,48 @@ The stage also takes properties with products of inputs and outputs, and has no 
 
 For a transformer, `'backward'` is the stage that matters. The approximate sets of a softmax, a normalization or a product of two sets lose how their entries depend on the input. The stage `'backward'` keeps this dependence: it bounds each linear function of the property by a pass from the output back to the input ([Reachability, layer by layer](../../overview/reachability.md)). It has no options, takes linear properties of one network, and answers `UNSAT` or `UNKNOWN`. A network with a layer that it has no rule for, such as a LeakyReLU, is recorded as `unsupported`, and the next stage runs. On a network with wide layers one pass can take minutes, so without a `timeout` the stage gives up after 20 seconds if another stage follows. As the last stage it runs to its end.
 
+### Write a transformer that n2v can read
+
+n2v reads the `forward` of a PyTorch model call by call, and a call without a layer stops every proof. In attention this is usually the swap of the last two axes: `k.transpose(1, 2)` has no layer, and `k.permute(0, 2, 1)`, the same swap as a fixed order of all axes, has one. The model below is a transformer layer for two tokens of four numbers. The specification says that the class stays the same when every number changes by at most 0.01:
+
+```python
+class Encoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.q, self.k, self.v, self.out = [nn.Linear(4, 4) for _ in range(4)]
+        self.norm1, self.norm2 = nn.LayerNorm(4), nn.LayerNorm(4)
+        self.mlp = nn.Sequential(nn.Linear(4, 6), nn.GELU(), nn.Linear(6, 4))
+        self.head = nn.Linear(8, 2)
+
+    def forward(self, x):
+        scores = self.q(x) @ self.k(x).permute(0, 2, 1) / 2
+        h = self.norm1(x + self.out(torch.softmax(scores, dim=-1) @ self.v(x)))
+        return self.head(self.norm2(h + self.mlp(h)).flatten(1))
+
+
+torch.manual_seed(7)
+encoder, tokens = Encoder().eval(), torch.randn(1, 2, 4)
+print(encoder(tokens))                                  # class 1 is larger
+center = tokens.numpy().astype(float).reshape(-1)
+flipped = n2v.HalfSpace(np.array([[-1.0, 1.0]]), np.array([0.0]))      # class 0 is at least as large
+encoder_spec = n2v.Spec.from_box(center - 0.01, center + 0.01, flipped)
+
+net = n2v.NeuralNetwork(encoder, input_size=(2, 4))     # the shape of one input
+print(n2v.check_support(net).supported)
+print(n2v.verify(net, encoder_spec))
+```
+
+```text
+tensor([[-0.2139,  0.6904]], grad_fn=<AddmmBackward0>)
+True
+UNSAT: backward: every region proved (1) (1.06 s)
+  falsify  UNKNOWN         1.01 s  no counterexample in 1 of 1 regions
+  split    unsupported     0.01 s  'split' does not take this network: the module Softmax; a Linear layer for an input that is no vector
+  backward UNSAT           0.04 s  every region proved (1)
+```
+
+For a model that you cannot change, export it to ONNX and pass the path of the file. The ONNX operator Transpose has a rule, and operator set 17 writes GELU with operators that n2v reads: `torch.onnx.export(model, tokens, "encoder.onnx", opset_version=17, dynamo=False)`.
+
 ## Limit the time
 
 The exact stage can take hours on a network with many ReLU neurons, such as the one above. `timeout` limits the whole call to a number of seconds, the loading of the files included:

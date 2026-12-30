@@ -106,7 +106,7 @@ Where n2v has no rule for what is asked, it raises an [`UnsupportedError`](#n2v.
 - A layer has no rule for the method and the set type of the run, or the exact method is asked at a layer whose only rule is an over-approximation. The run stops before its first layer. For the tiny network with a Sigmoid layer in place of the ReLU:
 
 ```text
-UnsupportedError: The exact method has no rule for 1 layer of this network on a Star: Sigmoid_2. The rule of each is an over-approximation. To accept it there, pass layer_methods={'Sigmoid_2': 'approx'}, or layer_methods={'Sigmoid': 'approx'} to accept it at every Sigmoid layer
+UnsupportedError: The exact method has no rule for 1 layer of this network on a Star: Sigmoid_2. The rule of each is an over-approximation. To accept it there, pass config=n2v.ReachConfig(method='exact', layer_methods={'Sigmoid_2': 'approx'}). With layer_methods={'Sigmoid': 'approx'} it is accepted at every Sigmoid layer
 ```
 
 - Inside `n2v.verify`, the call goes on after such a refusal. The stage is recorded as `'unsupported'` with this message, and the next stage runs.

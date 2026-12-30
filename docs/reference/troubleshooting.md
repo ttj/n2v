@@ -7,7 +7,7 @@ Each entry gives a symptom with the message as n2v or Python prints it, its caus
 ### The exact method is refused at a layer
 
 ```text
-n2v.errors.UnsupportedError: The exact method has no rule for 1 layer of this network on a Star: Sigmoid_2. The rule of each is an over-approximation. To accept it there, pass layer_methods={'Sigmoid_2': 'approx'}, or layer_methods={'Sigmoid': 'approx'} to accept it at every Sigmoid layer
+n2v.errors.UnsupportedError: The exact method has no rule for 1 layer of this network on a Star: Sigmoid_2. The rule of each is an over-approximation. To accept it there, pass config=n2v.ReachConfig(method='exact', layer_methods={'Sigmoid_2': 'approx'}). With layer_methods={'Sigmoid': 'approx'} it is accepted at every Sigmoid layer
 ```
 
 **Cause.** The exact method runs only when every layer has an exact rule for the set type. A Sigmoid layer has only an approximate rule on a star, so the run is refused before the first layer.

@@ -56,6 +56,10 @@ A set $\{\, c + V\alpha : C\alpha \le d \,\}$ whose rows on the variables $\alph
 
 A star whose center and generators keep the layout of an image, height by width by channels, the class [`n2v.ImageStar`](#n2v.ImageStar). The rules of convolution and pooling layers need this layout. [`n2v.ImageZono`](#n2v.ImageZono) is the same for a zonotope. See [Set representations](../overview/set-representations.md).
 
+### Implicit star
+
+A star that is kept as a chain of affine steps, one per layer, in place of one basis matrix. It has no constraints on its variables, so its bounds come from a pass back to the input and need no linear program. The method `'backward'` uses it. See [Smooth layers and products of two sets](../overview/reachability.md#smooth-layers-and-products-of-two-sets).
+
 ### Input region
 
 The set $X$ of inputs a specification speaks about, a box $[l, u]$ ([`n2v.InputRegion`](#n2v.InputRegion) holds one with its unsafe region). See [Specifications](../overview/specifications.md).
@@ -67,6 +71,10 @@ The name n2v gives a layer and prints in the table of a loaded network (`print(n
 ### Linear program
 
 The problem of finding the largest or smallest value of a linear function over points that satisfy linear inequalities. n2v solves linear programs to bound a star and to test whether a set meets the unsafe region. See [From sets to a verdict](../overview/from-sets-to-a-verdict.md).
+
+### McCormick planes
+
+The four planes that enclose a product $xy$ over a rectangle, two from below and two from above. They follow from $(x - l_x)(y - l_y) \ge 0$ and the three products like it. See [Proofs by splits](../overview/proofs-by-splits.md#vision-transformers), with an example.
 
 ### Octatope
 
@@ -111,6 +119,10 @@ A set is sound when every real output lies inside it, so that a proof drawn from
 ### Specification
 
 An input region together with a property, the object [`n2v.Spec`](#n2v.Spec). It can hold several input regions, each with its unsafe region. It has a counterexample when an input of a region has an output in the unsafe region of that region, and it holds when no such input exists. See [Specifications](../overview/specifications.md).
+
+### Split
+
+The cut of a question into parts that are decided one by one: an input box into two halves, or the two signs of a ReLU neuron. The question is proved when every part is. The method `'split'` works this way. See [Proofs by splits](../overview/proofs-by-splits.md).
 
 ### Stage
 

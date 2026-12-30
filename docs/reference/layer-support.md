@@ -118,7 +118,7 @@ The layers of a graph neural network take a GraphStar, the set type of [`n2v.nn.
 ```{include} ../_generated/reference/layer_support_graph.md
 ```
 
-The row of Pow is that of the exponents 2 and 3. See [Pow by its exponent](#pow-by-its-exponent). The rows of Add, Sub, Mul, Div, MatMul and Concat hold where one operand is a constant. See [Operations of two computed operands](#operations-of-two-computed-operands). These rows are those of the ONNX operators of the same names. In the forward of a PyTorch model, arithmetic such as `x + 1` or `x * 2` is refused by the run. See [Calls inside a forward](#calls-inside-a-forward).
+The row of Pow is that of the exponents 2 and 3. See [Pow by its exponent](#pow-by-its-exponent). The rows of Add, Sub, Mul, Div, MatMul and Concat hold where one operand is a constant. See [Operations of two computed operands](#operations-of-two-computed-operands). These rows are those of the ONNX operators of the same names. Arithmetic in the forward of a PyTorch model, such as `x + 1` or `x * 2`, runs the same rules. See [Calls inside a forward](#calls-inside-a-forward).
 
 ## Conditions inside a rule
 
@@ -175,7 +175,7 @@ A function or method call inside `forward` is a node of the graph too. A call th
 ```{include} ../_generated/reference/pytorch_calls.md
 ```
 
-Every other call is a gap in the report of check_support, and the run refuses it. Examples:
+The table is a selection. The table `_LAYERS` in [`n2v/nn/function_calls.py`](https://github.com/sammsaski/n2v/blob/main/n2v/nn/function_calls.py) lists every call that becomes a layer. A call that is neither there nor answered by the walk is a gap in the report of check_support, and the run refuses it. Examples:
 
 ```{include} ../_generated/reference/pytorch_calls_refused.md
 ```

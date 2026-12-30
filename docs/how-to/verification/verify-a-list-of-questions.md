@@ -32,16 +32,19 @@ The run writes three things:
 
 - `results.csv`: one row per question, with the verdict, the seconds, the method that decided, a note, and a checksum of the network and the property. The rows are in the order in which the questions ended.
 - `results.settings.json`: every setting of the run, the version and the commit of n2v, and the computer.
-- `results.counterexamples/`: one file per `sat`, with the input `x` and the output `y`.
+- `results.counterexamples/`: one file per `sat`, with the input `x` and the output `y`. The column `counterexample` holds its path from the folder of the table.
 
 ```python
 import csv
+from pathlib import Path
+
 import numpy as np
 
-for row in csv.DictReader(open("results.csv", newline="")):
+table = Path("results.csv")
+for row in csv.DictReader(table.open(newline="")):
     print(row["vnnlib"], row["verdict"], row["seconds"], row["method"])
     if row["counterexample"]:
-        print(np.load(row["counterexample"])["x"])
+        print(np.load(table.parent / row["counterexample"])["x"])
 ```
 
 ```text

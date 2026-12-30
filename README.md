@@ -13,7 +13,7 @@ A click on the figure opens it in the documentation, where every part is a link 
 | Analysis | Call | What the answer means | Works on |
 |---|---|---|---|
 | Search for a counterexample | `n2v.falsify` | `SAT`: an input that breaks the specification, checked once more on the network | every network that n2v loads |
-| Reachable sets, exact | `n2v.reach(..., "exact")` | The outputs of the input set and nothing else | networks whose layers all have an exact rule, such as ReLU networks |
+| Reachable sets, exact | `n2v.reach(..., "exact")` | The outputs of the input set and nothing else, in real arithmetic. The computed bounds are [rounded outward](docs/overview/what-a-result-means.md#exact-in-real-arithmetic), so compare them with a tolerance | networks whose layers all have an exact rule, such as ReLU networks |
 | Reachable sets, approximate | `n2v.reach(..., "approx")` | A set that contains every output of the input set | every layer with a rule, also Sigmoid, Tanh and Softmax |
 | Search, then proof | `n2v.verify` | `SAT`, `UNSAT` (proved for every input) or `UNKNOWN` | as above |
 | Conformal box | `n2v.conformal_reach` | The output of a random input is in the box with at least the stated probability, at the stated confidence. This is not a proof for every input | any model that can be called |

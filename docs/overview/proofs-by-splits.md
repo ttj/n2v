@@ -131,7 +131,7 @@ The stage `'split'` uses this engine for an image network that is too large for 
 
 ### Vision transformers
 
-`n2v.nn.vit_bounds` runs the backward pass through attention layers. Two of its steps are special to them. A product of two entries is replaced by a mix of its two McCormick planes [10], with a free weight per product. The softmax is written through the differences of its scores,
+`n2v.nn.vit_bounds` runs the backward pass through attention layers. Two of its steps are special to them. A product of two entries is replaced by a mix of its two McCormick planes [10], with a free weight per product. On the rectangle $0 \le x \le 2$, $1 \le y \le 3$, for example, the planes $x$ and $3x + 2y - 6$ lie below the product $xy$, and the planes $3x$ and $x + 2y - 2$ lie above it. At the middle $(1, 2)$ the product is 2, and the planes give 1 and 3. The softmax is written through the differences of its scores,
 
 $$
 a_j = \frac{1}{1 + \sum_{k \ne j} e^{s_k - s_j}},

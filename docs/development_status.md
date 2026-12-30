@@ -164,10 +164,10 @@ Soundness test coverage exists for: Linear, ReLU, LeakyReLU, Sigmoid, Tanh, Conv
 | Document | Description |
 |----------|-------------|
 | `README.md` | Project overview, usage guide, API reference |
-| `docs/theory/theoretical-foundations.md` | Mathematical details for all layers, relaxations, algorithms |
-| `docs/theory/probabilistic-verification.md` | Conformal inference theory and API guide |
-| `docs/user-guide/lp-solvers.md` | LP solver selection and benchmarking guide |
-| `examples/ACASXu/README.md` | ACAS Xu benchmark guide |
+| [Reachability, layer by layer](overview/reachability.md) | Mathematical details of the layers, their relaxations and the algorithms |
+| [Probabilistic reachability](overview/probabilistic-reachability.md) | Conformal inference, its theory and its use |
+| [How to choose an LP solver](how-to/performance/choose-an-lp-solver.md) | The LP solvers and a comparison on one run |
+| [The ACAS Xu tutorial](getting-started/extended-tutorials/acas-xu-benchmark.md) | The ACAS Xu benchmark, step by step |
 | `vnncomp/README.md` | VNN-COMP benchmark guide |
 
 ---

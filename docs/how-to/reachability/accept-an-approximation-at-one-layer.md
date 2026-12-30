@@ -37,7 +37,7 @@ NeuralNetwork: 7 layers, weights float32
   Linear_5  Linear  ReLU_4
   Tanh_6    Tanh    Linear_5
   Linear_7  Linear  Tanh_6
-The exact method has no rule for 2 layers of this network on a Star: Tanh_2, Tanh_6. The rule of each is an over-approximation. To accept it there, pass layer_methods={'Tanh_2': 'approx', 'Tanh_6': 'approx'}, or layer_methods={'Tanh': 'approx'} to accept it at every Tanh layer
+The exact method has no rule for 2 layers of this network on a Star: Tanh_2, Tanh_6. The rule of each is an over-approximation. To accept it there, pass config=n2v.ReachConfig(method='exact', layer_methods={'Tanh_2': 'approx', 'Tanh_6': 'approx'}). With layer_methods={'Tanh': 'approx'} it is accepted at every Tanh layer
 ```
 
 The refusal comes before the first layer runs. It names every layer without an exact rule and the two ways to accept the approximation.
@@ -77,7 +77,7 @@ except n2v.UnsupportedError as refusal:
 ```
 
 ```text
-The exact method has no rule for 1 layer of this network on a Star: Tanh_6. The rule of each is an over-approximation. To accept it there, pass layer_methods={'Tanh_6': 'approx'}, or layer_methods={'Tanh': 'approx'} to accept it at every Tanh layer
+The exact method has no rule for 1 layer of this network on a Star: Tanh_6. The rule of each is an over-approximation. To accept it there, pass config=n2v.ReachConfig(method='exact', layer_methods={'Tanh_6': 'approx'}). With layer_methods={'Tanh': 'approx'} it is accepted at every Tanh layer
 ```
 
 The rules of `layer_methods`:

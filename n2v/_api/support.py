@@ -3,7 +3,7 @@
 from typing import Mapping, Optional
 
 from n2v.nn.neural_network import NeuralNetwork
-from n2v.nn.reach import calls_without_rule, layer_methods_and_gaps, layer_references, set_family
+from n2v.nn.reach import ReachConfig, calls_without_rule, layer_methods_and_gaps, layer_references, set_family
 from n2v.reachability.registry import RULES
 from n2v.results import SupportReport
 from n2v.sets import Star
@@ -39,20 +39,25 @@ def check_support(model, *, method: str = 'approx', set_type: type = Star,
 
     Raises:
         ValueError: A method other than these two ('split' and 'backward'
-            decide by the whole question what they take), or a key of `layer_methods` that is
-            no layer reference of this network and no layer type.
-        TypeError: torch.fx cannot trace the model.
+            decide by the whole question what they take), a key of `layer_methods` that is
+            no layer reference of this network and no layer type, or a value of it other than
+            these two methods.
+        TypeError: `set_type` is no class of an input set, or torch.fx cannot trace the model.
     """
     if method not in ('approx', 'exact'):
         whole = (f". Whether {method!r} takes a network depends on the property as well: "
                  f"n2v.verify(model, spec, methods={method!r}) names what it does not take"
                  if method in ('split', 'backward') else "")
         raise ValueError(f"method must be 'approx' or 'exact', got {method!r}{whole}")
+    if not isinstance(set_type, type) or set_type not in {cls for _, cls, _ in RULES}:
+        given = set_type.__name__ if isinstance(set_type, type) else f"an object of the type {type(set_type).__name__}"
+        raise TypeError(f"set_type must be the class of an input set, such as n2v.Star, got {given}")
+    layer_methods = ReachConfig(method=method, layer_methods=layer_methods or {}).layer_methods
     net = model if isinstance(model, NeuralNetwork) else NeuralNetwork(model)
     graph = net.graph
     references = layer_references(graph)
     methods, exact_gaps = layer_methods_and_gaps(
-        graph, references, set_type, method, layer_methods or {})
+        graph, references, set_type, method, layer_methods)
     family = set_family(set_type)
     modules = {node.name for node in graph.graph.nodes if node.op == 'call_module'}
     refused = calls_without_rule(graph)
