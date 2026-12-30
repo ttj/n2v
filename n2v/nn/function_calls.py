@@ -395,7 +395,7 @@ def _is_unseen_write(node: fx.Node, operands: List, order: Dict[fx.Node, int],
 _CASTS = {'float': torch.float32, 'double': torch.float64, 'half': torch.float16, 'bfloat16': torch.bfloat16}
 
 
-def _number_types(graph_module: fx.GraphModule) -> Dict[fx.Node, Optional[torch.dtype]]:
+def number_types(graph_module: fx.GraphModule) -> Dict[fx.Node, Optional[torch.dtype]]:
     """The number type of every node, None where the graph does not show it. The
     inputs have the type in which n2v runs the network, which a trace keeps in
     its ``meta``, because a tensor that forward does not read is not in the graph."""
@@ -465,7 +465,7 @@ def calls_as_layers(graph_module: fx.GraphModule, constants: set, shape_values: 
     if not found:
         return graph_module
 
-    types = _number_types(graph_module)
+    types = number_types(graph_module)
     # A graph that went through here before keeps its layers and its numbers.
     kept = getattr(graph_module, '_call_layers', None)          # a plain Module, as torch.fx copies it
     layers, stored = nn.ModuleDict(dict(kept.named_children()) if kept is not None else {}), []

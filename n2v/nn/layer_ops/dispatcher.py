@@ -15,7 +15,7 @@ import torch.nn as nn
 
 from n2v.errors import UnsupportedError
 from n2v.profiling import LAYER, count, is_enabled, region
-from n2v.reachability.registry import RULES, layer_word
+from n2v.reachability.registry import RULES, layer_word, settings_in_type
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, GraphStar, Hexatope, ImplicitStar, Octatope, Star, Zono
 from n2v.sets.base import is_probabilistic
@@ -290,4 +290,4 @@ def _apply_rule(layer, input_sets: List, set_class: type, method: str, node: Nod
             f"{set_class.__name__} reachability not implemented "
             f"for layer type: {type(layer).__name__}"
         )
-    return rule(layer, input_sets, node, options)
+    return rule(settings_in_type(layer, node.dtype), input_sets, node, options)

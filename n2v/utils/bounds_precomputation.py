@@ -43,11 +43,12 @@ from n2v.nn.layer_ops.batchnorm_reach import batchnorm_box_exact
 from n2v.nn.layer_ops.dispatcher import _check_layer, reach_layer
 from n2v.nn.layer_ops.pad_reach import _PAD_TYPES, _extract_padding
 from n2v.reachability.layers.kan import kan_box_approx
-from n2v.reachability.registry import layer_word
+from n2v.reachability.registry import layer_word, settings_in_type
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Star, Zono, Box
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
+from n2v.utils.model_preprocessing import model_number_type, states_its_number_type
 from n2v.utils.ns_certificate import (
     _add_dir, _div_dir, _mul_dir, _widen_relative, _widen_sum, outward_interval_bounds,
 )
@@ -113,20 +114,26 @@ def compute_intermediate_bounds(
 # IBP (Interval Bound Propagation) — fast, works for any model
 # ============================================================================
 
+def _type_name(dtype: Optional[torch.dtype]) -> Optional[str]:
+    return None if dtype is None else str(dtype).removeprefix('torch.')
+
+
 def _chain(model: nn.Module) -> list:
     """The layers of a model that is a chain, in the order its forward calls
     them: the entries of an nn.Sequential (a module entered twice is two
-    layers), or the one layer of a module without children.
+    layers), or the one layer of a module without children. Their slopes and
+    limits are numbers of the model's type.
 
     Raises:
         UnsupportedError: Any other module: the order in which its children
             are registered says nothing about its forward.
     """
+    dtype = _type_name(model_number_type(model)) if states_its_number_type(model) else None
     if isinstance(model, nn.Sequential):
         if type(model).forward is nn.Sequential.forward:
-            return list(model)
+            return [settings_in_type(layer, dtype) for layer in model]
     elif next(model.children(), None) is None:
-        return [model]
+        return [settings_in_type(model, dtype)]
     raise UnsupportedError(
         f"The bounds pass walks a traced GraphModule, an nn.Sequential or a single layer; "
         f"got {type(model).__name__}. Trace the model with n2v.nn.reach.trace_model first")
@@ -649,6 +656,7 @@ def _ibp_graphmodule(
     them the pass tracks them itself from `input_set` and `input_shape`.
     """
     # Inside the function: n2v.nn.reach imports this module.
+    from n2v.nn.function_calls import number_types
     from n2v.nn.reach import (
         _constant_node_names, _propagate_shapes, layer_references, trace_model,
     )
@@ -663,6 +671,7 @@ def _ibp_graphmodule(
     node_bounds = {}    # node_name -> (lb, ub, spatial_shape)
     node_trusted = {}   # node_name -> bool
     input_layout = set()    # nodes whose bounds are the input's, entry for entry
+    types = number_types(graph_module) if states_its_number_type(graph_module) else {}
     references = layer_references(graph_module)
     layer_bounds = {}
 
@@ -687,6 +696,7 @@ def _ibp_graphmodule(
             layer_bounds[references[node.name][0]] = _record_spatial_bounds(
                 cur_lb.reshape(-1), cur_ub.reshape(-1), cur_shape)
         hint = flat_shape if name in input_layout else None
+        module = settings_in_type(module, _type_name(types.get(arg) if isinstance(arg, fx.Node) else None))
         try:
             new_lb, new_ub, new_shape = _ibp_propagate_layer(
                 module, cur_lb, cur_ub, cur_shape, hint)

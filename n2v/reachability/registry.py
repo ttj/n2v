@@ -326,6 +326,25 @@ _GRAPH_WORDS = (
 )
 
 
+def settings_in_type(layer, dtype: Optional[str]):
+    """The layer with its slope or its limits as torch uses them on numbers of this type ('float32').
+
+    torch rounds the slope 0.01 of a LeakyReLU to the type of the input. The layer itself comes back where nothing
+    changes, or where the type is not known.
+    """
+    if dtype is None or not isinstance(layer, (nn.LeakyReLU, OnnxClip, nn.Hardtanh)):
+        return layer
+
+    def rounded(value):
+        return None if value is None else float(torch.as_tensor(value, dtype=torch.float64).to(getattr(torch, dtype)))
+    names = ('negative_slope',) if isinstance(layer, nn.LeakyReLU) else ('min_val', 'max_val')
+    given = [getattr(layer, name) for name in names]
+    used = [rounded(value) for value in given]
+    if used == given:
+        return layer
+    return nn.LeakyReLU(*used) if isinstance(layer, nn.LeakyReLU) else OnnxClip(*used)
+
+
 def layer_word(layer) -> Optional[str]:
     """The layer word of a module or of a layer spec of a graph network, or
     None when no rule knows the layer.

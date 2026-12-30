@@ -48,6 +48,14 @@ def model_number_type(model: nn.Module) -> torch.dtype:
     return next((t.dtype for t in tensors if t.is_floating_point()), declared)
 
 
+def states_its_number_type(model: nn.Module) -> bool:
+    """Whether a weight or the ONNX file says in which type the model runs. Without one, such as a single activation,
+    it runs in the type of its input."""
+    tensors = itertools.chain(model.parameters(), model.buffers())
+    return getattr(model, 'meta', {}).get('onnx_input_dtype') in _DECLARED_TYPES \
+        or any(t.is_floating_point() for t in tensors)
+
+
 def model_device(model: nn.Module) -> torch.device:
     """Where a model is: the device of its first parameter or buffer, the processor for a model with none."""
     return next((t.device for t in itertools.chain(model.parameters(), model.buffers())), torch.device('cpu'))
