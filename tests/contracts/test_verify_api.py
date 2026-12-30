@@ -238,10 +238,16 @@ def test_reach_keeps_a_star_whose_phase_lps_only_reported_infeasible(
         calls.append(objectives)
         return [None] * len(objectives)
 
+    def optima_infeasible(objectives, *args, **kwargs):
+        calls.append(objectives)
+        return [(None, "infeasible", False)] * len(objectives)
+
     for name in _LP_BACKENDS:
         monkeypatch.setattr(lpsolver, name, reports_infeasible)
     monkeypatch.setattr(lpsolver, "_solve_batch_highspy",
                         reports_infeasible_batch)
+    for name in ("_optima_highspy", "_optima_scipy"):
+        monkeypatch.setattr(lpsolver, name, optima_infeasible)
     model = _relu_net()
     try:
         sets = NeuralNetwork(model).reach(star, method=method, **options)

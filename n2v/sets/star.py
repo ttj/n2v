@@ -27,13 +27,12 @@ from n2v.sets.base import ReachableSet, affine_operands, box_columns, float64_co
 from n2v.sets.volume import VolumeEstimate, star_volume
 
 # Import utility modules
-from n2v.utils import lpsolver
 from n2v.utils.lpsolver import LPBound, LPFailure, _bound_lp_solver, _outward_lp_ranges
 from n2v.utils.ns_certificate import outward_interval_bounds as _outward_bounds
 from n2v.utils.ns_certificate import (_add_dir, _add_dir_scalar, outward_center_radius,
                                       outward_spec_rows, rounded_sum_error)
-from n2v.utils.predicate_cone import (append_rows, box_rows, check_feasibility, lp_bounds, solve_lp, solve_lp_batch,
-                                      stack_blocks, with_owners_of)
+from n2v.utils.predicate_cone import (append_rows, box_rows, check_feasibility, lp_bounds, stack_blocks,
+                                      with_owners_of)
 
 from n2v.config import get_n_workers, resolve_lp_solver, should_use_parallel
 
@@ -682,22 +681,20 @@ class Star(ReachableSet):
 
         Each bound is the optimum of the entry over the predicate system, as
         the certified query of the LP layer returns it (lpsolver.lp_bounds):
-        moved outward to the value that the solver's multipliers prove, where
-        they prove one, and then by the safety margin `1e-7 (1 + |value|)`. So
-        every point of the star lies inside the bounds, and a bound lies
-        outside the exact range by about that margin. Where the interval
-        estimate (estimate_bounds) is tighter, it is returned. Both sides
+        moved outward to the value that the solver's multipliers prove, and
+        then by the safety margin `1e-7 (1 + |value|)`. An optimum counts only
+        with that proof. So every point of the star lies inside the bounds,
+        and a bound lies outside the exact range by about that margin. Where
+        the interval estimate (estimate_bounds) is tighter, or where nothing
+        is proven, the estimate is returned. Both sides
         are then moved outward by the rounding radius of the star, so the
         bounds hold the exact set that the star was computed for.
 
         A star without a finite predicate box gets one first: a row with a
         single entry is a side of the box, and the sides that are still
         infinite are computed and proven as with_finite_predicate_box does.
-        Where no finite box can be proven, only what is proven is returned.
-        An optimum counts only with its proof, and every other bound is the
-        interval estimate, which is infinite where the entry depends on an
-        unbounded variable. Without a finite box a solver can report an
-        optimum for an LP that has none, so its word is not enough there.
+        Where no finite box can be proven, the interval estimate is infinite
+        where the entry depends on an unbounded variable.
 
         A side whose LP gives no optimum is the interval estimate.
 
@@ -717,7 +714,7 @@ class Star(ReachableSet):
             return widened(center.copy(), center.copy(), self.rounding_radius)
         solver = resolve_lp_solver(lp_solver)
 
-        lb, ub, has_finite_box, empty = self._box_for_bounds(solver)
+        lb, ub, _, empty = self._box_for_bounds(solver)
         estimate_lb, estimate_ub = _outward_bounds(center, self.V[:, 1:], lb, ub)
         estimate_lb = np.asarray(estimate_lb, dtype=np.float64).reshape(-1)
         estimate_ub = np.asarray(estimate_ub, dtype=np.float64).reshape(-1)
@@ -729,7 +726,7 @@ class Star(ReachableSet):
         lp_ub = np.full(self.dim, np.inf)
         no_answer = 0
         for k, side in enumerate(sides):
-            if side.status == 'optimal' and (has_finite_box or side.proven):
+            if side.status == 'optimal' and side.proven:
                 (lp_ub if k % 2 else lp_lb)[k // 2] = side.value
             elif side.status in ('failed', 'error'):
                 no_answer += 1
@@ -841,11 +838,11 @@ class Star(ReachableSet):
 
         The LPs run on HiGHS whatever lp_solver names (_bound_lp_solver): the
         optimum of a CVXPY solver can lie inside the range. They run over a
-        finite predicate box, the star's own or the one that _box_for_bounds
-        proves, where the LP layer moves each optimum outward to a proven
-        bound (solve_lp_batch). Where no finite box can be proven, an
-        optimum counts only with its proof (lp_bounds), because a solver can
-        report an optimum for an LP that has none there.
+        finite predicate box where there is one, the star's own or the one
+        that _box_for_bounds proves. SOUNDNESS: an optimum counts only with
+        its proof (lp_bounds), and without one it is None. The pad of the
+        caller is sized for the accuracy that HiGHS states, and no solver
+        guarantees its own.
 
         A value holds neither the rounding radius nor a safety margin: the
         caller pads it (lpsolver._lp_pad).
@@ -857,26 +854,12 @@ class Star(ReachableSet):
                 return [None] * entries.size
             return [self.V[i, 0] for i in entries]
         solver = _bound_lp_solver(lp_solver)
-        objectives = [self.V[i, 1:] for i in entries]
-        boxed = self
-        if not self._has_finite_predicate_box():
-            lb, ub, has_finite_box, empty = self._box_for_bounds(solver)
-            if empty:
-                return [None] * entries.size
-            boxed = None
-            if has_finite_box:
-                boxed = Star._trusted(self.V, self.C, self.d, lb.reshape(-1, 1), ub.reshape(-1, 1),
-                                      rounding_radius=self.rounding_radius)
-        if boxed is None:
-            sides = lp_bounds(objectives, self.C if self.C.shape[0] else None,
-                              self.d.reshape(-1) if self.C.shape[0] else None, lb, ub, flags,
-                              lp_solver=solver, margin=False)
-            optima = [side.value if side.proven else None for side in sides]
-        elif entries.size == 1:
-            # One LP: the single solve
-            optima = [boxed._solve_lp(objectives[0].reshape(-1, 1), minimize=flags[0], lp_solver=solver)]
-        else:
-            optima = boxed._solve_lp_batch(objectives, flags, solver)
+        lb, ub, _, empty = self._box_for_bounds(solver)
+        if empty:
+            return [None] * entries.size
+        boxed = self if self._has_finite_predicate_box() else Star._trusted(
+            self.V, self.C, self.d, lb.reshape(-1, 1), ub.reshape(-1, 1), rounding_radius=self.rounding_radius)
+        optima = boxed._solve_lp_batch([self.V[i, 1:] for i in entries], flags, solver)
         # SOUNDNESS: the sum with the center is rounded outward. Rounded to
         # nearest it can land inside the exact range.
         return [None if value is None
@@ -1124,73 +1107,38 @@ class Star(ReachableSet):
         lp_solver: Optional[str] = None,
     ) -> List[Optional[float]]:
         """
-        Batch solve LPs sharing this star's constraints.
+        The optimum of each objective over the predicate variables of this
+        star, moved outward to the value that the multipliers of HiGHS prove.
+        It holds no margin.
+
+        SOUNDNESS: an optimum without a proof is None, as an LP without an
+        optimum is. The margin of the caller is sized for the accuracy that
+        HiGHS states, and nothing guarantees that accuracy.
 
         Args:
             objectives: List of objective vectors
             minimize_flags: List of booleans (True=minimize)
-            lp_solver: Solver to use
+            lp_solver: The solver of the caller's choice. The LPs run on
+                HiGHS whatever it is, since the proof needs its multipliers.
 
         Returns:
-            List of optimal objective values (None if infeasible)
+            One value or None per objective
         """
         if self.num_generators == 0:
             if self._is_cut_off_point():
                 return [None] * len(objectives)
             return [0.0] * len(objectives)
 
-        A = self.C if self.C.size > 0 else None
-        b = self.d if self.C.size > 0 else None
-        lb = self.predicate_lb
-        ub = self.predicate_ub
+        rows = self.C.size > 0
+        sides = lp_bounds(objectives, self.C if rows else None, self.d if rows else None,
+                          self.predicate_lb, self.predicate_ub, minimize_flags,
+                          lp_solver=lp_solver, margin=False)
+        return [side.value if side.proven else None for side in sides]
 
-        return solve_lp_batch(
-            objectives=objectives, A=A, b=b,
-            lb=lb, ub=ub,
-            minimize_flags=minimize_flags,
-            lp_solver=lp_solver,
-        )
-
-    def _solve_lp(
-        self, f: np.ndarray, minimize: bool = True,
-        lp_solver: Optional[str] = None,
-    ) -> Optional[float]:
-        """
-        Solve LP: min/max f^T * alpha subject to C * alpha <= d and bounds.
-
-        Args:
-            f: Objective coefficient vector
-            minimize: If True, minimize; else maximize
-            lp_solver: Solver to use
-
-        Returns:
-            Optimal objective value, or None if infeasible
-        """
-        if self.num_generators == 0:
-            return None if self._is_cut_off_point() else 0.0
-
-        # Prepare constraints for solve_lp
-        A = self.C if self.C.size > 0 else None
-        b = self.d if self.C.size > 0 else None
-        lb = self.predicate_lb if self.predicate_lb is not None else None
-        ub = self.predicate_ub if self.predicate_ub is not None else None
-
-        # Call centralized LP solver
-        fval, status = solve_lp(
-            f=f,
-            A=A,
-            b=b,
-            lb=lb,
-            ub=ub,
-            lp_solver=lp_solver,
-            minimize=minimize
-        )
-
-        # Return objective value or None if infeasible
-        if status in ['optimal', 'optimal_inaccurate']:
-            return fval
-        else:
-            return None
+    def _solve_lp(self, f: np.ndarray, minimize: bool = True,
+                  lp_solver: Optional[str] = None) -> Optional[float]:
+        """The optimum of one objective, proven as in _solve_lp_batch."""
+        return self._solve_lp_batch([np.asarray(f).reshape(-1)], [minimize], lp_solver)[0]
 
     def is_empty(self, *, lp_solver: Optional[str] = None) -> bool:
         """Whether the star is shown to have no point.

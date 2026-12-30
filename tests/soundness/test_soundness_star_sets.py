@@ -72,6 +72,7 @@ from n2v.sets._predicate_box import box_cut_by_single_entry_rows
 from n2v.sets.image_star import ImageStar
 from n2v.sets.plot import star_vertices
 from n2v.sets.star import fresh_predicate_tag
+from n2v.utils.lpsolver import LPBound
 from tests._oracles import rational as Q
 from tests._oracles.membership import LP_TOL, distance, uncovered
 from tests._oracles.membership import rows as stored_rows
@@ -900,7 +901,7 @@ def test_estimate_query_encloses_the_exact_range(name, query):
 
 
 def _poisoning(real, poison, mode):
-    """A stand-in for ``solve_lp_batch`` that answers every objective equal
+    """A stand-in for ``lp_bounds`` that answers every objective equal
     to one of the rows in ``poison`` with no optimum (``mode='none'``), or
     raises in the single-coordinate call a worker of the parallel path makes
     (``mode='raise'``), and the others with the real solver."""
@@ -910,7 +911,7 @@ def _poisoning(real, poison, mode):
         if mode == "raise" and any(hit) and len(objectives) == 2:
             raise RuntimeError("injected LP failure")
         values = real(objectives, *args, **kwargs)
-        return [None if h else v for v, h in zip(values, hit)]
+        return [LPBound(None, 'failed', False) if h else v for v, h in zip(values, hit)]
     return stub
 
 
@@ -931,8 +932,8 @@ def test_stored_ranges_falls_back_to_an_enclosure_when_an_lp_fails(
     import n2v.sets.star as star_module
     exact, star = make(name)
     poison = [np.asarray(star.V[i, 1:], dtype=np.float64) for i in (1, 2)]
-    monkeypatch.setattr(star_module, "solve_lp_batch", _poisoning(
-        star_module.solve_lp_batch, poison, mode))
+    monkeypatch.setattr(star_module, "lp_bounds", _poisoning(
+        star_module.lp_bounds, poison, mode))
     if path == "parallel=False":
         lo, hi = star._stored_ranges(parallel=False)
     else:
@@ -1147,8 +1148,8 @@ _HIGHS_VALUES = {"highs": "highs", "highs-ds": "highs-ds",
 
 
 def _recording(real, seen):
-    """``real`` (``solve_lp`` or ``solve_lp_batch``), recording the solver
-    each call is given, resolved as the solver resolves it."""
+    """``real`` (``lp_bounds``), recording the solver each call is given,
+    resolved as the solver resolves it."""
     def wrapper(*args, **kwargs):
         seen.append(resolve_lp_solver(kwargs.get("lp_solver")))
         return real(*args, **kwargs)
@@ -1163,18 +1164,14 @@ def test_lp_range_query_with_each_highs_solver_is_the_exact_range(
     ``_stored_ranges`` on the batch and the parallel path, ``bounds``) with each
     HiGHS value of ``lp_solver`` returns the exact range (pad 1e-12, LP error
     1e-9 relative, as above), and every LP it solves is given the solver the
-    caller named: each call of ``solve_lp`` and ``solve_lp_batch`` is
-    recorded. The stars: binding rows over a finite box and a box open on
+    caller named: each call of ``lp_bounds`` is recorded. The stars: binding rows over a finite box and a box open on
     one side. A CVXPY solver is replaced by HiGHS and has its cells in
     ``test_soundness_range_rounding.py``. Catches a query that drops the
     caller's solver on one path (``bounds``, the batch path, a worker of the parallel path) and
     solves with the global default instead."""
     import n2v.sets.star as star_module
     seen = []
-    monkeypatch.setattr(star_module, "solve_lp_batch",
-                        _recording(star_module.solve_lp_batch, seen))
-    monkeypatch.setattr(star_module, "solve_lp",
-                        _recording(star_module.solve_lp, seen))
+    monkeypatch.setattr(star_module, "lp_bounds", _recording(star_module.lp_bounds, seen))
     exact, star = make(name)
     e_lo, e_hi = exact.ranges()
     n = star.dim

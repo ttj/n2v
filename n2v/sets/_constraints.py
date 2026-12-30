@@ -879,7 +879,7 @@ def cut_system(system: ConstraintSystem, rows: np.ndarray, bounds: np.ndarray,
     sign) is added with its bound rounded up. For the other rows the result
     is the tightest system around the cut set that the certified LP layer
     gives: one LP per row direction of the system, each bound on the
-    outward side of its optimum, and a direction without a usable LP bound
+    outward side of its optimum, and a direction without a proven LP bound
     keeps the bound it has. The result is then larger than the cut set.
 
     The cut is made empty only where a row holds nowhere, or where the LP
@@ -915,15 +915,14 @@ def cut_system(system: ConstraintSystem, rows: np.ndarray, bounds: np.ndarray,
     A = np.vstack([A, general[:, :-1]])
     b = np.concatenate([b, general[:, -1]])
     lb, ub = new.variable_bounds()
-    finite_box = bool(np.all(np.isfinite(lb)) and np.all(np.isfinite(ub)))
     directions, keys = new.template()
     answers = lp_bounds(list(directions), A, b, lb, ub,
                         minimize_flags=[False] * len(keys), lp_solver=lp_solver)
     reported_empty = False
     for key, answer in zip(keys, answers):
-        # Without a finite box a solver can report an optimum for an LP that
-        # has none, so there only a proven bound is taken.
-        if answer.status == 'optimal' and (finite_box or answer.proven):
+        # SOUNDNESS: the solver's word is not enough. Its optimum can lie
+        # inside the range, and the row would cut points of the set off.
+        if answer.status == 'optimal' and answer.proven:
             new.add_constraint(*key, answer.value)
         reported_empty = reported_empty or answer.status == 'infeasible'
     if reported_empty and confirm_infeasible(A, b, lb, ub):

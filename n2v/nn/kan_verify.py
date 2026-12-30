@@ -269,9 +269,10 @@ def _star_margin(star, hs):
     """A lower bound of ``min_y max_i (G_i y - g_i)`` over a star, and the
     minimiser that the solver found.
 
-    The bound is the certified one of the LP layer.  Only a proof of
-    infeasibility makes a star count as empty, and any other failure gives
-    ``-inf`` (nothing proved).
+    The bound is the certified one of the LP layer.  An optimum without a
+    proof is replaced by the interval bound.  Only a proof of infeasibility
+    makes a star count as empty, and any other failure gives ``-inf``
+    (nothing proved).
     """
     rows = star.affine_map(hs.G, -hs.g)              # G y - g, with its rounding radius
     if star.num_generators == 0:
@@ -289,7 +290,8 @@ def _star_margin(star, hs):
     bound, = lp_bounds([cost], A, b, lb, ub)
     if bound.status == "optimal":
         r = linprog(cost, A_ub=A, b_ub=b, bounds=np.column_stack([lb, ub]), method="highs")
-        return float(bound.value - rows.rounding_radius.max()), None if r.x is None else r.x[:m]
+        margin = bound.value - rows.rounding_radius.max() if bound.proven else low.max()
+        return float(margin), None if r.x is None else r.x[:m]
     if bound.status == "infeasible" and star.is_empty():
         return np.inf, None
     return -np.inf, None

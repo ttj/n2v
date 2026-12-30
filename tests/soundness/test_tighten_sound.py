@@ -22,7 +22,6 @@ from n2v.sets.star import Star
 from n2v.utils.lpsolver import check_feasibility
 from n2v.refine import FaithfulSelector, LinearSpec, Status, verify_refine
 from n2v.refine.reach_relaxed import extract_layers, relaxed_reach
-from tests.known_bugs import known_bug
 from tests.unit.refine.conftest import _assert_honest_ce
 
 
@@ -690,18 +689,9 @@ def test_contract_input_boxes_hold_every_feasible_point(engine_device):
     assert _q_leading_range(*systems[3], 2) is None, "test setup"
 
 
-_BOXLESS_BOUND_BUG = (
-    "on a Star with no predicate box the lp_cpu bound LP (also the dual_gpu "
-    "fallback) takes HiGHS's optimum without a certificate (Star._solve_lp_batch, "
-    "as Star.bounds does), and HiGHS reports "
-    "a finite optimum for an unbounded direction whose slope is below its "
-    "tolerance: the upper bound 1.0000002 leaves out members up to 1001, and "
-    "a relaxed reach built on it leaves out true outputs")
-
-
 @pytest.mark.parametrize("backend, box", [
-    pytest.param("lp_cpu", False, marks=known_bug(17, _BOXLESS_BOUND_BUG)),
-    pytest.param("dual_gpu", False, marks=known_bug(17, _BOXLESS_BOUND_BUG)),
+    ("lp_cpu", False),
+    ("dual_gpu", False),
     ("lp_cpu", True),
     ("dual_gpu", True),
 ])
@@ -711,10 +701,9 @@ def test_neuron_bounds_hold_a_direction_with_a_small_slope(backend, box,
     predicate box a2 in [0, 1e12]): the member a = (1, 1e12) has x =
     1 + 1e-9 * 1e12, about 1001, and a = (-1, 0) has x = -1; ``neuron_bounds``
     must hold both, compared in rationals. Without a predicate box the
-    direction a2 is unbounded and the true upper bound is infinite; the
-    bound LP's raw optimum is not a bound there (marked). With a finite
-    predicate box the optimum is certified (the passing neighbour, same
-    reference). Catches a bound LP whose solver answer is used without a
+    direction a2 is unbounded and the true upper bound is infinite: HiGHS
+    still reports a finite optimum for it, since the slope lies below its
+    tolerance. Catches a bound LP whose solver answer is used without a
     certificate."""
     from fractions import Fraction
 
@@ -735,7 +724,8 @@ def test_neuron_bounds_hold_a_direction_with_a_small_slope(backend, box,
     for a in members:
         x = sum((Fraction(float(g)) * Fraction(float(v))
                  for g, v in zip(V[0, 1:], a)), Fraction(float(V[0, 0])))
-        assert Fraction(float(lb[0, 0])) <= x <= Fraction(float(ub[0, 0])), \
+        # Python compares a Fraction with a float exactly, and with an infinite one as well.
+        assert float(lb[0, 0]) <= x <= float(ub[0, 0]), \
             f"{backend}: member value {float(x)} outside [{lb[0, 0]}, {ub[0, 0]}]"
 
 

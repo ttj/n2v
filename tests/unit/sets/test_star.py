@@ -1590,7 +1590,7 @@ class TestStar:
                       [0.0, 1.0],
                       [0.0, -1.0]])
         d = np.array([[0.5], [-0.5], [0.5], [-0.5]])
-        star = Star(V, C, d)
+        star = Star(V, C, d, -np.ones(2), np.ones(2))
 
         # Any objective should give same value since feasible region is a point
         f = np.array([[1.0], [0.0]])

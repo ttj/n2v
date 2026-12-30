@@ -55,6 +55,7 @@ import torch.nn as nn
 
 from n2v.sets import Star
 from n2v.sets.image_star import ImageStar
+from n2v.utils.lpsolver import LPBound
 from tests._oracles import rational as Q
 from tests._oracles.membership import LP_TOL, distance
 from tests.cell_support import (assert_covered, hwc_index, image_set,
@@ -466,7 +467,7 @@ def _poisoning(real, poison, mode):
         if mode == "raise" and any(hit) and len(objectives) == 2:
             raise RuntimeError("injected LP failure")
         values = real(objectives, *args, **kwargs)
-        return [None if h else v for v, h in zip(values, hit)]
+        return [LPBound(None, 'failed', False) if h else v for v, h in zip(values, hit)]
     return stub
 
 
@@ -489,8 +490,8 @@ def test_stored_ranges_falls_back_to_an_enclosure_when_an_lp_fails(
     exact, image = low_rank(kind, shape_name)
     V2 = image.V.reshape(image.dim, -1)
     poison = [np.asarray(V2[i, 1:], dtype=np.float64) for i in (4, 17)]
-    monkeypatch.setattr(star_module, "solve_lp_batch", _poisoning(
-        star_module.solve_lp_batch, poison, mode))
+    monkeypatch.setattr(star_module, "lp_bounds", _poisoning(
+        star_module.lp_bounds, poison, mode))
     if path == "parallel=False":
         lo, hi = image._stored_ranges(parallel=False)
     else:
