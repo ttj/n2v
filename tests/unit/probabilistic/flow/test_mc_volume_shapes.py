@@ -89,8 +89,6 @@ class TestDeterminismAndConvergence:
 # ---------------------------------------------------------------------------
 from scipy.stats import binom  # noqa: E402
 
-from tests.known_bugs import known_bug  # noqa: E402
-
 
 def _halfwidth(n, p, alpha=1e-6):
     """Half-width of an interval that holds the share of a Bin(n, p) count
@@ -144,15 +142,10 @@ class TestDefaultSamplingBox:
         se_expected = math.sqrt(p_hat * (1 - p_hat) / n) * cube
         assert abs(se - se_expected) <= 1e-3 * se_expected, (se, se_expected)
 
-    @known_bug(13, "without a bounding box estimate_volume samples the cube "
-                   "[-3q, 3q]^d around the origin whatever the set's centre, "
-                   "so a set away from the origin is given volume 0 with "
-                   "standard error 0")
     def test_default_box_gives_the_volume_of_a_set_away_from_the_origin(self):
         """The disc of radius 1 at (10, 10) has area pi; the estimate must
-        be within five of its own (positive) standard errors of it. Today
-        the default cube [-3, 3]^2 misses the disc and the answer is
-        0 +/- 0."""
+        be within five of its own (positive) standard errors of it. A cube
+        around the origin would miss the disc and give 0 +/- 0."""
         s = _set_with_score(BallScore(center=torch.tensor([10.0, 10.0])),
                             threshold=1.0, dim=2)
         vol, se = s.estimate_volume(n_samples=200_000)

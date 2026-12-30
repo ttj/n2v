@@ -65,7 +65,6 @@ class TestBoundary2D:
 # ---------------------------------------------------------------------------
 # Completeness of the contour
 # ---------------------------------------------------------------------------
-from tests.known_bugs import known_bug  # noqa: E402
 
 
 def _distance_to_circle(paths, centre, radius):
@@ -113,10 +112,6 @@ class TestContourCompleteness:
         off, gap = _distance_to_circle(paths, (0.0, 0.0), 1.5)
         assert off <= tol and gap <= tol, (off, gap, tol)
 
-    @known_bug(13, "without bounds boundary_2d evaluates the square "
-                   "[-3q, 3q]^2 around the origin whatever the set's centre, "
-                   "so the boundary of a set away from the origin is returned "
-                   "as no contour at all")
     def test_default_bounds_hold_a_set_away_from_the_origin(self):
         """The unit circle at (10, 10), no bounds given: the returned contour
         must trace it. A square around the origin would miss it."""

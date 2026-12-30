@@ -64,7 +64,8 @@ class DeflationPCA:
         Args:
             n_components: Number of components to extract (N in the paper)
             max_iter: Maximum gradient ascent iterations per component
-            tol: Convergence tolerance (stop when change < tol)
+            tol: Tolerance on the variance change. For centered entries
+                below unit magnitude, ascent uses a unit peak magnitude.
             learning_rate: Step size for gradient ascent
             variance_threshold: If set, stop extracting components when remaining
                 variance falls below this value (Algorithm 1 J_threshold)
@@ -172,6 +173,12 @@ class DeflationPCA:
         # Initialize with random unit vector
         a = np.random.randn(n)
         a = a / np.linalg.norm(a)
+
+        # Keep small signals visible to both the gradient and the stopping
+        # test. Deflation and the variance threshold use the original units.
+        peak = max(abs(Z.min()), abs(Z.max()))
+        if 0 < peak < 1:
+            Z = np.divide(Z, peak, dtype=np.float64)
 
         # Cache a Gram matrix only when it costs at most two data matrices.
         gram = None

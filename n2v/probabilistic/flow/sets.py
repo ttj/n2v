@@ -220,8 +220,8 @@ class ProbabilisticSet:
         return scores <= self.threshold
 
     def _default_bounds(self):
-        """A cube of half-width 3q about the origin."""
-        center = torch.zeros(self.dim)
+        """A cube of half-width 3q about the score's center, or the origin."""
+        center = getattr(self.score_fn, "center", torch.zeros(self.dim))
         radius = self.threshold * 3.0
         return center - radius, center + radius
 
@@ -236,7 +236,8 @@ class ProbabilisticSet:
         Args:
             n_samples: Number of MC samples.
             bounding_box: (low, high) tensors defining the sampling region.
-                Defaults to a cube of half-width 3q about the origin.
+                Defaults to a cube of half-width 3q about the score's
+                center, or the origin for a score without a center.
 
         Returns:
             (volume_estimate, standard_error)

@@ -23,10 +23,12 @@ def _flow_dtype(flow):
     return model_number_type(flow) if isinstance(flow, nn.Module) else torch.float32
 
 
-def _time_grid(start, end, n_steps, state):
+def _time_grid(start, end, n_steps, method, state):
+    """Include both endpoints, even for a single integration step."""
     if isinstance(n_steps, bool) or not isinstance(n_steps, Integral) or n_steps < 1:
         raise ValueError(f"n_steps must be a positive integer, got {n_steps!r}")
-    return torch.linspace(start, end, int(n_steps), device=state.device, dtype=state.dtype)
+    points = int(n_steps) + 1 if method in ('rk4', 'euler') else max(2, int(n_steps))
+    return torch.linspace(start, end, points, device=state.device, dtype=state.dtype)
 
 
 def odeint(*args, **kwargs):
@@ -66,10 +68,9 @@ class FlowODE(nn.Module):
         Args:
             y: (batch, dim) data points.
             t: Starting time (flow time at which y lives).
-            n_steps: Number of integration steps. For adaptive solvers
-                (dopri5) this is the number of output grid points; internal
-                stepping is chosen by the solver. For fixed-step solvers
-                (rk4, euler) this is the exact number of steps.
+            n_steps: Number of intervals for rk4 and euler, with one more
+                grid point than intervals. For dopri5 this sets the output
+                point count (at least two). The solver chooses its own steps.
             method: torchdiffeq solver. 'dopri5' (default, adaptive,
                 accurate) or 'rk4'/'euler' (fixed-step, fast inference).
             atol, rtol: absolute/relative tolerances. Ignored by fixed-step
@@ -81,7 +82,7 @@ class FlowODE(nn.Module):
         if t == 0.0:
             return y.clone()
 
-        t_span = _time_grid(t, 0, n_steps, y)
+        t_span = _time_grid(t, 0, n_steps, method, y)
 
         def odefunc(t_val, y_val):
             t_batch = t_val.expand(y_val.shape[0])
@@ -114,7 +115,8 @@ class FlowODE(nn.Module):
         Args:
             z: (batch, dim) latent points.
             t: Endpoint of integration (flow time at which to stop).
-            n_steps: Number of integration steps.
+            n_steps: Number of intervals for rk4 and euler. For dopri5
+                this sets the output point count (at least two).
             method: torchdiffeq solver.
             atol, rtol: tolerances for adaptive solvers.
 
@@ -124,7 +126,7 @@ class FlowODE(nn.Module):
         if t == 0.0:
             return z.clone()
 
-        t_span = _time_grid(0, t, n_steps, z)
+        t_span = _time_grid(0, t, n_steps, method, z)
 
         def odefunc(t_val, y_val):
             t_batch = t_val.expand(y_val.shape[0])

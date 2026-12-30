@@ -300,7 +300,6 @@ def test_batch_size_none_means_no_chunking():
 # hand-written traces, never from n2v.
 # ---------------------------------------------------------------------------
 
-from tests.known_bugs import known_bug  # noqa: E402
 
 _A3 = torch.tensor([[0.5, -1.25, 0.25],
                     [0.75, -0.5, 2.0],
@@ -461,21 +460,14 @@ class TestLogDetScoreMatchesItsClosedForm:
         assert (score(y) - _closed_form(y, 0.125)).abs().max().item() <= 1e-9
 
     @pytest.mark.parametrize('n_steps', [
-        pytest.param(1, marks=known_bug(
-            13, "LogDetFlowScore builds its time grid with n_steps points, so "
-                "a fixed-step solver takes n_steps - 1 steps although the "
-                "docstring says n_steps is the exact number of steps; "
-                "n_steps = 1 integrates nothing and the score is "
-                "0.5 ||y||^2 for every field")),
+        1,
         2,
     ])
     def test_one_fixed_step_is_taken_when_n_steps_is_one(self, n_steps):
         """The docstring: for fixed-step solvers ``n_steps`` "is the exact
         number of steps". On a constant field c every rk4 step is exact, so
         any step count >= 1 gives 0.5 ||y - c t||^2 (the Jacobian is zero).
-        ``n_steps = 1`` asks for one step; today the grid has one point and
-        no step is taken. ``n_steps = 2`` is the passing neighbour with the
-        same reference."""
+        ``n_steps = 1`` asks for one step and needs both ends in the grid."""
         from n2v.probabilistic.flow.logdet_scores import LogDetFlowScore
 
         c = torch.tensor([3.0, -1.0, 0.5], dtype=torch.float64)

@@ -5,8 +5,6 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.known_bugs import known_bug
-
 
 class TestVelocityField:
     """Tests for VelocityField network."""
@@ -528,30 +526,21 @@ class TestFlowODEExactFlows:
         assert (norms - expected).abs().max().item() <= 1e-9
 
 
-_STEP_COUNT_BUG = known_bug(
-    13, "FlowODE.forward and FlowODE.inverse build their time grid with "
-        "torch.linspace(.., n_steps) points, so a fixed-step solver takes "
-        "n_steps - 1 steps although the docstring says n_steps is the exact "
-        "number of steps; n_steps = 1 integrates nothing and returns the "
-        "input unchanged")
-
-
 class TestFlowODEStepCount:
     """For 'rk4' and 'euler' the docstrings say ``n_steps`` "is the exact
     number of steps"."""
 
     @pytest.mark.parametrize('direction,n_steps', [
-        pytest.param('forward', 1, marks=_STEP_COUNT_BUG),
+        ('forward', 1),
         ('forward', 2),
-        pytest.param('inverse', 1, marks=_STEP_COUNT_BUG),
+        ('inverse', 1),
         ('inverse', 2),
     ])
     def test_fixed_step_count(self, direction, n_steps):
         """On a constant field c every rk4 step is exact, so any step count
         >= 1 moves a point by exactly c t (backward for forward, onward for
-        inverse). ``n_steps = 1`` asks for one step; today the grid has a
-        single point and nothing moves. ``n_steps = 2`` is the passing
-        neighbour with the same reference."""
+        inverse). ``n_steps = 1`` asks for one step and needs both ends in
+        the time grid."""
         from n2v.probabilistic.flow.ode import FlowODE
 
         flow = FlowODE(_ShiftField(_C2, torch.zeros(2, dtype=torch.float64)))
@@ -603,12 +592,7 @@ class TestScenarioSamplesLandOnTheSet:
 
     @pytest.mark.parametrize('n_ode_steps', [
         30,
-        pytest.param(1, marks=known_bug(
-            13, "with ProbVerifyConfig(n_ode_steps=1), which its own check "
-                "accepts, FlowODE.inverse takes no step and returns the "
-                "latent samples unchanged, so the scenario method samples "
-                "the latent ball instead of the set and answers UNSAT for an "
-                "unsafe band that holds 44 % of the set's mass")),
+        1,
     ])
     def test_unsafe_band_inside_the_set_is_not_answered_unsat(self,
                                                               n_ode_steps):
@@ -867,3 +851,20 @@ class TestDiTLiteVelocityOfARowDoesNotDependOnItsBatch:
             assert out.shape == (n, 2)
             hand = _dit_by_hand(dit, t[idx], y[idx])
         assert (out[idx] - hand).abs().max().item() <= 1e-12
+
+
+@pytest.mark.parametrize("method", ["euler", "rk4"])
+def test_fixed_grid_uses_four_intervals_for_flow_and_logdet(method):
+    from n2v.probabilistic.flow.ode import FlowODE
+    from n2v.probabilistic.flow.logdet_scores import LogDetFlowScore
+
+    flow = FlowODE(_LinearField(_A2))
+    y = _pts2(3, seed=5)
+    h = 0.5 / 4
+    reverse = y @ torch.linalg.matrix_power(_step_matrix(method, -h * _A2), 4).T
+    forward = y @ torch.linalg.matrix_power(_step_matrix(method, h * _A2), 4).T
+    torch.testing.assert_close(flow(y, t=0.5, n_steps=4, method=method), reverse, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(flow.inverse(y, t=0.5, n_steps=4, method=method), forward, rtol=1e-12, atol=1e-12)
+    score = LogDetFlowScore(flow, t=0.5, n_steps=4, method=method)
+    expected = 0.5 * reverse.square().sum(1) + 0.5 * torch.trace(_A2)
+    torch.testing.assert_close(score(y), expected, rtol=1e-12, atol=1e-12)

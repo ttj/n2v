@@ -14,7 +14,6 @@ from scipy.stats import beta
 from n2v.errors import UnsupportedError
 from n2v.sets.probabilistic_box import ProbabilisticBox
 from n2v.sets.box import Box
-from tests.known_bugs import known_bug
 
 
 class TestProbabilisticBoxConstruction:
@@ -455,15 +454,8 @@ class TestGuaranteeFromTheCalibration:
         (0.99, 0.95, 1_000_000, 473),
         (0.9, 0.5, 1_000_000, 17),
         pytest.param(0.99, 0.95, 473, 473, id="max_m-is-the-answer"),
-        pytest.param(0.8, 0.5, 1_000_000, 9, marks=known_bug(
-            13, "ProbabilisticBox.compute_parameters starts its search at "
-                "m = 10, so it returns 10 where a smaller m reaches the "
-                "targets (9 for coverage 0.8 and confidence 0.5)")),
-        pytest.param(0.5, 0.45, 5, 3, marks=known_bug(
-            13, "ProbabilisticBox.compute_parameters starts its search at "
-                "m = 10, so with max_m below 10 it raises although a smaller "
-                "m reaches the targets (3 for coverage 0.5 and confidence "
-                "0.45)", raises=ValueError)),
+        (0.8, 0.5, 1_000_000, 9),
+        (0.5, 0.45, 5, 3),
     ])
     def test_compute_parameters_returns_the_smallest_sufficient_m(
             self, coverage, confidence, max_m, smallest):
@@ -606,6 +598,13 @@ class TestOperationsKeepTheImageAndTheGuarantee:
         total = a.minkowski_sum(b)
         assert total.confidence <= min(a.confidence, b.confidence), (
             total.confidence, a.confidence, b.confidence)
+
+
+def test_compute_parameters_at_first_rank_and_just_above_its_confidence():
+    exact = ProbabilisticBox.compute_parameters(0.5, 0.25, max_m=2)
+    assert exact == (2, 1, 0.5)
+    above = ProbabilisticBox.compute_parameters(0.5, np.nextafter(0.25, 1.0), max_m=3)
+    assert above == (3, 2, 0.5)
 
 
 @pytest.mark.parametrize("m,ell,epsilon", [(10, 1, 0.1), (24, 12, 0.45), (23, 22, 0.1),

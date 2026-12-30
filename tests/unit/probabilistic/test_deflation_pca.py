@@ -11,7 +11,6 @@ import numpy as np
 from n2v.probabilistic import conformal_reach
 from n2v.probabilistic.dimensionality.deflation_pca import DeflationPCA
 from n2v.sets import Box
-from tests.known_bugs import known_bug
 
 
 class TestDeflationPCAFit:
@@ -676,9 +675,6 @@ class TestDeflationPCASizesAndScales:
                 tracemalloc.stop()
         assert peak - base <= 16 * X.nbytes + 2 ** 20, f"peak {(peak - base) / 1e6:.1f} MB for {X.nbytes / 1e3:.0f} kB"
 
-    @known_bug(13, "DeflationPCA compares the absolute change of the objective with tol and steps with a fixed "
-                   "learning_rate, so with the default options (the ones conformal_reach uses) on data of small scale "
-                   "the ascent stops after its second step at a nearly random direction")
     def test_components_do_not_depend_on_the_scale_of_the_data(self):
         """The principal directions of c X are those of X. The data of the oracle above divided by 128 (top standard
         deviation 1/16, all values still dyadic), fitted with the default options for five starts, must give the same

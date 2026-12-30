@@ -272,8 +272,8 @@ class ProbabilisticBox:
             epsilon = float(np.nextafter(epsilon, 0.0))
 
         from n2v.probabilistic._binomial import calibration_confidence
-        # The confidence of rank m - 1 increases with m.
-        lo, hi = 10, int(max_m) + 1
+        # Rank m - 1 is valid from m = 2 and its confidence increases with m.
+        lo, hi = 2, int(max_m) + 1
         while lo < hi:
             m = (lo + hi) // 2
             if calibration_confidence(m, m - 1, epsilon) >= target_confidence:

@@ -612,7 +612,7 @@ def _linear_flow(rate):
 @pytest.mark.parametrize("kind", ["unbounded", "bounded", "union"])
 def test_ode_options_reach_the_flow(kind):
     """``t``, ``n_ode_steps`` and ``ode_method`` are handed to the flow: with
-    the velocity 4 y, Euler over [0, 0.5] on a grid of 2 points gives
+    the velocity 4 y, Euler over [0, 0.5] in one step gives
     y = (1 + 4 * 0.5) z = 3 z, so U = {y0 >= 6} is z0 >= 2 (Gaussian mass
     0.0228, mean count 34 of 1500; in the ball q = 2.5 mass 0.0124, mean 19).
     A flow left at one of its defaults moves the data elsewhere: 100 Euler
@@ -626,7 +626,7 @@ def test_ode_options_reach_the_flow(kind):
     mass = norm.sf(2.0) if kind == "unbounded" else _ball_slab(2.0, math.inf, 2.5)
     r = _estimate(kind, _linear_flow(4.0),
                   [unsafe] if kind == "union" else unsafe,
-                  q=2.5, n_samples_per_level=n, t=0.5, n_ode_steps=2,
+                  q=2.5, n_samples_per_level=n, t=0.5, n_ode_steps=1,
                   ode_method="euler", seed=8)
     lo, hi = _binomial_window(n, mass)
     assert r.levels_used == 1 and lo <= r.final_unsafe_count <= hi, (
@@ -682,8 +682,8 @@ def test_two_copies_of_one_halfspace_run_with_different_seeds(layout, seed):
 
 
 _ODE_VARIANTS = {
-    # Euler with 7 points over [0, 0.75] at velocity 2 y: y = 1.25 ** 6 z.
-    "euler": dict(ode_method="euler", n_ode_steps=7, ode_atol=1e-3,
+    # Euler with 6 steps over [0, 0.75] at velocity 2 y: y = 1.25 ** 6 z.
+    "euler": dict(ode_method="euler", n_ode_steps=6, ode_atol=1e-3,
                   ode_rtol=1e-3, scale=1.25 ** 6),
     # dopri5 reads the tolerances; at 1e-2 its result differs from the
     # default 1e-5 in the low bits: y is about exp(1.5) z.

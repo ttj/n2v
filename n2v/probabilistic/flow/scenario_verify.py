@@ -109,9 +109,7 @@ def _qmc_sample_latents(
         antithetic: when True, draw ``ceil(n_samples / 2)`` Sobol points
             and pair each ``z`` with ``-z`` to fill ``n_samples`` total.
             For odd ``n_samples`` the final unpaired Sobol point is
-            included as-is. Each sample is marginally N(0, I_d) (the
-            standard Gaussian is symmetric), so the scenario bound still
-            applies.
+            included as-is. A point and its mirror are dependent.
 
     Returns:
         ``(n_samples, dim)`` torch tensor of standard normal QMC samples.
@@ -130,6 +128,32 @@ def _qmc_sample_latents(
         z_pair = np.concatenate([z, -z], axis=0)  # (2 * n_base, d)
         z = z_pair[:n_samples]  # trim to exactly n_samples
     return torch.from_numpy(z).to(device=device, dtype=dtype)
+
+
+def _scenario_qmc(n, dim, seed, antithetic):
+    """Draw independently in equal strata visited in scrambled Sobol order.
+
+    For a pair, stratify the magnitude of the first coordinate and pick
+    one sign at random. Each pair costs one flow evaluation. Conditional
+    on the order, the miss probabilities have mean 1-p, so their product
+    is at most (1-p)**n by the arithmetic-geometric mean inequality.
+    """
+    from scipy.special import ndtri
+    from scipy.stats import qmc
+
+    rng = np.random.default_rng(seed)
+    bits = (int(n) - 1).bit_length()
+    order = qmc.Sobol(1, seed=rng).random_base2(bits).ravel()
+    strata = (order * (1 << bits)).astype(int)
+    u = (strata[strata < n] + rng.random(n)) / n
+    z = rng.standard_normal((n, dim))
+    if antithetic:
+        # Choose between z and -z independently for each base draw.
+        z[:, 0] = ndtri(np.maximum(0.5 * u, np.finfo(float).tiny))
+        z[rng.random(n) < 0.5] *= -1
+    else:
+        z[:, 0] = ndtri(np.clip(u, np.finfo(float).tiny, np.nextafter(1., 0.)))
+    return z
 
 
 @dataclass
@@ -1104,23 +1128,13 @@ def certify_halfspace_disjoint(
             specified together with adaptive_threshold.
         sampling_strategy: ``'uniform'`` (default) draws latent samples
             from the truncated Gaussian on the ball ``||z|| <= threshold_q``
-            via :func:`sample_truncated_gaussian_ball`. ``'qmc'`` instead
-            draws Sobol-based quasi-Monte-Carlo samples from N(0, I_d)
-            (untruncated) via :func:`_qmc_sample_latents`. QMC reduces
-            estimator variance for smooth integrands; the scenario bound
-            still applies because Sobol+norm.ppf samples are
-            equidistributed on N(0, I).
-
-            **Soundness note:** when ``sampling_strategy='qmc'``, samples
-            are drawn from the full N(0, I_d) (not truncated to the
-            conformal level set ``||z|| <= threshold_q``). The scenario
-            bound is still well-defined under this sampling distribution,
-            but the joint composition with the conformal layer
-            ``epsilon_total = 1 - (1 - epsilon_1)(1 - epsilon_2)`` was
-            derived under the 'uniform' (truncated) assumption and may
-            not be tight under QMC. QMC is currently experimental for
-            variance-reduction ablations; do not rely on the joint
-            epsilon for sound certification under QMC.
+            via :func:`sample_truncated_gaussian_ball`. Both QMC strategies
+            use the full normal law. They visit equal strata of the first
+            coordinate in Sobol order and draw independently within each.
+            For ``'qmc+antithetic'``, N counts pairs. The strata are on the
+            absolute first coordinate and one randomly chosen member of
+            each pair is evaluated. Neither QMC bound is for the truncated
+            law used in the conformal composition.
 
     Returns:
         HalfSpaceDisjointResult. ``disjoint=True`` iff every sample has
@@ -1146,10 +1160,7 @@ def certify_halfspace_disjoint(
             q=threshold_q, dim=G.shape[1], n_samples=n_samples,
         )
     elif sampling_strategy in ('qmc', 'qmc+antithetic'):
-        z_samples_np = _qmc_sample_latents(
-            n_samples=n_samples, dim=G.shape[1], seed=seed, device='cpu', dtype=torch.float64,
-            antithetic=sampling_strategy == 'qmc+antithetic',
-        ).numpy()
+        z_samples_np = _scenario_qmc(n_samples, G.shape[1], seed, sampling_strategy == 'qmc+antithetic')
     else:
         raise ValueError(
             f"unsupported sampling_strategy: {sampling_strategy!r} "

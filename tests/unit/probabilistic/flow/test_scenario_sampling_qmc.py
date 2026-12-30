@@ -226,3 +226,20 @@ def test_qmc_antithetic_certifier_draws_exactly_n_samples():
     assert flow.batches == [101]
     assert res.n_samples_used == 101
     assert res.epsilon_2 == pytest.approx(math.log(100.0) / 101, rel=1e-15)
+
+
+def test_antithetic_certifier_uses_distinct_pairs_for_odd_budgets():
+    from scipy.special import ndtr
+
+    class RecordingFlow:
+        def inverse(self, z, **kwargs):
+            self.samples = z.numpy()
+            return z
+
+    n = 101
+    flow = RecordingFlow()
+    hs = HalfSpace(np.array([[1.0, 0.0]]), np.array([[-50.0]]))
+    certify_halfspace_disjoint(flow, 1., hs, n_samples=n, beta_2=0.01, seed=2,
+                               sampling_strategy="qmc+antithetic")
+    folded = 2 * ndtr(-np.abs(flow.samples[:, 0].astype(float)))
+    np.testing.assert_array_equal(np.sort(np.floor(n * folded)), np.arange(n))

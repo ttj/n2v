@@ -104,10 +104,9 @@ class LogDetFlowScore:
         Args:
             flow_model: A FlowODE-like instance exposing ``.velocity_field``.
             t: Starting time of the backward integration (default 1.0).
-            n_steps: Number of ODE grid points (default 30). For adaptive
-                solvers this is the output-time resolution; internal stepping
-                is chosen adaptively. For fixed-step solvers (rk4, euler)
-                this is the exact number of steps.
+            n_steps: Number of intervals for rk4 and euler (default 30).
+                For dopri5 this sets the output point count (at least two).
+                The solver chooses its own steps.
             method: torchdiffeq solver name. ``'dopri5'`` (default, adaptive,
                 accurate) or ``'rk4'`` / ``'euler'`` (fixed-step, fast).
             atol, rtol: absolute / relative tolerances. Ignored by fixed-step
@@ -160,7 +159,7 @@ class LogDetFlowScore:
         psi0 = y
         L0 = torch.zeros(batch, device=device, dtype=dtype)
 
-        t_span = _time_grid(self.t, 0.0, self.n_steps, y)
+        t_span = _time_grid(self.t, 0.0, self.n_steps, self.method, y)
 
         if self.method in ('rk4', 'euler'):
             trajectory = odeint(odefunc, (psi0, L0), t_span, method=self.method)

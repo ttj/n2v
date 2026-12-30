@@ -65,7 +65,6 @@ from n2v.probabilistic.flow.scores import FlowScore
 from n2v.probabilistic.flow.sets import AffineTransform, ProbabilisticSet
 from n2v.sets.halfspace import HalfSpace
 from n2v.utils.verify_specification import ProbVerifyConfig, verify_specification
-from tests.known_bugs import known_bug
 
 # A float32 cast moves each latent coordinate by at most |z_i| 2^-24, so a
 # sample of the ball of radius q lies in the ball of radius q (1 + 2^-23).
@@ -522,11 +521,7 @@ _SYMMETRIC_SLAB = HalfSpace(np.array([[1.0, -1.0], [-1.0, 1.0]]), np.full((2, 1)
 @pytest.mark.parametrize("strategy", [
     "uniform",
     "qmc",
-    pytest.param("qmc+antithetic", marks=known_bug(
-        13, "the 'qmc+antithetic' strategy pairs each Sobol point z with -z and states "
-            "epsilon_2 = ln(1/beta)/N for N samples, but on a region symmetric about the centre "
-            "a pair is one draw (both in or both out), so the certificate rests on N/2 draws: "
-            "24 of 300 seeds certify a slab that holds 2.26 % of the set at beta = 0.01")),
+    "qmc+antithetic",
 ])
 def test_a_certificate_keeps_its_confidence_on_a_region_symmetric_about_the_centre(strategy):
     """On the flow set of an identity stand-in flow with q = 4 (the disc holds 99.97 % of the
