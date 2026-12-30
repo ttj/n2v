@@ -86,6 +86,7 @@ MOVES = {
     "n2v.utils.subgraph": "models",
     "n2v.utils.bounds_precomputation": "reachability",
     "n2v.utils.falsify": "verification",
+    "n2v.utils.slopes": "verification",
     "n2v.utils.gnn_falsify": "verification",
     "n2v.utils.gnn_verify": "verification",
     "n2v.utils.onnx_validate": "verification",

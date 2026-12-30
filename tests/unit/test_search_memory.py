@@ -46,20 +46,20 @@ def test_a_forward_holds_as_many_inputs_as_fit(monkeypatch, method, points, func
     net = _Wide(functional).eval()
     monkeypatch.setattr(search, "_ROOM", 4 * 10 * WIDE * 4)
     assert falsify(net, *BOX, NEVER, method=method, n_samples=500, n_iters=1000)[0] == 2
-    assert max(net.seen) == 10 and points <= sum(net.seen) <= points + 5
+    assert max(net.seen) == 10 and sum(net.seen) == points
 
 
 def test_a_small_network_takes_all_of_them_at_once():
     net = _Wide().eval()
     assert falsify(net, *BOX, NEVER, method="random", n_samples=500)[0] == 2
-    assert max(net.seen) == 500 and len(net.seen) <= 2
+    assert net.seen == [500]
 
 
 def test_one_input_goes_in_whatever_it_takes(monkeypatch):
     net = _Wide().eval()
     monkeypatch.setattr(search, "_ROOM", 1)
     assert falsify(net, *BOX, NEVER, method="random", n_samples=7)[0] == 2
-    assert max(net.seen) == 1 and sum(net.seen) == 8
+    assert net.seen == [1] * 7
 
 
 @pytest.mark.parametrize("method", ["random", "square"])
@@ -74,17 +74,19 @@ def test_the_answer_does_not_depend_on_it(monkeypatch, method):
 def test_a_network_is_measured_once(monkeypatch):
     """A property with thousands of regions starts the search thousands of times."""
     net = _Wide().eval()
+    monkeypatch.setattr(search, "_ROOM", 4 * 10 * WIDE * 4)
     for _ in range(5):
         falsify(net, *BOX, NEVER, method="random", n_samples=500)
-    assert net.seen.count(1) == 1
+    assert net.seen.count(1) == 1 and sum(net.seen) == 5 * 500
 
 
-def test_a_network_that_takes_one_input_at_a_time_is_still_searched():
+def test_a_network_that_takes_one_input_at_a_time_is_still_searched(monkeypatch):
     class One(_Wide):
         def forward(self, x):
             if len(x) != 1:
                 raise RuntimeError("one input only")
             return super().forward(x)
 
-    net = One().eval()
-    assert falsify(net, *BOX, RARE, method="random", seed=3)[0] == 0
+    for room in (search._ROOM, 1):
+        monkeypatch.setattr(search, "_ROOM", room)
+        assert falsify(One().eval(), *BOX, RARE, method="random", seed=3)[0] == 0

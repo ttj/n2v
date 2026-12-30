@@ -13,6 +13,9 @@ unsafe set of the property. A method names one attack or a cascade:
 - strong: random, then apgd, then square
 - attacks joined by `+`, such as random+pgd: those attacks in that order
 
+The two gradient attacks give a sign the slope of a smooth step, whose
+derivative is else 0, and look before a last softmax (`n2v.utils.slopes`).
+
 Every attack runs the model in the model's own number type, and a
 counterexample is returned only after `check_witness` accepted it.
 
@@ -41,6 +44,7 @@ from n2v.sets.halfspace import HalfSpace
 from n2v.specs.types import in_unsafe_region, unsafe_groups
 from n2v.utils.model_preprocessing import model_device, model_number_type, refuse_training_mode
 from n2v.utils.onnx_validate import check_witness
+from n2v.utils.slopes import SIGN_WIDTHS, SearchSlopes
 
 # Type alias for falsification results
 FalsifyResult = Tuple[int, Optional[Tuple[np.ndarray, np.ndarray]]]
@@ -58,6 +62,8 @@ _CHUNK = 2048
 _ROOM = 2 ** 30
 # An operation needs its argument, its result and a working copy, and a sum or a residual keeps one more.
 _COPIES = 4
+# A batch whose numbers take less than this share of _ROOM goes in without a measurement of the network.
+_WIDER = 512
 # For each network: the bytes of its largest value for one input, by the shape of the input.
 _LARGEST: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
@@ -118,6 +124,7 @@ class _Search:
     ub: np.ndarray
     groups: List[List[HalfSpace]]
     alone: bool = False               # the network has refused a batch of several inputs
+    width: float = SIGN_WIDTHS[0]     # of the step whose slope a sign gets
 
     def tensor(self, rows) -> torch.Tensor:
         """Flat rows as a batch of inputs in the model's type, on its device."""
@@ -134,19 +141,25 @@ class _Search:
                 f"falsify needs a model that returns one tensor, got a {type(out).__name__}")
         return out.reshape(batch.shape[0], -1)
 
-    def together(self, X: np.ndarray) -> int:
-        """How many rows of `X` go into one forward, so that the values inside a large network fit."""
-        known = _LARGEST.setdefault(self.model, {})
-        if self.shape not in known:
-            with torch.no_grad(), _LargestValue() as largest:
-                self.model(self.tensor(X[:1]).clone())
-            known[self.shape] = largest.bytes
-        return max(1, _ROOM // (_COPIES * known[self.shape]))
+    def measured(self, x: np.ndarray) -> np.ndarray:
+        """The output of one flat row, and a note of the largest value inside the network."""
+        with torch.no_grad(), _LargestValue() as largest:
+            out = self.output(self.tensor(x)).cpu().numpy()
+        _LARGEST.setdefault(self.model, {})[self.shape] = largest.bytes
+        return out
 
     def rows(self, X: np.ndarray) -> np.ndarray:
         """The outputs of the flat rows `X`, without a gradient, in as many forwards as the memory asks for. A
         converted graph may refuse a batch of several inputs, and then they go in one by one."""
-        most = 1 if len(X) == 1 or self.alone else self.together(X)
+        if len(X) == 1 or self.alone:
+            most = 1
+        elif X.nbytes * _WIDER <= _ROOM:
+            most = len(X)
+        else:
+            known = _LARGEST.get(self.model, {}).get(self.shape)
+            if known is None:
+                return np.concatenate([self.measured(X[:1]), self.rows(X[1:])])
+            most = max(1, _ROOM // (_COPIES * known))
         if 1 < most < len(X):
             return np.concatenate([self.rows(X[start:start + most]) for start in range(0, len(X), most)])
         with torch.no_grad():
@@ -280,11 +293,23 @@ def _margin(output: torch.Tensor, rows) -> torch.Tensor:
 def _evaluate(search: _Search, x: torch.Tensor, rows):
     """The margin at the flat point `x`, and `(x, y)` when the model's
     output `y` at `x` lies in the unsafe set (None otherwise). The margin is
-    computed in the model's type and only steers the descent."""
-    output = search.output(x.reshape(1, *search.shape))[0]
+    computed in the model's type and only steers the descent. Its slope is the
+    one that `SearchSlopes` gives, and when the unsafe set only compares outputs
+    it is taken before a last softmax."""
+    with SearchSlopes(search.width) as slopes:
+        output = search.output(x.reshape(1, *search.shape))[0]
     y = output.detach().cpu().numpy()
     hit = (x.detach().cpu().numpy(), y) if in_unsafe_region(y, search.groups) else None
+    if _only_compares(rows):
+        before = slopes.before_softmax(output)
+        output = output if before is None else before.reshape(-1)
     return _margin(output.to(search.dtype), rows), hit      # an output can be of an integer type
+
+
+def _only_compares(rows) -> bool:
+    """Whether every row of the unsafe set states that one output is at most another one. A softmax keeps this order."""
+    return all(bool((g == 0).all()) and bool((G.sum(1) == 0).all()) and bool(((G != 0).sum(1) == 2).all())
+               for group in rows for G, g in group)
 
 
 def _step(x: torch.Tensor, margin: torch.Tensor, step, lo, hi) -> torch.Tensor:
@@ -337,8 +362,8 @@ def _falsify_pgd(
         return 2, None
     rng = np.random.default_rng(seed)
     lo, hi, step, rows = _descent(search, step_size, 0.01)
-    for _ in range(n_restarts):
-        x = _start(search, rng)
+    for start in range(n_restarts):
+        x, search.width = _start(search, rng), SIGN_WIDTHS[start % len(SIGN_WIDTHS)]
         for _ in range(n_steps):
             margin, hit = _evaluate(search, x, rows)
             if hit is not None:
@@ -390,8 +415,8 @@ def _falsify_apgd(
     rng = np.random.default_rng(seed)
     lo, hi, first_step, rows = _descent(search, step_size, 0.05)
     window = max(5, n_steps // 5)
-    for _ in range(n_restarts):
-        x = _start(search, rng)
+    for start in range(n_restarts):
+        x, search.width = _start(search, rng), SIGN_WIDTHS[start % len(SIGN_WIDTHS)]
         best, best_x, step, stale = float('inf'), x.detach(), first_step, 0
         for _ in range(n_steps):
             margin, hit = _evaluate(search, x, rows)

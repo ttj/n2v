@@ -110,10 +110,10 @@ def test_the_default_methods_and_the_default_attack():
 
 
 class _CountOfSigns(nn.Module):
-    """y = the sum of the signs of the inputs. Its gradient is 0 everywhere that a sample lands."""
+    """y = the sum of the signs of the inputs, from comparisons, through which no gradient passes."""
 
     def forward(self, x):
-        return torch.sign(x).sum(1, keepdim=True)
+        return torch.where(x > 0, 1.0, -1.0).sum(1, keepdim=True)
 
 
 def test_the_default_search_does_not_need_a_gradient():

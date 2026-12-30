@@ -82,6 +82,7 @@ from n2v.utils.model_loader import load_onnx  # noqa: E402
 from n2v.utils.onnx_validate import check_witness, make_onnx_forward  # noqa: E402
 from n2v.utils.dequantized import without_rounding  # noqa: E402
 from n2v.utils.eight_bit import EightBitNetwork  # noqa: E402
+from n2v.utils.slopes import SIGN_WIDTHS, SmoothSign  # noqa: E402
 from n2v.utils.whole_inputs import reads_only_whole_part, whole_values  # noqa: E402
 from n2v.refine import LinearSpec, Status  # noqa: E402
 from n2v.nn.relational import coupling_holds  # noqa: E402
@@ -572,10 +573,6 @@ def _whole_cases(model, onnx_path, raw_dims, input_type, prop, pairs):
 # The share of the time left for a search with replaced slopes, its steps, and
 # the points it starts from.
 _SLOPE_SHARE, _SLOPE_STEPS, _SLOPE_STARTS = 0.5, 30, 50
-# The widths of the step that stands for a sign, as shares of the mean size of
-# its arguments. A wide step gives signs a slope that no input of a small box
-# can flip, and a narrow one leaves few signs with a slope.
-_SIGN_WIDTHS = (0.1, 0.3, 0.03, 1.0)
 
 # `_search_in_eight_bits`: its share of the time, the steps from each start,
 # the steps between two looks at the tensors that have no model, and the first
@@ -585,31 +582,11 @@ _EIGHT_BIT_SHARE, _EIGHT_BIT_STEPS, _EIGHT_BIT_FRESH, _EIGHT_BIT_FIRST = 0.7, 40
 _EIGHT_BIT_INSIDE = 0.2
 
 
-class _SmoothSign(torch.autograd.Function):
-    """The sign with the slope of a smooth step. The sign itself has the slope
-    0. `shares` are the widths of the step for the points of a batch in turn,
-    in units of the mean size of the numbers."""
-
-    @staticmethod
-    def forward(ctx, x, shares):
-        ctx.save_for_backward(x)
-        ctx.shares = shares
-        return torch.sign(x)
-
-    @staticmethod
-    def backward(ctx, slope):
-        x, = ctx.saved_tensors
-        turn = torch.arange(x.shape[0] if x.dim() else 1, device=x.device) % len(ctx.shares)
-        shares = x.new_tensor(ctx.shares)[turn]
-        width = (x.abs().mean() + 1e-9) * shares.reshape([-1] + [1] * (x.dim() - 1) if x.dim() else [])
-        return slope / (1 + (x / width) ** 2) / width, None
-
-
 class _SignWithSlope(torch.nn.Module):
-    shares = _SIGN_WIDTHS
+    shares = SIGN_WIDTHS
 
     def forward(self, x):
-        return _SmoothSign.apply(x, self.shares)
+        return SmoothSign.apply(x, self.shares)
 
 
 def _operators(path):
@@ -618,7 +595,7 @@ def _operators(path):
 
 def _gradient_model(path, compares_outputs):
     """A model of the file with slopes where the file has steps: a quantized
-    network without its rounding (`without_rounding`), and `_SmoothSign` for
+    network without its rounding (`without_rounding`), and `SmoothSign` for
     each Sign. A property that only compares outputs reads the values before a
     last Softmax, which has nearly no slope for a sure classifier."""
     if "QuantizeLinear" in _operators(path):
@@ -696,7 +673,7 @@ def _search_with_slopes(onnx_path, prop, pairs):
             model = model or _gradient_model(onnx_path, compares)
             for module in model.modules():
                 if isinstance(module, _SignWithSlope):          # one point at a time, so the starts take turns
-                    module.shares = _SIGN_WIDTHS[start % len(_SIGN_WIDTHS):][:1]
+                    module.shares = SIGN_WIDTHS[start % len(SIGN_WIDTHS):][:1]
             z = torch.tensor(x, dtype=torch.float32, requires_grad=True)
             y = model(*(z[a:b].reshape(shape) for shape, a, b in zip(shapes, ends[:-1], ends[1:])))
             y = torch.cat([part.reshape(-1) for part in (y if isinstance(y, (tuple, list)) else [y])]).double()
