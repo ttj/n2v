@@ -89,14 +89,15 @@ def test_the_options_reach_the_work(run, monkeypatch):
     """An option that is parsed and dropped. The limit counts from the start of the process, so its age goes off."""
     monkeypatch.setattr(vnnlib_cli, "_process_age", lambda: 30.0)
 
-    def echo(query, networks, workers, folder, scratch, methods, deadline):
+    def echo(query, networks, workers, folder, scratch, methods, deadline, device):
         left = None if deadline is None else 50 < deadline - time.monotonic() < 70
-        return [query, *networks, str(workers), folder, str(os.path.isdir(scratch)), str(methods), str(left)]
+        return [query, *networks, str(workers), folder, str(os.path.isdir(scratch)), str(methods), str(left), str(device)]
     _, out, _ = run(echo, "--network", "f=a=b.onnx", "--network", "g=c", "--workers", "3",
-                    "--serialise-assignments", "out", "--methods", "falsify, split", "--timeout", "100")
-    assert out.splitlines() == ["query.vnnlib", "f=a=b.onnx", "g=c", "3", "out", "True", "('falsify', 'split')", "True"]
-    assert run(echo, "--serialise-assignments", "out")[1].splitlines()[-2:] == \
-        ["('falsify', 'split', 'backward', 'approx', 'exact')", "None"]
+                    "--serialise-assignments", "out", "--methods", "falsify, split", "--timeout", "100", "--device", "cpu")
+    assert out.splitlines() == ["query.vnnlib", "f=a=b.onnx", "g=c", "3", "out", "True", "('falsify', 'split')", "True",
+                                "cpu"]
+    assert run(echo, "--serialise-assignments", "out")[1].splitlines()[-3:] == \
+        ["('falsify', 'split', 'backward', 'approx', 'exact')", "None", "None"]
 
 
 def _user_error(*_):

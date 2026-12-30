@@ -84,6 +84,15 @@ def test_the_named_methods_run_in_their_order(decide, make_query, relu_net, capf
     assert lines[0] == verdict and [n.split()[1].rstrip(":") for n in notes if " in " in n] == methods
 
 
+def test_the_device_reaches_every_method(decide, make_query, relu_net, monkeypatch):
+    real, given = _worker.n2v.verify, []
+    monkeypatch.setattr(_worker.n2v, "verify", lambda *args, device, **options: given.append(device) or real(
+        *args, device=device, **options))
+    query = make_query(BOX + "(assert (>= Y[0,1] 100))")
+    assert decide(query, relu_net, methods=["falsify", "split"], device="cpu") == ["unsat"]
+    assert given == ["cpu", "cpu"]
+
+
 def test_every_method_but_the_last_gets_half_of_the_time_that_is_left(decide, make_query, relu_net, monkeypatch):
     """'split' plans its searches with the time it has. Without a limit it plans with 20 seconds of its own."""
     real, given = _worker.n2v.verify, []

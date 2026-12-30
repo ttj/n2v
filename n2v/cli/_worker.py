@@ -28,11 +28,12 @@ def note(text: str) -> None:
 
 
 def verify(query_path: str, networks: Sequence[str], workers: int, folder: Optional[str], scratch: str,
-           methods: Sequence[str] = DEFAULT_METHODS, deadline: Optional[float] = None) -> List[str]:
+           methods: Sequence[str] = DEFAULT_METHODS, deadline: Optional[float] = None,
+           device: Optional[str] = None) -> List[str]:
     """Decide the query and return the lines for stdout: the verdict, then the assignment of a `sat`, unless
     `folder` takes it. `scratch` is an empty folder for changed copies of the ONNX files. The `methods` of
     `n2v.verify` run in their order, until the `deadline` of time.monotonic(). They share the time as in `n2v.verify`:
-    every method but the last gets at most half of what is left."""
+    every method but the last gets at most half of what is left. `device` is the one of `n2v.verify`."""
     query = spec.load_query(query_path)
     spec.check_fragment(query)
     paths = spec.resolve_networks(query, networks)
@@ -40,7 +41,7 @@ def verify(query_path: str, networks: Sequence[str], workers: int, folder: Optio
         models.check_onnx(network, paths[network.name])
     if folder is not None:
         spec.check_folder(folder)
-    verdict, assignment = _decide(query, paths, workers, scratch, methods, deadline)
+    verdict, assignment = _decide(query, paths, workers, scratch, methods, deadline, device)
     if assignment is None:
         return [verdict]
     if folder is None:
@@ -50,7 +51,8 @@ def verify(query_path: str, networks: Sequence[str], workers: int, folder: Optio
 
 
 def _decide(query: spec.Query, paths: Dict[str, str], workers: int, scratch: str,
-            names: Sequence[str], deadline: Optional[float]) -> Tuple[str, Optional[spec.Assignment]]:
+            names: Sequence[str], deadline: Optional[float],
+            device: Optional[str]) -> Tuple[str, Optional[spec.Assignment]]:
     """The verdict, with the assignment of a `sat`.
 
     `n2v.verify` searches with the decimals of the query as the nearest float64, which is what a network can be fed, and
@@ -82,7 +84,7 @@ def _decide(query: spec.Query, paths: Dict[str, str], workers: int, scratch: str
             # Both boxes as they are written: the query is about real numbers, so the rounding of the network's input
             # type has no place in it, and the point that is printed is checked below.
             result = n2v.verify(model, prop, methods=method, proof_box="as_written",
-                                counterexample_box="input_type", timeout=share)
+                                counterexample_box="input_type", timeout=share, device=device)
         except Exception as error:          # one method that fails leaves the others
             note(f"{getattr(method, 'method', method)} failed: {type(error).__name__}: {error}")
             failure = failure or error

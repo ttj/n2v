@@ -63,7 +63,7 @@ The exit code is 0, or 1 when a question ended with `error`.
 
 ## Change the settings
 
-Common settings are flags. `n2v batch --help` lists them. `--timeout` replaces the limits of the list, `--methods` chooses the methods of [`n2v.verify`](verify-a-specification.md) (by default `falsify,split,backward,approx,exact`), and `--repeat 5` runs every question five times with the seeds 0 to 4.
+Common settings are flags. `n2v batch --help` lists them. `--timeout` replaces the limits of the list, `--methods` chooses the methods of [`n2v.verify`](verify-a-specification.md) (by default `falsify,split,backward,approx,exact`), `--repeat 5` runs every question five times with the seeds 0 to 4, and `--device cuda` uses [a graphics card](verify-a-specification.md#use-a-graphics-card).
 
 A TOML file takes the same settings and also the options of a method. They are the fields of `FalsifyConfig` and of `ReachConfig`:
 

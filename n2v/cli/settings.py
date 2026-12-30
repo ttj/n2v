@@ -79,18 +79,20 @@ def _method(entry, workers: int) -> Method:
 
 
 def verify_options(entries: Mapping[str, Any], *, timeout: Optional[float] = None, seed: Optional[int] = None,
-                   methods: Optional[str] = None, workers: int = 1) -> Dict[str, Any]:
+                   methods: Optional[str] = None, workers: int = 1, device: Optional[str] = None) -> Dict[str, Any]:
     """The keywords for `n2v.verify`, from the entries of a file and from the flags, which win where they are given.
     `methods` of a flag is a list of names with commas. Without methods, these are the ones of `n2v.verify` and then
     the exact method. A box is rounded to the input type of the network, as the checker of VNN-COMP 2026 does it,
     unless the file says otherwise."""
     options = {"counterexample_box": "input_type"}
-    options.update({name: entries[name] for name in ("timeout", "seed", "methods", "proof_box", "counterexample_box")
-                    if name in entries})
+    options.update({name: entries[name] for name in ("timeout", "seed", "methods", "proof_box", "counterexample_box",
+                                                     "device") if name in entries})
     if timeout is not None:
         options["timeout"] = timeout
     if seed is not None:
         options["seed"] = seed
+    if device is not None:
+        options["device"] = device
     if methods is not None:
         options["methods"] = [name.strip() for name in methods.split(",")]
     options["methods"] = read_methods(options.get("methods", DEFAULT_METHODS), workers)
@@ -103,6 +105,8 @@ def verify_options(entries: Mapping[str, Any], *, timeout: Optional[float] = Non
     for name, rules in (("proof_box", ("outer", "as_written")), ("counterexample_box", ("as_written", "input_type"))):
         if options.get(name, rules[0]) not in rules:
             raise UsageError(f"{name} is {rules[0]!r} or {rules[1]!r}, got {options[name]!r}")
+    if not isinstance(options.get("device", ""), str):
+        raise UsageError(f"device is a name such as \"cuda\", got {options['device']!r}")
     return options
 
 

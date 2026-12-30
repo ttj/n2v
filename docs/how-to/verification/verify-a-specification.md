@@ -160,6 +160,19 @@ UNKNOWN: the time limit of 2 s was over. falsify: no counterexample in 1 of 1 re
 
 The stages share the time. The last one gets what the stages before it left, and every other one gets at most half of that. A stage that used up its share has the outcome `'timeout'`, and the next stage runs. If the last one is stopped too, the verdict is `UNKNOWN`. n2v checks the time before each linear program, each set that it builds and each batch of the search. A single large step can therefore end a little after the limit.
 
+## Use a graphics card
+
+Splits of a network for images move millions of numbers per part of the box. A graphics card does this much faster than a processor. Name it with `device`:
+
+```python
+device = "cuda" if torch.cuda.is_available() else "cpu"
+result = n2v.verify(large, large_spec, methods=("falsify", "split"), device=device, timeout=2)
+```
+
+The stage `'split'` then computes its bounds on the card. The search runs a copy of the network there, and the network that you passed confirms every counterexample, where it is. The other stages do not use the card. For a small network the processor is often faster, since every operation on a card has a fixed cost.
+
+A network that is already on a card is used there without `device`.
+
 ## Variations
 
 **From files.** The model can be the path of an ONNX file and the specification the path of a VNN-LIB file. The paths below are relative to the root of the repository.

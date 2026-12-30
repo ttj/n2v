@@ -50,6 +50,15 @@ def test_wrong_methods_are_refused_with_their_name(methods, words):
         read_methods(methods)
 
 
+def test_the_device_comes_from_the_flag_or_from_the_file(toml):
+    entries = read_config(toml('device = "cuda:1"\n'), {"device"})
+    assert verify_options(entries)["device"] == "cuda:1"
+    assert verify_options(entries, device="cpu")["device"] == "cpu"
+    assert "device" not in verify_options({})
+    with pytest.raises(UsageError, match="device"):
+        verify_options({"device": 1})
+
+
 def test_a_flag_overrides_the_file(toml):
     path = toml('timeout = 60\nseed = 3\nmethods = ["approx", "exact"]\nproof_box = "as_written"\n')
     options = verify_options(read_config(path, {"timeout", "seed", "methods", "proof_box"}), timeout=5.0, seed=None,

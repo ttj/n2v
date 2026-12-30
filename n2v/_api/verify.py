@@ -43,7 +43,7 @@ from n2v.utils.falsify import falsify as search_box
 from n2v.utils.load_vnnlib import load_vnnlib
 from n2v.utils.lpsolver import LPFailure
 from n2v.utils.model_loader import load_onnx
-from n2v.utils.model_preprocessing import model_number_type
+from n2v.utils.model_preprocessing import model_device, model_number_type
 from n2v.utils.ns_certificate import require_gradual_underflow
 from n2v.utils.verify_nonlinear import (falsify_nonlinear, network_keeps_input_predicates,
                                         verify_nonlinear_reach)
@@ -258,9 +258,22 @@ def _input_at(input_set: Star, variables: np.ndarray) -> np.ndarray:
     return input_set.center.reshape(-1) + input_set.generators @ variables
 
 
-def _as_graph(net: NeuralNetwork, size: int) -> Tuple[torch.fx.GraphModule, Tuple[int, ...], torch.device]:
-    """The network as a graph on the processor, the shape of its input tensor with the batch axis, and the device that
-    the network is on. `size` is the count of inputs of the property."""
+def _place(device) -> Optional[torch.device]:
+    """The device of the call after a trial, None for none."""
+    if device is None:
+        return None
+    try:
+        place = torch.device(device)
+        torch.zeros(1, device=place).item()
+    except Exception as error:  # noqa: BLE001 - torch raises many types here, an AssertionError among them
+        raise ValueError(f"cannot compute on the device {device!r}: {error}") from error
+    return place
+
+
+def _as_graph(net: NeuralNetwork, size: int, device: Optional[torch.device]
+              ) -> Tuple[torch.fx.GraphModule, Tuple[int, ...], torch.device]:
+    """The network as a graph on the processor, the shape of its input tensor with the batch axis, and where the bounds
+    are computed: on `device`, or where the network is. `size` is the count of inputs of the property."""
     model = net.model
     declared = getattr(model, 'meta', {}).get('onnx_input_shape')
     if net.input_size is None and declared:
@@ -270,8 +283,8 @@ def _as_graph(net: NeuralNetwork, size: int) -> Tuple[torch.fx.GraphModule, Tupl
     if int(np.prod(dims)) != size:
         raise ValueError(f"the property has inputs of {size} entries and the input {dims} of the network has "
                          f"{int(np.prod(dims))}")
-    device = next(iter(model.state_dict().values()), torch.zeros(0)).device
-    return trace_model(model if device.type == 'cpu' else copy.deepcopy(model).cpu(), [dims]), dims, device
+    own = model_device(model)
+    return trace_model(model if own.type == 'cpu' else copy.deepcopy(model).cpu(), [dims]), dims, device or own
 
 
 def _time_of_splits() -> Tuple[float, str]:
@@ -285,6 +298,8 @@ def _time_of_splits() -> Tuple[float, str]:
 class _Linear:
     """A linear property of one network, decided region by region."""
 
+    device: Optional[torch.device] = None       # of the call, for the splits and the search
+
     def __init__(self, model, spec: Spec, proof_box: str, counterexample_box: str, seed: int):
         self.net = _handle(model)
         self.spec = spec
@@ -295,15 +310,23 @@ class _Linear:
         self.open = list(range(len(spec.regions)))
 
     def search(self, config: FalsifyConfig) -> Outcome:
-        shape = sample_shape(self.net.model, self.net.input_size, self.spec.regions[0].lb.size)
+        given = self.net.model
+        shape = sample_shape(given, self.net.input_size, self.spec.regions[0].lb.size)
+        models = [given] if self.device is None else [copy.deepcopy(given).to(self.device), given]
         for index in self.open:
             region = self.spec.regions[index]
-            _, found = search_box(
-                self.net.model, region.lb.reshape(shape), region.ub.reshape(shape), region.prop,
-                method=config.method, seed=self.seed, box=self.box, assertions=self.kept,
-                **config.options())
-            if found is not None:
-                return 'SAT', f"a counterexample in region {index}", Counterexample(*found, index)
+            for model in models:
+                _, found = search_box(
+                    model, region.lb.reshape(shape), region.ub.reshape(shape), region.prop,
+                    method=config.method, seed=self.seed, box=self.box, assertions=self.kept,
+                    **config.options())
+                if found is None:
+                    break
+                # The copy on the device rounds in another way. The network that was given decides, and if it does
+                # not confirm the point, it is searched itself.
+                found = found if model is given else self._replayed(found[0], region)
+                if found is not None:
+                    return 'SAT', f"a counterexample in region {index}", Counterexample(*found, index)
         total = len(self.spec.regions)
         return 'UNKNOWN', f"no counterexample in {len(self.open)} of {total} regions{self._empty_boxes()}", None
 
@@ -372,7 +395,7 @@ class _Linear:
         layers then has those of `decide.searches`. Any other network has the splits of its ReLUs, when many inputs
         change, and the signs of its ReLUs, when the unsafe inputs lie in an ellipsoid.
         """
-        traced, dims, device = _as_graph(self.net, self.spec.regions[0].lb.size)
+        traced, dims, device = _as_graph(self.net, self.spec.regions[0].lb.size, self.device)
         chain, every, forever = linear_relu_chain(traced, dims), list(boxes.values()), float('inf')
         if chain is not None:
             ways = [(partial(self._one_by_one, partial(self._on_the_chain, chain, search)), share, forever)
@@ -491,6 +514,8 @@ class _Linear:
 class _Nonlinear:
     """A property of one network that is kept as expression trees."""
 
+    device: Optional[torch.device] = None       # of the call, for the splits
+
     def __init__(self, model, result: dict, proof_box: str, counterexample_box: str, seed: int):
         self.net = _handle(model)
         self.result = result
@@ -532,7 +557,7 @@ class _Nonlinear:
     def _by_splits(self, assertions: list, lb: np.ndarray, ub: np.ndarray) -> Outcome:
         """Splits of the inputs over the graph of the network and of the property."""
         model = self.net.model
-        traced, dims, device = _as_graph(self.net, lb.size)
+        traced, dims, device = _as_graph(self.net, lb.size, self.device)
         left, time_note = _time_of_splits()
         try:
             outcome, x, note = decide.split_formula(traced, dims, assertions, lb, ub, left, device=device)
@@ -551,6 +576,8 @@ class _Nonlinear:
 
 class _Relational:
     """A property over two networks with coupled inputs."""
+
+    device: Optional[torch.device] = None       # of the call, for the splits
 
     def __init__(self, models, spec: dict, proof_box: str, counterexample_box: str, seed: int):
         names = [network['name'] for network in spec['networks']]
@@ -594,7 +621,8 @@ class _Relational:
 
     def _by_splits(self, spec: dict, lb: np.ndarray, ub: np.ndarray) -> Outcome:
         """Splits of the inputs that the networks share."""
-        graphs = [_as_graph(net, network['input_size']) for net, network in zip(self.nets, spec['networks'])]
+        graphs = [_as_graph(net, network['input_size'], self.device)
+                  for net, network in zip(self.nets, spec['networks'])]
         left, time_note = _time_of_splits()
         try:
             outcome, x = decide.split_pair([linear_relu_chain(traced, dims) for traced, dims, _ in graphs], lb, ub,
@@ -655,7 +683,8 @@ def _on_batches(backend):
 def verify(model, spec, *,
            methods: Union[Method, Sequence[Method]] = ('falsify', 'split', 'backward', 'approx'),
            proof_box: str = 'outer', counterexample_box: str = 'as_written',
-           seed: int = 0, timeout: Optional[float] = None) -> VerifyResult:
+           seed: int = 0, timeout: Optional[float] = None,
+           device: Union[None, str, torch.device] = None) -> VerifyResult:
     """
     Decide a property of a network by running `methods` in order.
 
@@ -730,6 +759,13 @@ def verify(model, spec, *,
             and none of these is cut short except a linear program. So a call
             can take longer than its limit by one such step or by the loading
             of a model.
+        device: Where 'split' computes its bounds and where a copy of the
+            network runs in the search, such as 'cuda' for a graphics card.
+            None (the default): where the model is, which is the processor
+            for an ONNX file. The model that was given stays where it is and
+            confirms every counterexample. A graphics card pays for networks
+            with many weights, such as those for images. The other methods
+            do not use it.
 
     Returns:
         A VerifyResult. SAT carries a counterexample that the model
@@ -754,11 +790,12 @@ def verify(model, spec, *,
             f"counterexample_box must be 'as_written' or 'input_type', got {counterexample_box!r}")
     configs = _configs(methods)
     timeout = _seconds(timeout)
+    place = _place(device)
     # Check before reading the property or rounding its box in this thread.
     require_gradual_underflow()
     started = time.perf_counter()
     with time_limit(timeout):
-        return _verify(model, spec, configs, proof_box, counterexample_box, seed, timeout, started)
+        return _verify(model, spec, configs, proof_box, counterexample_box, seed, timeout, started, place)
 
 
 def _time_is_over() -> bool:
@@ -770,7 +807,7 @@ def _time_is_over() -> bool:
 
 
 def _verify(model, spec, configs: list, proof_box: str, counterexample_box: str, seed: int,
-            timeout: Optional[float], started: float) -> VerifyResult:
+            timeout: Optional[float], started: float, device: Optional[torch.device]) -> VerifyResult:
     """`verify` after the check of its options, inside its time limit."""
     if isinstance(spec, (str, os.PathLike)):
         spec = load_vnnlib(os.fspath(spec))
@@ -786,6 +823,7 @@ def _verify(model, spec, configs: list, proof_box: str, counterexample_box: str,
         backend = _Nonlinear(model, prop, proof_box, counterexample_box, seed)
     else:
         backend = _Relational(model, prop, proof_box, counterexample_box, seed)
+    backend.device = device
 
     stages = []
     for position, config in enumerate(configs, 1):
@@ -833,7 +871,7 @@ def _verify(model, spec, configs: list, proof_box: str, counterexample_box: str,
 
 def falsify(model, spec, config: Optional[FalsifyConfig] = None, *,
             counterexample_box: str = 'as_written', seed: int = 0,
-            timeout: Optional[float] = None) -> VerifyResult:
+            timeout: Optional[float] = None, device: Union[None, str, torch.device] = None) -> VerifyResult:
     """
     Search a counterexample of a property.
 
@@ -844,10 +882,11 @@ def falsify(model, spec, config: Optional[FalsifyConfig] = None, *,
         counterexample_box: As in `verify`.
         seed: The seed of the search.
         timeout: As in `verify`.
+        device: As in `verify`.
 
     Returns:
         A VerifyResult: SAT with a counterexample that the model confirmed,
         otherwise UNKNOWN. Never UNSAT.
     """
     return verify(model, spec, methods=(FalsifyConfig() if config is None else config,),
-                  counterexample_box=counterexample_box, seed=seed, timeout=timeout)
+                  counterexample_box=counterexample_box, seed=seed, timeout=timeout, device=device)

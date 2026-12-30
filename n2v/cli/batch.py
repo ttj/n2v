@@ -31,7 +31,8 @@ from n2v.cli.settings import UsageError, read_config, to_json, verify_options
 
 COLUMNS = ("onnx", "vnnlib", "timeout", "repeat", "verdict", "seconds", "method", "note", "counterexample")
 VERDICTS = ("sat", "unsat", "unknown", "timed-out", "memory", "error")
-_SETTINGS = ("timeout", "seed", "methods", "proof_box", "counterexample_box", "jobs", "workers", "memory", "repeat")
+_SETTINGS = ("timeout", "seed", "methods", "proof_box", "counterexample_box", "device", "jobs", "workers", "memory",
+             "repeat")
 _SIGNALS = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name))
 
 # After the time limit a question gets this long to end its step and to say which method was stopped.
@@ -452,6 +453,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="falsify, approx, exact, backward and split, with commas, in the order in which they run; "
                              "falsify,split,backward,approx,exact by default")
     parser.add_argument("--seed", type=int, metavar="N", help="the seed of the search; 0 by default")
+    parser.add_argument("--device", metavar="NAME", help="where the splits compute and the search runs, such as cuda; "
+                                                         "the processor by default")
 
 
 def command(args: argparse.Namespace) -> int:
@@ -470,7 +473,8 @@ def command(args: argparse.Namespace) -> int:
     repeat, memory = number("repeat", 1, int, 1), number("memory", None, (int, float), 0.1)
     if memory is not None and not os.path.exists("/proc/self/status"):
         raise UsageError("--memory needs the /proc of Linux")
-    options = verify_options(entries, timeout=args.timeout, seed=args.seed, methods=args.methods, workers=workers)
+    options = verify_options(entries, timeout=args.timeout, seed=args.seed, methods=args.methods, workers=workers,
+                             device=args.device)
     return run(read_questions(args.list), args.out, options, jobs=jobs, workers=workers, memory=memory, repeat=repeat)
 
 

@@ -17,7 +17,7 @@ from n2v.nn.reach import (
 )
 from n2v.sets import Box, Hexatope, Octatope, Star, Zono
 from n2v.utils.model_loader import load_onnx
-from n2v.utils.model_preprocessing import model_number_type, refuse_training_mode
+from n2v.utils.model_preprocessing import model_device, model_number_type, refuse_training_mode
 
 
 class NeuralNetwork:
@@ -176,7 +176,7 @@ class NeuralNetwork:
         dtype = model_number_type(self.model)
         try:
             with torch.no_grad():
-                output = self.model(torch.zeros(1, *input_size, dtype=dtype))
+                output = self.model(torch.zeros(1, *input_size, dtype=dtype, device=model_device(self.model)))
         except Exception as e:
             raise ValueError(f"Model forward pass failed with input size {input_size}: {e}")
         if not isinstance(output, torch.Tensor):

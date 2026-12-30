@@ -9,7 +9,7 @@ n2v is installed from source. This page outlines the requirements for installing
 - PyTorch 2.0 or later. The installation below installs PyTorch when it is missing. To choose a specific build, for example one for your CUDA version, install PyTorch first by [its own instructions](https://pytorch.org/get-started/locally/).
 - About 2 GB of disk with the CPU build of PyTorch, about 6 GB with a CUDA build, and 4 GB of memory for the examples. A large network needs more memory.
 - Network access for the installation. n2v itself downloads nothing.
-- No GPU and no license. The search and the probabilistic methods run on a GPU when the model is on one. Commercial LP solvers are optional.
+- No GPU and no license. The search, the splits and the probabilistic methods run on a GPU when the model is on one, and `n2v.verify` takes a `device`. Commercial LP solvers are optional.
 
 ## Install from source
 

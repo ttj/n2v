@@ -75,6 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--methods", type=_methods, metavar="NAMES", default=DEFAULT_METHODS,
                         help="not part of the standard: falsify, approx, exact, backward and split, with commas, in "
                              "the order in which they run; falsify,split,backward,approx,exact by default")
+    verify.add_argument("--device", metavar="NAME",
+                        help="not part of the standard: where the splits compute and the search runs, such as cuda; "
+                             "the processor by default")
 
     supports = commands.add_parser("supports", allow_abbrev=False, help="print what n2v supports",
                                    description="Print one capability, as section 6.4 of the standard defines it.")
@@ -246,7 +249,7 @@ def _verify(args) -> int:
     def work(scratch):
         from n2v.cli._worker import verify
         return verify(args.query, args.network, workers, args.serialise_assignments, scratch, args.methods,
-                      deadline)
+                      deadline, args.device)
 
     with _own_stdout() as out, tempfile.TemporaryDirectory(prefix="n2v-") as scratch:
         try:
