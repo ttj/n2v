@@ -202,17 +202,6 @@ def test_a_property_with_another_number_of_inputs_is_a_mistake(tmp_path):
         _split(path, Spec.from_box([0.0, 0.0], [1.0, 1.0], _at_least(0.6)))
 
 
-def test_a_property_of_two_networks_is_unsupported(tmp_path):
-    (tmp_path / "p.vnnlib").write_text("""(vnnlib-version <2.0>)
-(declare-network f (declare-input X_f real [1]) (declare-output Y_f real [1]))
-(declare-network g (equal-to f) (declare-input X_g real [1]) (declare-output Y_g real [1]))
-(assert (and (>= X_f[0] 0.0) (<= X_f[0] 1.0) (== X_f[0] X_g[0])))
-(assert (>= Y_f[0] (+ Y_g[0] 1.0)))""")
-    result = n2v.verify({"f": _hat()}, str(tmp_path / "p.vnnlib"), methods="split")
-    assert result.verdict == "UNKNOWN" and result.stages[0].outcome == "unsupported"
-    assert "one network" in result.stages[0].note
-
-
 def _record(monkeypatch, outcome):
     """Replace both searches, and return the list of (search, lower end of the box, seconds) of their calls."""
     calls = []

@@ -91,9 +91,11 @@ def test_the_options_reach_the_work(run, monkeypatch):
 
     def echo(query, networks, workers, folder, scratch, methods, deadline, device):
         left = None if deadline is None else 50 < deadline - time.monotonic() < 70
-        return [query, *networks, str(workers), folder, str(os.path.isdir(scratch)), str(methods), str(left), str(device)]
+        return [query, *networks, str(workers), folder, str(os.path.isdir(scratch)), str(methods), str(left),
+                str(device)]
     _, out, _ = run(echo, "--network", "f=a=b.onnx", "--network", "g=c", "--workers", "3",
-                    "--serialise-assignments", "out", "--methods", "falsify, split", "--timeout", "100", "--device", "cpu")
+                    "--serialise-assignments", "out", "--methods", "falsify, split", "--timeout", "100",
+                    "--device", "cpu")
     assert out.splitlines() == ["query.vnnlib", "f=a=b.onnx", "g=c", "3", "out", "True", "('falsify', 'split')", "True",
                                 "cpu"]
     assert run(echo, "--serialise-assignments", "out")[1].splitlines()[-3:] == \

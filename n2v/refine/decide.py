@@ -23,6 +23,10 @@ same way. Two more searches read the same graph. `layers_of` and
 image, and `prove_in_ellipsoid` uses the signs of all ReLUs for unsafe inputs
 in an ellipsoid. They only prove, and never return a candidate.
 
+`few_changes` and `split_few` decide a box in which few inputs change with
+forward passes. They keep the layers of the network as they are, so they also
+take a network that is too large to be read as a graph.
+
 `split_pair` decides a property over two networks by splits of the inputs
 that they share.
 """
@@ -37,9 +41,11 @@ import torch
 
 from n2v.errors import UnsupportedError
 from n2v.nn.conv_bounds import Search, property_rows
+from n2v.nn.forward_bounds import ForwardSearch
 from n2v.refine.formula import TooManySets, lower_rows, unsafe_sets
 from n2v.refine.graph import GraphNet, agrees, lower_graph
 from n2v.refine.graph_split import Region, verify_regions
+from n2v.refine.image_layers import image_layers
 from n2v.refine.input_split import verify_refine_input_crown
 from n2v.refine.layers import conv_net
 from n2v.refine.pair import coupled_chain, further_inside
@@ -69,6 +75,8 @@ _PHASE_SHARE_SHALLOW, _PHASE_SHARE_DEEP = 0.8, 0.25
 _GRAPH_SHARE = ((8, 0.9), (50, 0.5), (400, 0.2))
 # Two steps between numbers of 32 bits are at most a quarter of this share of the number.
 _ROUNDING = 2.0 ** -20
+# The outputs of a network and of its layers as they were read may differ by this share of the largest one.
+_SAME = 1e-4
 # The choices of one region over a graph, and the most entries in the maps of a graph. More are too slow to split.
 GRAPH_CHOICES, _GRAPH_ENTRIES = 1024, 2**27
 # A chain has its own splits, with dense matrices. It goes over the graph only if its matrices have this many times
@@ -82,6 +90,8 @@ GRAPH_EASY, SIGNS_SHARE = 2.0, 0.4
 # Up to this number of inputs that change halving them always converges, and splits of ReLUs do not follow. With more
 # of them than the splits over a graph take, a network with more weights than this is not read.
 _HALVES, _LAYER_WEIGHTS = 8, 2**26
+# The most inputs that change for forward passes, and the share of the time left that these get.
+_FEW, FEW_SHARE = 100, 0.5
 
 
 def searches(chain: torch.nn.Sequential) -> List[Tuple[str, Callable, float]]:
@@ -207,6 +217,43 @@ def split_layers(search: Search, lb: np.ndarray, ub: np.ndarray, groups: Groups,
     return ("UNSAT" if proved else "UNKNOWN"), None
 
 
+def few_changes(model: torch.nn.Module, input_shape: Sequence[int], boxes: Sequence[Tuple[np.ndarray, np.ndarray]],
+                device="cpu") -> ForwardSearch:
+    """The search with forward passes through the layers of the network, for `split_few`.
+
+    Args:
+        model: A graph as `load_onnx` or `trace_model` returns it, in eval mode and on the processor.
+        input_shape: The shape of the input tensor, with its batch axis.
+        boxes: The input box (lb, ub) of every region.
+        device: Where the bounds are computed.
+
+    Raises:
+        UnsupportedError: Many inputs change, or the network has another layer than `n2v.refine.image_layers` knows.
+    """
+    changing = _changing(boxes)
+    if changing > _FEW:
+        raise UnsupportedError(f"{changing} inputs change in one region, and forward passes take at most {_FEW}")
+    search = ForwardSearch(image_layers(model, input_shape), device)
+    kinds = {p.dtype for p in model.state_dict().values() if p.is_floating_point()}
+    dtype, layers = kinds.pop() if len(kinds) == 1 else torch.float32, search.net
+    for low, high in (*boxes[:1], *boxes[-1:]):
+        x = torch.as_tensor((np.ravel(low) + np.ravel(high)) / 2).to(dtype)
+        with torch.no_grad():
+            theirs = model(x.reshape(tuple(input_shape))).reshape(-1).double()
+            mine = layers.forward(x.double().reshape(1, *layers.shapes[0]).to(device))[len(layers.shapes) - 1][0].cpu()
+        if theirs.shape != mine.shape or not bool(
+                ((theirs - mine).abs() <= _SAME * (1.0 + mine.abs().max())).all()):
+            raise UnsupportedError("the values of the layers differ from those of the network")
+    return search
+
+
+def split_few(search: ForwardSearch, lb: np.ndarray, ub: np.ndarray, groups: Groups, seconds: float) -> Answer:
+    """Decide a box in which few inputs change, by halving it, with bounds from forward passes."""
+    if search.prove(lb, ub, *property_rows(_as_property(groups)), seconds=max(0.0, seconds)):
+        return "UNSAT", None
+    return ("UNKNOWN", None) if search.witness is None else ("SAT", search.witness)
+
+
 def prove_in_ellipsoid(net: GraphNet, lb: np.ndarray, ub: np.ndarray, groups: Groups,
                        seconds: float) -> Optional[Answer]:
     """Decide a box by the signs of all ReLUs. None when the unsafe set is not in an ellipsoid of the inputs, or has
@@ -243,6 +290,10 @@ def read_graph(model: torch.nn.Module, input_shape: Sequence[int],
         UnsupportedError: A part of the network has no bounds here.
     """
     weights = sum(value.numel() for value in model.state_dict().values())
+    # The maps hold every weight that is not zero at least once, and reading a network takes several times its memory.
+    if weights > _GRAPH_ENTRIES and \
+            sum(int(torch.count_nonzero(value)) for value in model.state_dict().values()) > _GRAPH_ENTRIES:
+        raise UnsupportedError(f"a network with {weights} weights, whose maps are too large to split")
     if _changing(boxes) > _GRAPH_SHARE[-1][0] and weights > _LAYER_WEIGHTS:
         raise UnsupportedError(f"a network with {weights} weights, of which many inputs change")
     reasons: List[str] = []

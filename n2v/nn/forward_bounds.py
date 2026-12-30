@@ -31,6 +31,7 @@ from n2v.utils.ns_certificate import require_gradual_underflow
 _U = torch.finfo(torch.float64).eps / 2
 _TINY = 1e-290                                  # more than all that is lost below the range of the numbers
 _UP = 1.0000001                                 # more than the rounding of a sum of absolute values
+_NARROW = 2.0 ** -20                            # the relative width of a box from one 32-bit number to the next, or so
 
 
 @dataclass
@@ -75,7 +76,8 @@ class ForwardSearch:
     """Proofs for the outputs y of a network over a box. ``net`` comes from ``load_conv_onnx``.
 
     ``memory`` limits the bytes of all symbols of one value. ReLUs and maxima beyond it go into r, the largest ones
-    last. A box in which more than ``most`` inputs change is left alone. After ``prove``, ``parts`` is the number of
+    last. A box in which more than ``most`` inputs change is left alone. If inputs that move by no more than about the
+    rounding to 32 bits make it so many, they get no symbol, and their widths go into r. After ``prove``, ``parts`` is the number of
     boxes and ``witness`` an input that seems to be a counterexample.
     """
 
@@ -95,10 +97,19 @@ class ForwardSearch:
         shape = self.net.shapes[0]
         h = (lb + ub) / 2
         half = torch.maximum(ub - h, h - lb) * (1 + 4 * _U)
-        self.free = torch.nonzero(ub > lb).flatten()
+        moves = self._moving(lb, ub)
+        self.free = torch.nonzero(moves).flatten()
         self.count = 0
         zero = torch.zeros((1, *shape), dtype=torch.float64, device=h.device)
-        return Form(h.reshape(1, *shape), zero, self._grow([], self.free, half[self.free], shape), zero.clone())
+        return Form(h.reshape(1, *shape), zero, self._grow([], self.free, half[self.free], shape),
+                    torch.where(moves, 0.0, half).reshape(1, *shape))
+
+    def _moving(self, lb, ub):
+        """The inputs that get a symbol."""
+        moves = ub > lb
+        if int(moves.sum()) > self.most:
+            moves = ub - lb > _NARROW * torch.maximum(lb.abs(), ub.abs())
+        return moves
 
     @staticmethod
     def _length(shape) -> int:
@@ -307,7 +318,7 @@ class ForwardSearch:
         lb, ub = (np.array(z, dtype=np.float64).reshape(-1) for z in (lb, ub))
         if not (np.isfinite(lb).all() and np.isfinite(ub).all() and (lb <= ub).all()):
             return False
-        if np.count_nonzero(ub > lb) > self.most:
+        if int(self._moving(*map(torch.from_numpy, (lb, ub))).sum()) > self.most:
             self.log("too many inputs change")
             return False
         todo = [(lb, ub, list(range(len(members))))]

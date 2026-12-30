@@ -392,8 +392,9 @@ class _Linear:
         `boxes`, its end and whether it is the last one, closes regions and yields (candidate, region).
 
         Splits of the inputs over the graph of the network come first where they pay. A chain of Linear and ReLU
-        layers then has those of `decide.searches`. Any other network has the splits of its ReLUs, when many inputs
-        change, and the signs of its ReLUs, when the unsafe inputs lie in an ellipsoid.
+        layers then has those of `decide.searches`. Any other network has forward passes, when it is too large for its
+        graph and few inputs change, the splits of its ReLUs, when many inputs change, and the signs of its ReLUs, when
+        the unsafe inputs lie in an ellipsoid.
         """
         traced, dims, device = _as_graph(self.net, self.spec.regions[0].lb.size, self.device)
         chain, every, forever = linear_relu_chain(traced, dims), list(boxes.values()), float('inf')
@@ -411,6 +412,12 @@ class _Linear:
             ways.append((partial(self._over_the_graph, graph), decide.graph_share(graph, every), forever))
         except UnsupportedError as reason:
             reasons.append(str(reason))
+        if not ways:
+            try:
+                few = decide.few_changes(traced, dims, every, device)
+                ways.append((partial(self._one_by_one, partial(decide.split_few, few)), decide.FEW_SHARE, forever))
+            except UnsupportedError as reason:
+                reasons.append(str(reason))
         try:
             if graph is not None:
                 search = decide.layers_of(graph, every, device)
@@ -420,8 +427,8 @@ class _Linear:
         if not ways:
             raise UnsupportedError(f"'split' does not take this network: {'; '.join(reasons)}")
         index = self.open[0]
-        if len(boxes) < decide.MANY_REGIONS and graph.kinds & {"product", "square"} and decide.prove_in_ellipsoid(
-                graph, *boxes[index], self._unsafe(index), 0.0) is not None:
+        if graph is not None and len(boxes) < decide.MANY_REGIONS and graph.kinds & {"product", "square"} and \
+                decide.prove_in_ellipsoid(graph, *boxes[index], self._unsafe(index), 0.0) is not None:
             ways[:0] = [(ways[0][0], 1.0, decide.GRAPH_EASY),
                         (partial(self._one_by_one, partial(decide.prove_in_ellipsoid, graph)), decide.SIGNS_SHARE,
                          forever)]

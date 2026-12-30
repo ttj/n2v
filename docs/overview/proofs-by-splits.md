@@ -127,6 +127,8 @@ with one $e_k$ per changing input, one per ReLU whose sign is open, and one per 
 
 Rounding is the difficulty in a deep network. $d$ holds only rounding, and it grows by a large factor per layer, since a bound with $|W|$ ignores all signs. So the center $h + l$ has twice the length of a 64-bit number, and the weights are cut into parts with few bits, for which the large products and their sums are exact.
 
+The stage `'split'` uses this engine for an image network that is too large for the splits over the graph, if at most 100 inputs of each region change (`n2v.refine.image_layers` reads the layers). A specification with decimals such as 0.1 needs `proof_box='input_type'` here. With the default box, every fixed input becomes a small interval between 0.1 and its float32 rounding. These widths go into $r$, and over many layers $r$ can grow too large for a proof ([The proof box](what-a-result-means.md#what-unsat-promises)).
+
 ### Vision transformers
 
 `n2v.nn.vit_bounds` runs the backward pass through attention layers. Two of its steps are special to them. A product of two entries is replaced by a mix of its two McCormick planes [10], with a free weight per product. The softmax is written through the differences of its scores,

@@ -36,7 +36,7 @@ def _signs(call=torch.sign):
 
 
 def _sure(scale=200.0):
-    """A softmax over (scale, scale * (x_1 + ... + x_8 - 6)). Away from the corner x = 1 it is 1 and 0 to the last bit."""
+    """A softmax over (scale, scale * (x_1 + ... + x_8 - 6)). Away from the corner x = 1 it is 1 and 0, to the bit."""
     net = nn.Sequential(nn.Linear(8, 2), nn.Softmax(dim=1))
     with torch.no_grad():
         net[0].weight.copy_(torch.tensor([[0.0] * 8, [scale] * 8]))
@@ -48,7 +48,8 @@ ALL_POSITIVE = HalfSpace(np.array([[-1.0]]), np.array([[-8.0]]))        # y >= 8
 SECOND_WINS = HalfSpace(np.array([[1.0, -1.0]]), np.array([[0.0]]))     # y_0 <= y_1
 
 
-@pytest.mark.parametrize("call", [torch.sign, torch.Tensor.sign, lambda x: x.sign()], ids=["function", "method", "call"])
+@pytest.mark.parametrize("call", [torch.sign, torch.Tensor.sign, lambda x: x.sign()],
+                         ids=["function", "method", "call"])
 @pytest.mark.parametrize("method", GRADIENT)
 def test_a_network_of_signs_has_slopes(method, call):
     net, lb, ub = _signs(call), -np.ones(64), np.ones(64)
