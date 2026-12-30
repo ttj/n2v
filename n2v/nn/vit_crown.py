@@ -27,7 +27,7 @@ import re
 import numpy as np
 
 from n2v.nn import crown_reach as cr
-from n2v.utils.ns_certificate import require_gradual_underflow
+from n2v.utils.ns_certificate import _add_dir, require_gradual_underflow
 from n2v.utils.onnx_validate import make_onnx_forward
 
 # CIFAR-10 normalization baked OUTSIDE the ONNX (the ONNX input is the normalized
@@ -432,7 +432,9 @@ def crown_margins(ops, lb, ub, C, offset=None, refine=True, refine_iters=2,
                   verbose=False):
     """LP-free CROWN lower bound of ``C @ logits - offset`` over the box [lb,ub].
     ``offset`` (per-row, default 0) lets the spec encode general half-spaces
-    ``G@Y > g`` (pass C=G, offset=g). Returns the per-row margin lower bounds.
+    ``G@Y > g`` (pass C=G, offset=g). Returns the per-row margin lower bounds,
+    rounded down: they hold for the numbers stored in ``ops`` (see
+    ``n2v.nn.crown_reach``, "Rounding").
     Raises ``N2VError`` while tiny numbers are flushed to zero."""
     require_gradual_underflow()
     if offset is None:
@@ -450,7 +452,7 @@ def crown_margins(ops, lb, ub, C, offset=None, refine=True, refine_iters=2,
     else:
         m, _, _ = cr.backward_crown(ops, lb, ub, cl, cu, C, mmaps=mmaps)
         margins = np.asarray(m).reshape(-1)
-    return margins - offset
+    return _add_dir(margins, -offset, -1.0)
 
 
 def verify_instance(ops, img01, label, eps=1.0 / 255, **kw):

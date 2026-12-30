@@ -32,9 +32,9 @@ The oracles never use ``eval_ops``; ``eval_ops`` itself is pinned against them.
   per-entry extremes over a logit box are at corners.
 
 Slack: none against exact references; ``_pad`` (1e-12 times one plus the
-magnitude) against float64 values. The rounding to nearest of the engine is
-the registered defect VERDICT-1; its second code path, the interval pass, has
-its own marked cases here with no slack.
+magnitude) against float64 values. The rounding of the engine itself has its
+own cases at the end, for the interval pass and for each op of the backward
+pass, with no slack.
 """
 import functools
 from fractions import Fraction
@@ -753,8 +753,11 @@ def _interval_boxes(ops, lb, ub, ov=None):
 
 
 def _assert_boxes_equal(cl, cu, lo, hi, what):
+    """The boxes hold those of exact interval arithmetic, and are wider only by their rounding outward."""
     for k, (a, b, c, d) in enumerate(zip(cl, cu, lo, hi)):
-        assert [Fraction(v) for v in a] == c and [Fraction(v) for v in b] == d, \
+        low = [Fraction(0) <= x - Fraction(v) <= Fraction(_pad(x)) for v, x in zip(a, c)]
+        high = [Fraction(0) <= Fraction(v) - x <= Fraction(_pad(x)) for v, x in zip(b, d)]
+        assert len(low) == len(a) and len(high) == len(b) and all(low + high), \
             f"{what}: op {k}: returned [{a}, {b}], interval arithmetic gives " \
             f"[{[float(v) for v in c]}, {[float(v) for v in d]}]"
 
@@ -1255,18 +1258,12 @@ def test_a_shift_of_all_scores_gives_no_false_proof(shift):
 
 
 # --------------------------------------------------------------------------- #
-#  rounding to nearest (registry VERDICT-1), the interval pass                  #
+#  rounding: a bound holds for the stored numbers, with no slack                #
 # --------------------------------------------------------------------------- #
-_ROUNDING = ("VERDICT-1: the CROWN engine computes bounds with rounding to "
-             "nearest and no outward term; here the interval pass, whose box of a "
-             "zero-width input can exclude the exact value")
-
-
 @pytest.mark.parametrize("kind, x", [
-    pytest.param("affine", (1.0, 2.0 ** -53), marks=known_bug(7, _ROUNDING),
-                 id="affine-rounded"),
+    pytest.param("affine", (1.0, 2.0 ** -53), id="affine-rounded"),
     pytest.param("affine", (1.0, 2.0 ** -4), id="affine-exact"),
-    pytest.param("exp", (0.5,), marks=known_bug(7, _ROUNDING), id="exp-rounded"),
+    pytest.param("exp", (0.5,), id="exp-rounded"),
     pytest.param("exp", (0.0,), id="exp-exact"),
 ])
 def test_forward_ibp_box_of_a_point_holds_its_exact_value(kind, x):
@@ -1293,17 +1290,16 @@ def test_forward_ibp_box_of_a_point_holds_its_exact_value(kind, x):
 
 
 @pytest.mark.parametrize("tiny", [
-    pytest.param(2.0 ** -53, marks=known_bug(7, _ROUNDING + "; a relu whose input "
-                 "is exactly 2^-53 is taken as stably inactive and a reachable "
-                 "unsafe region is reported safe"), id="rounded"),
+    pytest.param(2.0 ** -53, id="rounded"),
     pytest.param(2.0 ** -4, id="exact"),
 ])
 def test_relu_stability_is_not_decided_on_a_rounded_interval(tiny):
     """z = (x1 + x2) - 1 at the point (1, tiny) is exactly tiny, so relu(z)
     = tiny and the unsafe region -relu(z) <= -tiny/2 is reached. With
-    tiny = 2^-53 the interval of x1 + x2 rounds to [1, 1], z to [0, 0], the
-    relu is taken as inactive and its bound is 0: the verdict must still
-    not be 'safe'. 'exact' is the neighbour where float64 is exact."""
+    tiny = 2^-53 the sum x1 + x2 rounds to 1 and z to 0. An interval pass
+    without an outward term takes the relu as inactive with the bound 0. The
+    verdict must not be 'safe'. 'exact' is the neighbour where float64 is
+    exact."""
     ops = [dict(type="input", **{"in": []}, dim=2, mat=None),
            _affine(0, [[1.0, 1.0]], [0.0]), _affine(1, [[1.0]], [-1.0]),
            dict(type="relu", **{"in": 2}, dim=1, mat=None)]
@@ -1315,3 +1311,54 @@ def test_relu_stability_is_not_decided_on_a_rounded_interval(tiny):
     safe, margin = vit_crown.verify_halfspace_group_safe(ops, x, x, [[-1.0]], [g],
                                                          refine=False)
     assert not safe, f"reported safe on a margin of {margin[0]:.3e}"
+
+
+def _exact_value(ops, x):
+    """The output of a list with one entry per op at the number x, with 200 bits."""
+    values = []
+    for op in ops:
+        read = [values[j] for j in (op["in"] if isinstance(op["in"], list) else [op["in"]])]
+        values.append({"input": lambda: mpmath.mpf(x),
+                       "affine": lambda: mpmath.mpf(op["W"][0, 0]) * read[0] + mpmath.mpf(op["b"][0]),
+                       "relu": lambda: max(read[0], mpmath.mpf(0)),
+                       "add": lambda: read[0] + read[1],
+                       "exp": lambda: mpmath.exp(read[0]),
+                       "reciprocal": lambda: 1 / read[0],
+                       "softmax": lambda: mpmath.mpf(1),
+                       "eprod": lambda: read[0] * read[1],
+                       "bmatmul": lambda: read[0] * read[1]}[op["type"]]())
+    return values
+
+
+@pytest.mark.parametrize("kind", ["affine", "relu", "add", "exp", "reciprocal", "softmax", "eprod", "bmatmul"])
+@pytest.mark.parametrize("width", [0.0, 2.0 ** -40])
+def test_bounds_of_one_op_hold_its_exact_value_without_slack(kind, width):
+    """w2 op(w1 x + b1) + b2 with numbers of all digits, on a point box and on
+    a very thin one. There the relaxation has almost no gap, so a bound
+    rounded to nearest is above the exact value about half of the time. The
+    offset b2 cancels most of the value and leaves its rounding. Both passes
+    must hold the exact value at the ends of the box, from both sides. The
+    softmax of one key is 1, and z is added to it."""
+    rng = np.random.default_rng(7)
+    one = dict(dim=1, mat=(1, 1))
+    last = {"add": [1, 1], "eprod": [1, 1], "bmatmul": [1, 1]}.get(kind, 1)
+    for _ in range(60):
+        w1, x, b1, w2 = rng.uniform(0.1, 1.5, 4)
+        op = dict(type=kind, **{"in": last}, **one)
+        if kind == "affine":
+            op = _affine(1, [[rng.uniform(0.1, 1.5)]], [rng.uniform(0.1, 1.5)], (1, 1))
+        elif kind == "bmatmul":
+            op.update(mode="ab", ra=1, ca=1, rb=1, cb=1)
+        ops = [dict(type="input", **{"in": []}, **one), _affine(0, [[w1]], [b1], (1, 1)), op]
+        if kind == "softmax":
+            ops.append(dict(type="add", **{"in": [1, 2]}, **one))
+        with mpmath.workprec(200):
+            ops.append(_affine(len(ops) - 1, [[w2]], [-float(w2 * _exact_value(ops, x)[-1])], (1, 1)))
+            lb, ub = np.array([x]), np.array([x + width])
+            cl, cu = cr.forward_ibp(ops, lb, ub)
+            lbnd, _, _ = cr.backward_crown(ops, lb, ub, cl, cu, np.array([[1.0], [-1.0]]))
+            for point in (lb[0], ub[0]):
+                for k, value in enumerate(_exact_value(ops, point)):
+                    assert mpmath.mpf(cl[k][0]) <= value <= mpmath.mpf(cu[k][0]), (kind, k, cl[k], cu[k], value)
+                assert mpmath.mpf(lbnd[0]) <= value <= -mpmath.mpf(lbnd[1]), (kind, lbnd, value)
+        assert -lbnd[1] - lbnd[0] <= 1e-10, (kind, lbnd)

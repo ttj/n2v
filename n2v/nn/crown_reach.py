@@ -3,7 +3,7 @@
 An independent, from-scratch Python **re-implementation** of the method in NNV's
 *now-working* attention verifier ``ViTCrown.m``. It uses **no NNV code or files**
 and adds **no NNV dependency** -- NNV's MATLAB source is a reference for the
-algorithm only; this module imports only numpy. ``ViTCrown.m`` is cited purely for
+algorithm only; this module needs only numpy. ``ViTCrown.m`` is cited purely for
 attribution. The decisive
 change from n2v's earlier star+LP attention BaB is that **there is no LP solver
 anywhere** -- the certificate is produced by dense backward linear-bound
@@ -38,12 +38,34 @@ Soundness is the only hard constraint: every relaxation is a sound
 over-approximation, so the worst case is a failure to certify, never a false
 VERIFIED. The engine is toolbox-general (no benchmark assumption); the ViT
 lowering lives with the benchmark.
+
+Rounding: the bounds hold for the numbers stored in the op list as real
+arithmetic defines the network on them. ``forward_ibp`` rounds every interval
+outward. The numpy pass of ``backward_crown`` subtracts a bound on its own
+rounding, step by step (Higham, section 3.1, through the error model of
+``n2v.utils.ns_certificate``). An op reads its input z through computed
+coefficients L, and an error d of L changes the bound by at most |d| |z|, where
+the forward pass bounds |z|. The same term covers the errors of the lines that
+enclose a nonlinear op. ``np.exp`` is assumed to be accurate to 8 units in the
+last place, as in ``n2v.nn.layer_ops.softmax_reach``. The pass in torch counts
+nothing, because only its gradients are used.
 """
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import numpy as np
+
+from n2v.utils.ns_certificate import (_add_dir, _mul_dir, outward_ends, outward_interval_bounds, rounded_sum_error,
+                                      stored_row_slack)
+
+# The rounding of np.exp and of the few operations around it, as a number of terms of a sum.
+_EXP_TERMS = 40
+# The same for a softmax. The difference of two scores is rounded too, and exp(d) is 0 for d below -746, so that the
+# rounding of d changes the value by at most 746 units.
+_SOFTMAX_TERMS = 2000
+# Far below every number that matters, and its share in an error bound is above what products lose to underflow.
+_FLOOR = 2.0 ** -1000
 
 
 # --------------------------------------------------------------------------- #
@@ -119,17 +141,19 @@ def eval_ops(ops: List[dict], xvec: np.ndarray) -> Tuple[np.ndarray, list]:
 # --------------------------------------------------------------------------- #
 def _interval_matmul(al, au, bl, bu):
     """Rump's sound enclosure of {A@B : al<=A<=au, bl<=B<=bu} (no operand
-    cross-correlation assumed)."""
+    cross-correlation assumed), rounded outward."""
     Am = 0.5 * (al + au); Ar = 0.5 * (au - al)
     Bm = 0.5 * (bl + bu); Br = 0.5 * (bu - bl)
     Cm = Am @ Bm
     Cr = np.abs(Am) @ Br + Ar @ np.abs(Bm) + Ar @ Br
-    return Cm - Cr, Cm + Cr
+    largest = np.maximum(np.abs(al), np.abs(au)) @ np.maximum(np.abs(bl), np.abs(bu))
+    terms = 4 * (al.shape[1] + 4)
+    return outward_ends(Cm - Cr, Cm + Cr, rounded_sum_error(4 * largest, terms, terms))
 
 
 def _correlated_row_softmax(s_lo, s_hi):
-    """Exact per-element range of softmax over the key axis given the logit box
-    (the per-target IBP optimum). s_lo,s_hi are [R,n]."""
+    """Per-element range of softmax over the key axis given the logit box (the
+    per-target IBP optimum), rounded outward. s_lo,s_hi are [R,n]."""
     R, n = s_lo.shape
     a_lb = np.zeros((R, n)); a_ub = np.zeros((R, n))
     def col(S, j):
@@ -139,6 +163,8 @@ def _correlated_row_softmax(s_lo, s_hi):
     for j in range(n):
         Su = s_lo.copy(); Su[:, j] = s_hi[:, j]; a_ub[:, j] = col(Su, j)
         Sl = s_hi.copy(); Sl[:, j] = s_lo[:, j]; a_lb[:, j] = col(Sl, j)
+    terms = n + _SOFTMAX_TERMS
+    a_lb, a_ub = outward_ends(a_lb, a_ub, rounded_sum_error(a_ub + _FLOOR, terms, terms))
     return np.clip(a_lb, 0, 1), np.clip(a_ub, 0, 1)
 
 
@@ -153,8 +179,19 @@ def _reciprocal_range(l, u):
         return low, np.where(l > 0, 1.0 / l, np.inf)
 
 
+def _exp_range(l, u):
+    """Bounds of exp over [l, u], entry by entry, rounded outward. An end that overflows is the largest float64 number
+    below and infinite above."""
+    with np.errstate(over="ignore", under="ignore"):
+        low, high = np.minimum(np.exp(l), np.finfo(np.float64).max), np.exp(u)
+    low, _ = outward_ends(low, low, rounded_sum_error(low + _FLOOR, _EXP_TERMS, _EXP_TERMS))
+    _, high = outward_ends(high, high, rounded_sum_error(high + _FLOOR, _EXP_TERMS, _EXP_TERMS))
+    return np.maximum(low, 0.0), high
+
+
 def forward_ibp(ops, lb, ub, ov=None):
-    """Sound per-op interval bounds over the input box [lb,ub]. ``ov`` (optional)
+    """Sound per-op interval bounds over the input box [lb,ub], each rounded
+    outward. An end that cannot be computed is infinite. ``ov`` (optional)
     is a per-op list of [lo,hi] (n,2) overrides intersected after each op -- the
     CROWN-refinement / GenBaB score-split hook (sound: a case-split on an op's
     value covers its original range)."""
@@ -166,14 +203,12 @@ def forward_ibp(ops, lb, ub, ov=None):
             cl[k] = np.asarray(lb, float).reshape(-1).copy()
             cu[k] = np.asarray(ub, float).reshape(-1).copy()
         elif t == "affine":
-            W = op["W"]; Wp = np.maximum(W, 0); Wn = np.minimum(W, 0)
-            cl[k] = Wp @ cl[op["in"]] + Wn @ cu[op["in"]] + op["b"]
-            cu[k] = Wp @ cu[op["in"]] + Wn @ cl[op["in"]] + op["b"]
+            cl[k], cu[k] = outward_interval_bounds(op["b"], op["W"], cl[op["in"]], cu[op["in"]])
         elif t == "relu":
             cl[k] = np.maximum(cl[op["in"]], 0); cu[k] = np.maximum(cu[op["in"]], 0)
         elif t == "add":
-            cl[k] = cl[op["in"][0]] + cl[op["in"][1]]
-            cu[k] = cu[op["in"][0]] + cu[op["in"][1]]
+            cl[k] = _add_dir(cl[op["in"][0]], cl[op["in"][1]], -1.0)
+            cu[k] = _add_dir(cu[op["in"][0]], cu[op["in"][1]], 1.0)
         elif t == "bmatmul":
             Al = cl[op["in"][0]].reshape(op["ra"], op["ca"], order="F")
             Au = cu[op["in"][0]].reshape(op["ra"], op["ca"], order="F")
@@ -190,20 +225,23 @@ def forward_ibp(ops, lb, ub, ov=None):
             alb, aub = _correlated_row_softmax(Slo, Shi)
             cl[k] = alb.reshape(-1, order="F"); cu[k] = aub.reshape(-1, order="F")
         elif t == "exp":
-            cl[k] = np.exp(cl[op["in"]]); cu[k] = np.exp(cu[op["in"]])
+            cl[k], cu[k] = _exp_range(cl[op["in"]], cu[op["in"]])
         elif t == "reciprocal":
-            cl[k], cu[k] = _reciprocal_range(cl[op["in"]], cu[op["in"]])
+            low, high = _reciprocal_range(cl[op["in"]], cu[op["in"]])
+            cl[k] = np.where(low == 0, low, np.nextafter(low, -np.inf)); cu[k] = np.nextafter(high, np.inf)
         elif t == "eprod":
             El = cl[op["in"][0]]; Eu = cu[op["in"][0]]
             Rl = cl[op["in"][1]]; Ru = cu[op["in"][1]]
-            c1 = El * Rl; c2 = El * Ru; c3 = Eu * Rl; c4 = Eu * Ru
-            cl[k] = np.minimum(np.minimum(c1, c2), np.minimum(c3, c4))
-            cu[k] = np.maximum(np.maximum(c1, c2), np.maximum(c3, c4))
+            corners = ((El, Rl), (El, Ru), (Eu, Rl), (Eu, Ru))
+            cl[k] = np.min([_mul_dir(e, r, -1.0) for e, r in corners], axis=0)
+            cu[k] = np.max([_mul_dir(e, r, 1.0) for e, r in corners], axis=0)
         elif t == "concat":
             cl[k] = np.concatenate([cl[j] for j in op["in"]])
             cu[k] = np.concatenate([cu[j] for j in op["in"]])
         else:
             raise ValueError(f"forward_ibp: unknown op {t}")
+        cl[k] = np.where(np.isnan(cl[k]), -np.inf, cl[k])
+        cu[k] = np.where(np.isnan(cu[k]), np.inf, cu[k])
         if ov is not None and ov[k] is not None:
             cl[k] = np.maximum(cl[k], ov[k][:, 0])
             cu[k] = np.minimum(cu[k], ov[k][:, 1])
@@ -303,6 +341,55 @@ def precompute_maps(ops, cl, cu):
 # --------------------------------------------------------------------------- #
 #  backward CROWN lower bound                                                    #
 # --------------------------------------------------------------------------- #
+def _size(l, u):
+    """The largest absolute value of each entry."""
+    return np.maximum(np.abs(l), np.abs(u))
+
+
+def _weighted(L, magnitude):
+    """|L| @ magnitude, where an infinite magnitude counts only for the rows that read it."""
+    L, unbounded = np.abs(L), ~np.isfinite(magnitude)
+    total = L @ (np.where(unbounded, 0.0, magnitude) + _FLOOR)
+    return np.where((L[:, unbounded] > 0).any(axis=1), np.inf, total)
+
+
+@np.errstate(over="ignore")
+def _step_error(op, L, cl, cu, k):
+    """A bound, for each row of the coefficients ``L`` of op ``k``, on what the
+    step of ``backward_crown`` through the op loses by rounding.
+
+    A step replaces L y by L (A z + c), where A z + c encloses y, the value of
+    the op, from below or from above. Every rounded product in it, and the
+    error of every line over the box of z, is a few units in the last place of
+    a term of |L| (|A| |z| + |c|). ``below`` and ``above`` bound |A| |z| + |c|
+    for the lines on the two sides. A bound that overflows is infinite."""
+    t = op["type"]
+    if t in ("input", "add", "concat"):                  # no product, and addco counts the sums
+        return 0.0
+    sources = op["in"] if isinstance(op["in"], (list, tuple)) else [op["in"]]
+    size = [_size(cl[j], cu[j]) for j in sources]
+    if t == "affine":
+        below = above = _weighted(op["W"], size[0]) + np.abs(op["b"])
+    elif t == "relu":                                    # slopes of at most 1, and an intercept of at most |l|
+        below = above = 2 * size[0]
+    elif t == "softmax":
+        below = above = _size(cl[k], cu[k])
+    elif t == "exp":                                     # both slopes are at most exp(u)
+        below = above = 4 * np.exp(cu[sources[0]]) * (size[0] + 1)
+    elif t == "reciprocal":                              # the tangent at the middle, and the chord
+        low, high = _reciprocal_range(cl[sources[0]], cu[sources[0]])
+        below, above = 8 * np.abs(low), 3 * high
+    elif t == "eprod":
+        below = above = 3 * size[0] * size[1]
+    else:                                                # bmatmul
+        A = size[0].reshape(op["ra"], op["ca"], order="F")
+        B = size[1].reshape(op["rb"], op["cb"], order="F")
+        below = above = 3 * (A @ B.T if op["mode"] == "abt" else A @ B).reshape(-1, order="F")
+    terms = L.shape[1] + op.get("ca", 0) + _EXP_TERMS
+    reach = sum(float(s[np.isfinite(s)].sum()) for s in size)
+    return stored_row_slack(_weighted(_pos(L), below) + _weighted(_neg(L), above), terms, terms, reach)
+
+
 def backward_crown(ops, lb, ub, cl, cu, C, alpha=None, mmaps=None, battn=None,
                    start_op=None, tensor=False):
     """Lower bound of ``C @ value[start_op]`` over the input box [lb,ub] via
@@ -313,6 +400,8 @@ def backward_crown(ops, lb, ub, cl, cu, C, alpha=None, mmaps=None, battn=None,
     of {'aL','aU'} attention-alpha. With ``tensor=True`` every constant is lifted
     to torch float64 so the bound is differentiable wrt alpha/battn (gradients
     only -- the sound certificate always re-evaluates with tensor=False).
+    With ``tensor=False`` ``lbnd`` is moved down by a bound on the rounding of
+    the whole pass, and a bound that cannot be computed is -inf.
     Returns (lbnd, Lin, bL)."""
     cast, zeros = _conv(tensor)
     n = len(ops); S = C.shape[0]
@@ -327,9 +416,16 @@ def backward_crown(ops, lb, ub, cl, cu, C, alpha=None, mmaps=None, battn=None,
     Lam = [None] * n
     Lam[start_op] = cast(C)
     bL = zeros(S)
+    error = np.zeros(S)                                  # the rounding so far, row by row (numpy only)
 
     def addco(i, B):
-        Lam[i] = B if Lam[i] is None else Lam[i] + B
+        nonlocal error
+        if Lam[i] is None:
+            Lam[i] = B
+            return
+        Lam[i] = Lam[i] + B
+        if not tensor:
+            error = error + rounded_sum_error(_weighted(Lam[i], _size(cl[i], cu[i])), 0, 2)
 
     for k in range(n - 1, -1, -1):
         L = Lam[k]
@@ -423,8 +519,14 @@ def backward_crown(ops, lb, ub, cl, cu, C, alpha=None, mmaps=None, battn=None,
             bL = bL + Lp @ p0L + Ln @ p0U
         else:
             raise ValueError(f"backward_crown: unknown op {t}")
+        if not tensor:
+            error = error + _step_error(op, L, cl, cu, k) + rounded_sum_error(np.abs(bL), 0, 4)
     Lin = Lam[0]
     lbnd = _pos(Lin) @ cast(lb) + _neg(Lin) @ cast(ub) + bL
+    if not tensor:
+        terms = 2 * Lin.shape[1] + 2
+        error = error + rounded_sum_error(_weighted(Lin, _size(lb, ub)) + np.abs(bL), terms, terms)
+        lbnd, _ = outward_ends(lbnd, lbnd, error)
     return lbnd, Lin, bL
 
 

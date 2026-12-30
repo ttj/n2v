@@ -40,17 +40,15 @@ The promise, link by link, and the oracle of each:
   that an option reaches the engine. On the ViT itself the bound is compared
   one-sided with the reference model on sampled inputs of the box.
 
-The rounding to nearest of the CROWN margin is registry VERDICT-1, marked in
-``tests/contracts/test_verdicts.py``; the cases here stay clear of it (dyadic
-data, or margins far from zero). Defects marked here:
+A margin that rounding would decide is in ``tests/contracts/test_verdicts.py``;
+the cases here have dyadic data, or margins far from zero. Defects marked here:
 a file with another head count is rebuilt silently as three heads; a file the
 loader cannot rebuild crashes (KeyError, torch RuntimeError) instead of being
 refused; ``to_ops`` lowers a float32 model with its BatchNorm in float32, and
 crashes later on a model whose attention width is not its embedding width;
 ``eps_box`` rounds the ends of the box to nearest and answers for a flat
 image; ``margin_spec`` crashes on a label outside 0 to 9; a group whose
-thresholds are fewer than its rows is answered; ``crown_margins`` returns NaN
-when an exponential of the engine overflows.
+thresholds are fewer than its rows is answered.
 """
 import copy
 import importlib.util
@@ -744,10 +742,8 @@ def test_crown_margins_are_lower_bounds_on_a_relu_network(box, options):
     every neuron changes phase and on one with a zero-width coordinate.
     Catches the interval pass of ``refine=False`` run on a wrong box, an
     offset added or left out, and any unsound relaxation the options reach.
-    The reference is exact; the pad of the 1e-12 class is the rounding of
-    the CROWN arithmetic itself (the relu slopes u / (u - l) are not
-    dyadic), whose margin rounded to nearest is registry VERDICT-1, marked
-    in ``tests/contracts/test_verdicts.py`` and not marked again here."""
+    The reference is exact, and there is no slack: a margin counts the
+    rounding of the engine (the relu slopes u / (u - l) are not dyadic)."""
     lb, ub = _RELU_BOXES[box]
     G = np.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 1.0], [-0.5, 1.0]])
     g = np.array([0.5, -0.25, 0.75, -1.0, 0.125, 0.0])
@@ -757,7 +753,7 @@ def test_crown_margins_are_lower_bounds_on_a_relu_network(box, options):
     assert margins.shape == (len(G),)
     for r in range(len(G)):
         true_margin = exact[r] - Fraction(g[r])
-        assert Fraction(float(margins[r])) <= true_margin + Fraction(_pad(float(true_margin))), \
+        assert Fraction(float(margins[r])) <= true_margin, \
             f"row {r}: margin {float(margins[r])!r} above the exact {float(true_margin)!r}"
 
 
@@ -776,14 +772,7 @@ def _softmax_of_one_key(top):
     return ops, np.array([-1.0]), np.array([1.0])
 
 
-@pytest.mark.parametrize("top", [
-    600.0,
-    pytest.param(800.0, marks=known_bug(
-        19, "when a score's upper bound passes about 709.8, exp overflows to inf in "
-            "the interval pass (crown_reach.forward_ibp), its reciprocal is 0 and the "
-            "product inf * 0 is NaN, so crown_margins returns NaN instead of a lower "
-            "bound with every option (the verdicts read NaN as not safe)")),
-], ids=["scores-to-600", "scores-to-800"])
+@pytest.mark.parametrize("top", [600.0, 800.0], ids=["scores-to-600", "scores-to-800"])
 def test_crown_margins_bound_a_softmax_whose_exponential_overflows(top):
     """``crown_margins`` of y and of -y on ``_softmax_of_one_key``, with the
     default options, the interval pass and alpha: the first margin must be

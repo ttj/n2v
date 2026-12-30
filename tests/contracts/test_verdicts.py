@@ -33,7 +33,6 @@ from tests._oracles.membership import rows
 from tests.cell_support import (assert_covered, constrained_star, flat_set,
                                 hwc_index, image_set, replay_torch, samples,
                                 save_onnx, split_cover)
-from tests.known_bugs import known_bug
 
 
 # --------------------------------------------------------------------------- #
@@ -137,9 +136,6 @@ def _scalar_chain(weights):
 
 @pytest.mark.parametrize("crown_options", [
     {}, {"refine": False}, {"alpha": True}], ids=["default", "ibp", "alpha"])
-@known_bug(7, "the CROWN lane decides 'safe' on margin > 0 with the margin "
-              "rounded to nearest: a point whose exact output is in the "
-              "unsafe region is reported safe")
 def test_crown_margin_is_not_decided_by_rounding(crown_options):
     """Confirms the DESIGN section 17 row marked 'unconfirmed'. On a point
     box the relaxation has no gap, so the margin is the network's value. With
