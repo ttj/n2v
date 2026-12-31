@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import n2v
-from n2v.sets import Box, ImageStar, ImplicitStar, Star, Zono
+from n2v.sets import Box, ImageStar, ImageZono, ImplicitStar, Star, Zono
 
 T, E = 3, 4
 
@@ -261,3 +261,53 @@ def test_an_attention_block_in_plain_pytorch(kind):
     x = torch.tensor(center + radius * np.random.default_rng(0).uniform(-1, 1, size=(500, T, E)))
     y = torch.cat([plain(row[None]) for row in x]).detach().numpy()
     assert (y >= found[0][0] - 1e-9).all() and (y <= found[0][1] + 1e-9).all()
+
+
+THREE_AXES = {
+    "transpose": lambda x: x.transpose(1, 2),
+    "slice": lambda x: x[:, :, 1:],
+    "the first token": lambda x: x[:, 0:1],
+    "split into sizes": lambda x: x.split([1, 1], 1)[0],
+    "chunk": lambda x: x.chunk(2, 1)[1],
+}
+
+
+@pytest.mark.parametrize("name", THREE_AXES)
+@pytest.mark.parametrize("kind", [ImageStar, ImageZono])
+def test_an_image_set_does_not_stand_for_a_tensor_of_three_axes(kind, name):
+    """The entries of an image set are those of a (1, C, H, W) tensor. Read so, the axes of a (1, 2, 3) tensor are
+    others: `transpose(1, 2)` would leave every entry in its place, and a false proof would follow."""
+    class Net(nn.Module):
+        def forward(self, x):
+            return THREE_AXES[name](x)
+
+    image = np.arange(6.0).reshape(2, 3, 1)
+    net = n2v.NeuralNetwork(Net().double(), input_size=(2, 3))
+    with pytest.raises(NotImplementedError, match=r"\(1, C, H, W\)"):
+        net.reach(kind.from_bounds(image, image), "approx")
+    flat, = net.reach(Star.from_bounds(np.arange(6.0), np.arange(6.0)), "approx")
+    y = Net()(torch.arange(6.0, dtype=torch.float64).reshape(1, 2, 3)).reshape(-1).numpy()
+    np.testing.assert_allclose(np.ravel(flat.bounds()[0]), y, atol=1e-9)
+
+
+@pytest.mark.parametrize("operator", ["Slice", "Split", "Transpose"])
+@pytest.mark.parametrize("kind", [ImageStar, ImageZono])
+def test_an_image_set_does_not_stand_for_an_onnx_tensor_of_three_axes(kind, operator, tmp_path):
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    ints = lambda n, *v: numpy_helper.from_array(np.array(v, np.int64), n)  # noqa: E731
+    node, given, out = {
+        "Slice": (dict(inputs=["x", "a", "b", "c"], outputs=["y"]), [ints("a", 1), ints("b", 3), ints("c", 2)],
+                  (1, 2, 2)),
+        "Split": (dict(inputs=["x", "s"], outputs=["y", "z"], axis=1), [ints("s", 1, 1)], (1, 1, 3)),
+        "Transpose": (dict(inputs=["x"], outputs=["y"], perm=[0, 2, 1]), [], (1, 3, 2))}[operator]
+    real = TensorProto.FLOAT
+    graph = helper.make_graph([helper.make_node(operator, **node)], "g",
+                              [helper.make_tensor_value_info("x", real, (1, 2, 3))],
+                              [helper.make_tensor_value_info("y", real, out)], given)
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8),
+              tmp_path / "m.onnx")
+    net = n2v.NeuralNetwork(n2v.utils.load_onnx(str(tmp_path / "m.onnx")), input_size=(2, 3))
+    image = np.arange(6.0).reshape(2, 3, 1)
+    with pytest.raises(NotImplementedError):
+        net.reach(kind.from_bounds(image, image), "approx")

@@ -43,6 +43,7 @@ from typing import List, Optional, Tuple, Union
 import numpy as np
 
 from n2v.errors import ModelError, UnsupportedError
+from n2v.reachability.layers._layout import check_image_shape, tracked_shape
 from n2v.reachability.rule import NodeInputs
 from n2v.sets import Box, Star, Zono
 from n2v.sets._rounding import radius_after_linear_map
@@ -183,13 +184,6 @@ def _get_keepdims(layer: object) -> bool:
     return True
 
 
-def _tracked_shape(node: NodeInputs) -> Optional[Tuple[int, ...]]:
-    """The tracked shape of the input tensor, or None when it is not known."""
-    if not node.shapes or not node.shapes[0]:
-        return None
-    return tuple(int(n) for n in node.shapes[0])
-
-
 def _reduce_hwc(T: np.ndarray, axes: Optional[List[int]], op: str,
                 keepdims: bool) -> np.ndarray:
     """
@@ -253,32 +247,9 @@ def _check_finite(*arrays: np.ndarray) -> None:
         raise ValueError("The reduction of the set has an entry that overflows")
 
 
-def _check_image_shape(s: Union[ImageStar, ImageZono], node: NodeInputs) -> None:
-    """Refuses a tracked input shape that is not the (1, C, H, W) tensor of
-    the image set.
-
-    Raises:
-        UnsupportedError: a shape of another rank or with a batch other
-            than 1, which an image set cannot stand for.
-        ModelError: a shape (1, C, H, W) whose sizes are not the set's.
-    """
-    shape = _tracked_shape(node)
-    if shape is None:
-        return
-    if len(shape) != 4 or shape[0] != 1:
-        raise UnsupportedError(
-            f"an image set stands for a (1, C, H, W) tensor; the tracked "
-            f"shape of the input is {shape}")
-    own = (1, s.num_channels, s.height, s.width)
-    if shape != own:
-        raise ModelError(
-            f"the tracked shape {shape} of the input is not that of the "
-            f"{type(s).__name__}, {own}")
-
-
 def _reduce_image(layer, s: Union[ImageStar, ImageZono], node: NodeInputs):
     """The reduction of one image set."""
-    _check_image_shape(s, node)
+    check_image_shape(s, node)
     axes = _get_axes(layer, rank=4)
     sizes = _image_reduced_sizes(s, axes)
     op = _get_reduce_op(layer, sizes)
@@ -310,7 +281,7 @@ def _reduction_matrix(shape: Tuple[int, ...], axes: List[int], op: str) -> np.nd
 
 def _reduce_flat_set(layer, s: Union[Star, Zono, Box], node: NodeInputs, word: str):
     """The reduction of one flat Star, Zono or Box (module docstring)."""
-    shape = _tracked_shape(node)
+    shape = tracked_shape(node)
     if shape is None:
         raw = _raw_axes(layer)
         if raw:

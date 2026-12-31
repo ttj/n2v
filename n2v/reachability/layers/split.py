@@ -21,6 +21,7 @@ import numpy as np
 from onnx2torch.node_converters.split import OnnxSplit13
 
 from n2v.reachability.layers._layout import (
+    check_image_shape,
     image_from_index_tensor,
     image_index_tensor,
     image_tensor_axis,
@@ -48,6 +49,7 @@ def _split(layer, sets: List, node: NodeInputs) -> List[Optional[List]]:
     image = isinstance(first, (ImageStar, ImageZono))
     if image:
         shape = (1, first.num_channels, first.height, first.width)
+        check_image_shape(first, node)
         axis = image_tensor_axis(layer.axis, "Split")
         for s in sets:
             if (1, s.num_channels, s.height, s.width) != shape:

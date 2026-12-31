@@ -18,7 +18,12 @@ import numpy as np
 import torch
 from onnx2torch.node_converters.slice import OnnxSliceV9
 
-from n2v.reachability.layers._layout import image_from_index_tensor, image_index_tensor, select_entries
+from n2v.reachability.layers._layout import (
+    check_image_shape,
+    image_from_index_tensor,
+    image_index_tensor,
+    select_entries,
+)
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
@@ -68,6 +73,8 @@ def _kept(layer, node: NodeInputs) -> Callable[[np.ndarray], np.ndarray]:
 def _slice(layer, sets: List, node: NodeInputs) -> List:
     kept = _kept(layer, node)
     if isinstance(sets[0], (ImageStar, ImageZono)):
+        for s in sets:
+            check_image_shape(s, node)
         return [image_from_index_tensor(s, kept(image_index_tensor(s)), "Slice") for s in sets]
     if not node.shapes:
         raise NotImplementedError(

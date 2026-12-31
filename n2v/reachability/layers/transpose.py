@@ -20,6 +20,7 @@ from typing import List
 import numpy as np
 
 from n2v.errors import UnsupportedError
+from n2v.reachability.layers._layout import check_image_shape
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets.image_star import ImageStar
@@ -106,6 +107,7 @@ def transpose_star_exact(layer, sets: List, node: NodeInputs, options: RuleOptio
     output_sets = []
     for s in sets:
         if isinstance(s, ImageStar):
+            check_image_shape(s, node)
             perm = _image_perm(layer)
             if len(perm) != 4 or perm[0] != 0:
                 raise NotImplementedError(
@@ -159,6 +161,7 @@ def transpose_zono_exact(layer, sets: List, node: NodeInputs, options: RuleOptio
     output_sets = []
     for s in sets:
         if isinstance(s, ImageZono):
+            check_image_shape(s, node)
             perm = _image_perm(layer)
             if len(perm) != 4 or perm[0] != 0:
                 raise NotImplementedError(

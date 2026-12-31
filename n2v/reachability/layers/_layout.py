@@ -9,10 +9,12 @@ over the predicate system of its input, every entry with the rounding radius
 it had.
 """
 
-from typing import List, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
+from n2v.errors import ModelError, UnsupportedError
+from n2v.reachability.rule import NodeInputs
 from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
@@ -310,3 +312,33 @@ def select_entries(input_sets: List, rows: np.ndarray, expected_size: int) -> Li
             raise NotImplementedError(
                 f"index selection not supported for {type(s).__name__}")
     return output
+
+
+def tracked_shape(node: NodeInputs) -> Optional[Tuple[int, ...]]:
+    """The tracked shape of the input tensor, or None when it is not known."""
+    if not node.shapes or not node.shapes[0]:
+        return None
+    return tuple(int(n) for n in node.shapes[0])
+
+
+def check_image_shape(s: Union[ImageStar, ImageZono], node: NodeInputs) -> None:
+    """Refuses a tracked input shape that is not the (1, C, H, W) tensor of
+    the image set.
+
+    Raises:
+        UnsupportedError: a shape of another rank or with a batch other
+            than 1, which an image set cannot stand for.
+        ModelError: a shape (1, C, H, W) whose sizes are not the set's.
+    """
+    shape = tracked_shape(node)
+    if shape is None:
+        return
+    if len(shape) != 4 or shape[0] != 1:
+        raise UnsupportedError(
+            f"an image set stands for a (1, C, H, W) tensor; the tracked "
+            f"shape of the input is {shape}")
+    own = (1, s.num_channels, s.height, s.width)
+    if shape != own:
+        raise ModelError(
+            f"the tracked shape {shape} of the input is not that of the "
+            f"{type(s).__name__}, {own}")
