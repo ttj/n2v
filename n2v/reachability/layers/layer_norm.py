@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
+import torch
 import torch.nn as nn
 
 from n2v.config import resolve_lp_solver
@@ -79,6 +80,7 @@ from n2v.sets.image_zono import ImageZono
 from n2v.utils.lpsolver import _outward_lp_ranges
 from n2v.utils.ns_certificate import (_add_dir, _div_dir, _mul_dir, outward_center_radius,
                                       rounded_sum_error)
+from n2v.utils.rms_norm import TORCH_RMS_NORM
 
 
 @dataclass(frozen=True)
@@ -357,13 +359,27 @@ def _eps(eps: float, node: NodeInputs) -> Tuple[float, float]:
     return min(eps, single), max(eps, single)
 
 
+def _own_eps(node: NodeInputs) -> Tuple[float, float]:
+    """Bounds of the number an nn.RMSNorm without an eps adds: the machine
+    epsilon of the type in which torch computes. Tensors of 16 bits are
+    computed in float32; releases of torch differ in whether they still add
+    the epsilon of the 16-bit type, so the bounds hold both."""
+    double, single = (float(torch.finfo(t).eps) for t in (torch.float64, torch.float32))
+    if node.dtype in ('float64', 'float32'):
+        return (double, double) if node.dtype == 'float64' else (single, single)
+    return (single if node.dtype else double), float(torch.finfo(torch.bfloat16).eps)
+
+
 def _read_layer_norm(layer, shape: Optional[Tuple[int, ...]], node: NodeInputs) -> _Norm:
-    """The numbers of a LayerNorm: torch's nn.LayerNorm, or the module of an
-    ONNX LayerNormalization whose scale and bias are operands of the node."""
-    if isinstance(layer, nn.LayerNorm):
+    """The numbers of a normalization over the last axes: torch's nn.LayerNorm
+    or nn.RMSNorm, or the module of an ONNX LayerNormalization whose scale and
+    bias are operands of the node."""
+    centered = not isinstance(layer, TORCH_RMS_NORM)
+    if isinstance(layer, (nn.LayerNorm, *TORCH_RMS_NORM)):
         group = tuple(int(n) for n in layer.normalized_shape)
         eps = layer.eps
-        weight, bias = (None if t is None else t.detach().cpu().numpy() for t in (layer.weight, layer.bias))
+        weight, bias = (None if t is None else t.detach().cpu().double().numpy()
+                        for t in (layer.weight, getattr(layer, 'bias', None)))
     else:
         if shape is None:
             raise UnsupportedError("LayerNorm needs the tensor shape of its input, which is not known")
@@ -373,13 +389,15 @@ def _read_layer_norm(layer, shape: Optional[Tuple[int, ...]], node: NodeInputs) 
         weight, bias = (tuple(node.operands) + (None, None))[:2]
     size = int(np.prod(group))
     if size < 1 or (shape is not None and tuple(shape[max(len(shape) - len(group), 0):]) != group):
-        raise ModelError(f"LayerNorm over the last axes {group} of a tensor of shape {shape}")
+        raise ModelError(f"{'LayerNorm' if centered else 'RMSNorm'} over the last axes {group} of a tensor "
+                         f"of shape {shape}")
 
     def per_entry(values, default):
         if values is None:
             return np.full(size, default)
         return np.broadcast_to(np.asarray(values, dtype=np.float64), group).reshape(-1)
-    return _Norm(size, True, _eps(eps, node), per_entry(weight, 1.0), per_entry(bias, 0.0))
+    return _Norm(size, centered, _own_eps(node) if eps is None else _eps(eps, node),
+                 per_entry(weight, 1.0), per_entry(bias, 0.0))
 
 
 def _positions(s, shape: Optional[Tuple[int, ...]]) -> np.ndarray:
@@ -448,6 +466,8 @@ def _layer_norm(layer, sets: List, node: NodeInputs, quotient) -> List:
 
 def _rms_norm(layer, sets: List, node: NodeInputs, quotient) -> List:
     """RMSNorm on sets of one type, whose quotient is the function given."""
+    if isinstance(layer, TORCH_RMS_NORM):
+        return _layer_norm(layer, sets, node, quotient)
     record_layer_neurons(sets)
     out = []
     for s in sets:
@@ -504,7 +524,8 @@ def rms_norm_star_approx(layer, sets: List[Star], node: NodeInputs, options: Rul
     docstring).
 
     Args:
-        layer: The RMSNorm of n2v.utils.rms_norm, which names the axes.
+        layer: The RMSNorm of n2v.utils.rms_norm, which names the axes, or
+            torch's nn.RMSNorm, which has the last axes and may have a weight.
         sets: The input Stars; an ImageStar comes back as an ImageStar.
         node: The tracked shape, which a flat set needs, and the type of the
             network.

@@ -72,6 +72,7 @@ MOVES = {
     "n2v.utils.load_vnnlib": "specs",
     "n2v.utils.vnnlib2": "specs",
     "n2v.utils.model_loader": "models",
+    "n2v.utils.onnx_session": "models",
     "n2v.utils.model_preprocessing": "models",
     "n2v.utils.flat_samples": "models",
     "n2v.utils.onnx_modules": "models",

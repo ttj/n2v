@@ -292,7 +292,7 @@ from n2v.utils.gnn_loader import (
     GlobalMeanPoolSpec,
     SAGELayerSpec,
 )
-from n2v.utils.rms_norm import RMSNorm
+from n2v.utils.rms_norm import TORCH_RMS_NORM, RMSNorm
 
 # The function that an OnnxFunction module wraps, and the word of the layer.
 _FUNCTION_WORDS = (
@@ -380,7 +380,7 @@ def layer_word(layer) -> Optional[str]:
         return 'Reciprocal'
     if isinstance(layer, (nn.LayerNorm, OnnxLayerNorm)):
         return 'LayerNorm'
-    if isinstance(layer, RMSNorm):
+    if isinstance(layer, (RMSNorm, *TORCH_RMS_NORM)):
         return 'RMSNorm'
     if isinstance(layer, (OnnxClip, nn.Hardtanh)):          # nn.ReLU6 is a Hardtanh
         return 'Clip'

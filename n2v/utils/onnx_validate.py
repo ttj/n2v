@@ -21,6 +21,7 @@ import numpy as np
 import onnxruntime as ort
 
 from n2v.specs.types import in_unsafe_region
+from n2v.utils.onnx_session import open_session
 from n2v.utils.vnnlib2 import evaluate_nonlinear, holds_as_written
 
 # The numpy type of each floating input type an ONNX model can declare.
@@ -81,7 +82,7 @@ def make_onnx_forward(onnx_path: str, optimized: bool = True):
     so.intra_op_num_threads = 1
     if not optimized:
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    sess = ort.InferenceSession(onnx_path, so, providers=["CPUExecutionProvider"])
+    sess = open_session(onnx_path, so)
     inps = sess.get_inputs()
     outputs = [o.name for o in sess.get_outputs()]
     if len(outputs) != 1:

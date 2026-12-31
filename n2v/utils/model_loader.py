@@ -29,6 +29,7 @@ from n2v.utils.silu import fuse_silu
 from n2v.utils import onnx_modules  # noqa: F401
 from n2v.utils import quant_converters  # noqa: F401
 from n2v.utils.onnx_rewrites import spell_out
+from n2v.utils.onnx_session import open_session
 from n2v.utils.onnx_tensors import join_tensors
 
 # Opset to upgrade old models to when onnx2torch lacks a converter for
@@ -499,7 +500,7 @@ def compare_with_onnxruntime(onnx_path: Union[str, Path, bytes], model: nn.Modul
     if isinstance(onnx_path, bytes):
         onnx_path = "the network with one input and one output"      # for the messages
     try:
-        session = ort.InferenceSession(source, options, providers=['CPUExecutionProvider'])
+        session = open_session(source, options)
     except Exception as exc:  # noqa: BLE001 — onnxruntime raises classes of its own
         first = str(exc).partition("\n")[0]
         raise UnsupportedError(f"onnxruntime cannot run {onnx_path}: {first}") from exc

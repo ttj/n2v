@@ -25,7 +25,7 @@ import n2v
 from n2v.errors import ModelError, UnsupportedError
 from n2v.nn.layer_ops.dispatcher import reach_layer
 from n2v.nn.reach import reach_pytorch_model
-from n2v.reachability.layers.layer_norm import _Norm, _eps, _quotient_range
+from n2v.reachability.layers.layer_norm import _Norm, _eps, _quotient_range, _read_layer_norm
 from n2v.reachability.rule import NodeInputs
 from n2v.sets import Box, Star, Zono
 from n2v.utils.model_loader import load_onnx
@@ -471,3 +471,79 @@ def test_rms_norm_names_its_axes():
     each entry alone. No file gives a chain without axes."""
     with pytest.raises(ModelError, match="axes"):
         RMSNorm((), 1e-5)
+
+
+# --------------------------------------------------------------------------- #
+# PyTorch's own RMSNorm                                                         #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("width", [0.0, 0.05, 2.0])
+@pytest.mark.parametrize("shape, group", [((1, 4), (4,)), ((1, 3, 2), (2,)), ((1, 3, 2), (3, 2))])
+@pytest.mark.parametrize("eps", [None, 0.5])
+@pytest.mark.parametrize("kind", KINDS)
+def test_torch_rms_norm_is_held(kind, eps, shape, group, width):
+    """x / sqrt(mean(x^2) + eps) over the last axes, times the weight. With
+    the width 0 the set is nearly a point, so a mean that is subtracted, a
+    wrong axis, a lost weight or a wrong eps leaves the output outside."""
+    rng = np.random.default_rng(11)
+    layer = nn.RMSNorm(group, eps=eps).double()
+    with torch.no_grad():
+        layer.weight.copy_(torch.as_tensor(rng.normal(size=group)))
+    middle = rng.normal(size=int(np.prod(shape)))
+    lo, hi = middle - width, middle + width
+    sets = reach_pytorch_model(nn.Sequential(layer), flat_set(kind, lo, hi), method="approx", input_shape=shape)
+    points = np.array(samples(lo, hi))
+    assert_covered(sets, replay_torch(layer, points, shape), f"RMSNorm over {group} of {shape}, eps {eps}, {kind}")
+    if width == 0.0:
+        low, high = (np.ravel(end) for end in sets[0].bounds())
+        assert np.max(high - low) < 1e-6
+
+
+def test_torch_rms_norm_takes_the_eps_of_the_number_type():
+    """Without eps, PyTorch adds the machine epsilon of the type in which it
+    computes. A group near 0 shows which number it was."""
+    for name, dtype in (("float64", torch.float64), ("float32", torch.float32)):
+        layer, eps = nn.RMSNorm(1, dtype=dtype), torch.finfo(dtype).eps
+        x = torch.tensor([eps ** 0.5], dtype=dtype)
+        assert layer(x).item() == pytest.approx(0.5 ** 0.5, rel=1e-6)
+        norm = _read_layer_norm(layer, (1,), NodeInputs(dtype=name))
+        assert norm.eps == (eps, eps) and not norm.centered
+
+
+def test_check_support_and_verify_agree_on_torch_rms_norm():
+    """check_support named a rule for nn.RMSNorm that the reach did not have."""
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Linear(3, 4), nn.RMSNorm(4), nn.Linear(4, 2)).double().eval()
+    assert "every layer has a rule" in str(n2v.check_support(net))
+    spec = n2v.Spec.from_box([-.01] * 3, [.01] * 3, n2v.HalfSpace([[1., 0.]], [-1e3]))
+    assert n2v.verify(net, spec, methods="approx").verdict == "UNSAT"
+
+
+@pytest.mark.parametrize("methods", [None, "approx", "backward"], ids=["default", "approx", "backward"])
+def test_verify_bounds_a_network_with_torch_rms_norm_soundly(methods):
+    """Questions whose threshold lies just outside and just inside the values
+    that random inputs reach: the first must not be SAT, the second never
+    UNSAT. Catches a method that takes the layer but computes another one."""
+    rng = np.random.default_rng(5)
+    torch.manual_seed(5)
+    net = nn.Sequential(nn.Linear(3, 4), nn.RMSNorm(4, eps=0.1), nn.Linear(4, 2)).double().eval()
+    with torch.no_grad():
+        net[1].weight.copy_(torch.tensor([1.5, -0.5, 1.0, 2.0]))
+    lb, ub = np.full(3, -0.4), np.full(3, 0.6)
+    points = np.vstack([rng.uniform(lb, ub, (4000, 3)), np.array(samples(lb, ub))])
+    with torch.no_grad():
+        least = float(net(torch.from_numpy(points))[:, 0].min())
+    extra = {} if methods is None else {"methods": methods}
+    below = n2v.verify(net, n2v.Spec.from_box(lb, ub, n2v.HalfSpace([[1., 0.]], [least - 3.0])), **extra)
+    assert below.verdict == "UNSAT", below.reason
+    reached = n2v.verify(net, n2v.Spec.from_box(lb, ub, n2v.HalfSpace([[1., 0.]], [least + 1e-3])), **extra)
+    assert reached.verdict != "UNSAT", reached.reason
+
+
+def test_a_class_that_only_shares_the_name_of_a_rule_is_a_gap():
+    """The report found the rule by the name of the class, the reach by the class."""
+    class Softmax(nn.Module):
+        def forward(self, x):
+            return x
+    Softmax.__module__ = "torch.nn.elsewhere"              # torch.fx keeps it as one layer
+    report = n2v.check_support(nn.Sequential(nn.Linear(2, 2), Softmax()).double().eval())
+    assert not report.supported and "no rule for Softmax" in str(report)

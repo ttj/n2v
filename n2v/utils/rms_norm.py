@@ -21,6 +21,9 @@ from onnx2torch.node_converters.reduce import OnnxReduceStaticAxes
 
 from n2v.errors import ModelError
 
+# PyTorch has a class of its own since release 2.4. For isinstance, empty before.
+TORCH_RMS_NORM = (nn.RMSNorm,) if hasattr(nn, 'RMSNorm') else ()
+
 
 class RMSNorm(nn.Module):
     """x / sqrt(mean(x^2) + eps), with the mean over the given axes.

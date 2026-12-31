@@ -4,7 +4,7 @@ from typing import Mapping, Optional
 
 from n2v.nn.neural_network import NeuralNetwork
 from n2v.nn.reach import ReachConfig, calls_without_rule, layer_methods_and_gaps, layer_references, set_family
-from n2v.reachability.registry import RULES
+from n2v.reachability.registry import RULES, layer_word
 from n2v.results import SupportReport
 from n2v.sets import Star
 
@@ -60,14 +60,17 @@ def check_support(model, *, method: str = 'approx', set_type: type = Star,
         graph, references, set_type, method, layer_methods)
     family = set_family(set_type)
     modules = {node.name for node in graph.graph.nodes if node.op == 'call_module'}
+    # A layer without a rule is listed by the name of its class, which can be the word of a rule by chance.
+    unknown = {node.name for node in graph.graph.nodes
+               if node.op == 'call_module' and layer_word(graph.get_submodule(node.target)) is None}
     refused = calls_without_rule(graph)
     layers, gaps = [], []
     for name, (reference, word) in references.items():
         asked = methods[name]
         # An exact rule holds every output, so it answers a request for approx.
         wanted = (asked, 'exact') if asked == 'approx' else (asked,)
-        rule = next((RULES[(word, cls, m)] for m in wanted for cls in family
-                     if (word, cls, m) in RULES), None)
+        rule = None if name in unknown else next((RULES[(word, cls, m)] for m in wanted for cls in family
+                                                  if (word, cls, m) in RULES), None)
         if (reference, word) in exact_gaps:
             rule = None
             gaps.append(
