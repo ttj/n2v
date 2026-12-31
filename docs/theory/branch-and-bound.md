@@ -1,5 +1,7 @@
 # Branch-and-bound verification in n2v (manual, toolbox-general)
 
+> **Note of December 30, 2026.** This page is an older working note and is not part of the built documentation. It describes `n2v/nn/bab.py` and was written before n2v had bounds computed backward through the network (the method `backward`) and before `n2v.verify` could split the input or the ReLUs. For the current state see [From sets to a verdict](../overview/from-sets-to-a-verdict.md) and [Proofs by splits](../overview/proofs-by-splits.md).
+
 This documents the manually-implemented bounding (IBP) and search (branch-and-bound)
 layers in n2v — no external verifier (α,β-CROWN etc.) is imported — and what they
 can and cannot do on the VNN-COMP 2023 ViT benchmark.

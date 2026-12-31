@@ -2,7 +2,7 @@
 
 Feature inventory and development roadmap for n2v.
 
-Last updated: 2026-12-14 (names of the API and removed features; the inventory tables were last reviewed 2026-03-23)
+Last updated: 2026-12-30 (layer tables replaced by the generated reference, lists of missing parts checked against the code)
 
 ---
 
@@ -48,37 +48,7 @@ The sound set types support: `from_bounds()`, `affine_map()`, `bounds()`, `estim
 
 ### Layer Operations
 
-#### Exact (Linear) Layers
-
-| Layer | Star/ImageStar | Zono/ImageZono | Box | Hex/Oct |
-|-------|:--------------:|:--------------:|:---:|:-------:|
-| Linear (`nn.Linear`) | Done | Done | Done | Done |
-| Conv2D (`nn.Conv2d`) | Done | Done | -- | -- |
-| Conv1D (`nn.Conv1d`) | Done | Done | Done | -- |
-| BatchNorm (`nn.BatchNorm1d/2d`) | Done | Done | Done | Done |
-| AvgPool2D (`nn.AvgPool2d`) | Done | Done | -- | -- |
-| GlobalAvgPool (`nn.AdaptiveAvgPool2d(1)`) | Done | Done | -- | -- |
-| Flatten (`nn.Flatten`) | Done | Done | No-op | No-op |
-| Pad (`nn.ZeroPad2d`, `nn.ConstantPad2d`) | Done | Done | -- | -- |
-| Upsample (`nn.Upsample`, nearest) | Done | Done | -- | -- |
-| Reduce (ReduceSum, ReduceMean) | Done | Done | Done | -- |
-| Transpose | Done | Done | Done | -- |
-| Neg | Done | Done | Done | Done |
-| Identity / Dropout / Cast | No-op | No-op | No-op | No-op |
-| Sequential (`nn.Sequential`) | Recursive | Recursive | Recursive | Recursive |
-
-#### Nonlinear Layers
-
-| Layer | Star exact | Star approx | Zono | Box | Hex/Oct |
-|-------|:----------:|:-----------:|:----:|:---:|:-------:|
-| ReLU (`nn.ReLU`) | 2-way split | Triangle relaxation | Band relaxation | Elementwise | Relaxation |
-| LeakyReLU (`nn.LeakyReLU`) | 2-way split | Modified triangle | Interval over-approx | Elementwise | -- |
-| Sigmoid (`nn.Sigmoid`) | -- (approx only) | Tangent/secant S-curve | Interval over-approx | Monotone | -- |
-| Tanh (`nn.Tanh`) | -- (approx only) | S-curve (shared w/ sigmoid) | Interval over-approx | Monotone | -- |
-| Neural ODE (`n2v.nn.NeuralODE`) | Matrix exponential (linear dynamics) | Linearization per substep | As Star | Bounds of the star | -- |
-| Sign | 2-way split | Parallelogram relaxation | Interval over-approx | Elementwise | -- |
-| KAN (`n2v.nn.KANLinear`) | Split at the knots (order 1, no base branch) | Lines around each edge, optional split at the knots | Chord slope and error generators | Ranges of the edges | -- |
-| MaxPool2D (`nn.MaxPool2d`) | Split + LP candidates | New predicate variables | Bounds over-approx | -- | -- |
+The rules of every layer for every set type are listed in the [layer support reference](reference/layer-support.md). Its tables are generated from the registry of rules (`python docs/regenerate.py tables`), and it says which settings of a layer a run refuses. `n2v.check_support(model)` prints the rules for one network.
 
 ### Verification Methods
 
@@ -202,12 +172,12 @@ Soundness test coverage exists for: Linear, ReLU, LeakyReLU, Sigmoid, Tanh, Conv
 - [ ] **Conv3D** (`nn.Conv3d`) — 3D convolutions for volumetric data.
 - [ ] **GlobalMaxPool** (`nn.AdaptiveMaxPool2d`) — Like MaxPool but over entire spatial dimensions.
 - [ ] **MaxUnpool2D** (`nn.MaxUnpool2d`) — Inverse of MaxPool.
-- [ ] **GroupConv** — Grouped convolutions (used in ResNeXt, MobileNet).
+- [x] **GroupConv** — Grouped convolutions (used in ResNeXt, MobileNet), for ImageStar and ImageZono.
 
 #### Low Priority
 - [ ] **LSTM / GRU / RNN** — Recurrent layers. Would require unrolling or custom handling.
 - [ ] **HardSigmoid / HardSwish** — Piecewise linear approximations to sigmoid/swish.
-- [ ] **Attention / MultiHeadAttention** — Transformer core. Complex; involves softmax + matmul.
+- [ ] **`nn.MultiheadAttention` and `nn.TransformerEncoderLayer` as one module** — Attention written with matrix products and Softmax is supported (`MatMul`, `Softmax`), these two PyTorch modules are not.
 
 ### Missing Set Type Coverage
 
