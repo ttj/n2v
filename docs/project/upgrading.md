@@ -12,7 +12,7 @@ The same calls, run in both versions, showed these differences. The list may not
 
 `n2v.verify` came after the July version, and its defaults changed once:
 
-- Without `methods` it runs the search, `'split'`, `'backward'` and `'approx'`. At first it ran only the search and `'approx'`. The new default decides more questions, and some calls take longer before they end with `UNKNOWN`. `methods=("falsify", "approx")` gives the old order.
+- Without `methods` it runs the search, `'split'`, `'backward'` and `'approx'`. At first it ran only the search and `'approx'`. The new default decides more questions, and some calls take longer before they end with `UNKNOWN`. `methods=("falsify", "approx")` gives the old order. `n2v.verify_samples` changed in the same way.
 - The search uses the attacks `'strong'` (random samples, APGD, then Square) instead of `'random+pgd'`. `n2v.FalsifyConfig(method="random+pgd")` gives the old search.
 
 ## Sets

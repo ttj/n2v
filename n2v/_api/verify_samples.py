@@ -35,7 +35,7 @@ def _unsafe_in_exact_arithmetic(model, spec: Spec, found: Counterexample) -> boo
 
 
 def verify_samples(draws: Sequence[Any], case: Callable[[Any], Tuple[Any, Spec]], *,
-                   methods: Union[Method, Sequence[Method]] = ('falsify', 'approx'),
+                   methods: Union[Method, Sequence[Method]] = ('falsify', 'split', 'backward', 'approx'),
                    beta: float = 1e-3, seed: int = 0,
                    timeout: Optional[float] = None) -> JoinedCertificate:
     """
@@ -54,7 +54,8 @@ def verify_samples(draws: Sequence[Any], case: Callable[[Any], Tuple[Any, Spec]]
         case: Maps a draw to `(model, spec)`, as `verify` takes them. `spec` is
             a Spec, and its input box holds the changes to rule out. The
             model can be the same for every draw or built for each one.
-        methods: The methods of `verify`, in their order.
+        methods: The methods of `verify`, in their order. The default is that
+            of `verify`.
         beta: The probability that the range misses the share is at most this.
         seed: The seed of the search for counterexamples.
         timeout: The seconds for one draw, with `case` and the check of its

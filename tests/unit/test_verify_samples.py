@@ -4,6 +4,7 @@ The network of most tests is y = relu(x0) + relu(x1), so that on inputs above
 0 the output is y = x0 + x1 and every answer is known by hand.
 """
 
+import inspect
 import warnings
 
 import numpy as np
@@ -51,6 +52,18 @@ def test_every_draw_gets_the_verdict_of_its_own_property():
     assert np.all(np.abs(found.x - draws[np.argmax(broken)]) <= RADIUS) and found.y[0] >= 1.5
 
 
+def test_the_default_methods_are_those_of_verify():
+    """On y = relu(x) - relu(x) the reach set of 'approx' alone is too large, and 'split' or 'backward' decides."""
+    default = [inspect.signature(call).parameters['methods'].default for call in (n2v.verify, n2v.verify_samples)]
+    assert default[0] == default[1]
+    same = nn.Sequential(_layer([[1.], [1.]], [0., 0.]), nn.ReLU(), _layer([[1., -1.]], [0.])).eval()
+    result = n2v.verify_samples(np.zeros((3, 1)), lambda x: (same, _around(x, _at_least(0.05))), beta=0.01)
+    assert result.n_proved == 3
+    result = n2v.verify_samples(np.zeros((3, 1)), lambda x: (same, _around(x, _at_least(0.05))), beta=0.01,
+                                methods=('falsify', 'approx'))
+    assert result.n_proved == 0
+
+
 def test_a_draw_without_an_answer_stays_in_the_count():
     """A property that cannot be built, a layer without a rule, and an open proof."""
     class NoRule(nn.Module):
@@ -70,7 +83,7 @@ def test_a_draw_without_an_answer_stays_in_the_count():
 
     draws = np.array([[0.5, 0.5], [1.5, 0.5], [2.5, 0.5], [3.5, 0.5], [3.6, 0.5]])
     with pytest.warns(UserWarning, match="1 of 5 draws ended with an error"):
-        result = n2v.verify_samples(draws, case)
+        result = n2v.verify_samples(draws, case, methods=('falsify', 'approx'))
     assert [d.verdict for d in result.draws] == ['UNKNOWN'] * 3 + ['UNSAT'] * 2
     assert (result.n_samples, result.n_proved, result.n_broken, result.n_open) == (5, 2, 0, 3)
     assert "no such text" in result.draws[0].note and result.draws[0].result is None

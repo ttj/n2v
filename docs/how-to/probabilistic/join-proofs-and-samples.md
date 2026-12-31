@@ -32,11 +32,10 @@ print(result)
 ```
 
 ```text
-With confidence 1 - 0.001, between 15.58% and 49.81% of the population can be broken (67 of 100 draws proved, 29 broken, 4 open)
-  4 open: no method decided. falsify: no counterexample in 1 of 1 regions, approx: 1 of 1 regions not proved
+With confidence 1 - 0.001, between 15.58% and 45.61% of the population can be broken (71 of 100 draws proved, 29 broken, 0 open)
 ```
 
-A draw with a proof cannot be broken, and a draw with a counterexample can. A draw that n2v leaves open could be either, so it widens the range. `result.lower` and `result.upper` are the two ends, and `result.draws` has the verdict, the reason and the `VerifyResult` of every draw.
+A draw with a proof cannot be broken, and a draw with a counterexample can. Here n2v decides every draw. A draw that it leaves open could be either, so it widens the range. With `methods=("falsify", "approx")`, 4 of these draws stay open and the upper end is 49.81%. `result.lower` and `result.upper` are the two ends, and `result.draws` has the verdict, the reason and the `VerifyResult` of every draw.
 
 `timeout` limits the seconds for each draw. A draw whose time is over counts as open, so the two ends stay valid with any limit. A larger limit leaves fewer draws open.
 
