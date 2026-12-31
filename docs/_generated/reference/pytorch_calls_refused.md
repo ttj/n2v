@@ -1,6 +1,6 @@
 | Call | The refusal of the run |
 |---|---|
-| `x[:, :2]` | NotImplementedError: graph node 'getitem' (getitem on 'x') is not supported by reachability: the source is not a multi-output op |
+| `x[:, [2, 0]]` | NotImplementedError: graph node 'getitem' (getitem on 'x') is not supported by reachability: an index is a tuple of whole numbers, slices, '...' and None that do not depend on the input, such as x[:, 0] |
 | `torch.exp(x)` | NotImplementedError: graph node 'exp' (call_function exp) is not supported by reachability; an export of the network to ONNX may give a layer with a rule |
 | `torch.maximum(x, -x)` | NotImplementedError: graph node 'maximum' (call_function maximum) is not supported by reachability; an export of the network to ONNX may give a layer with a rule |
 | `torch.add(x, x, alpha=2)` | NotImplementedError: graph node 'add' (call_function add) is not supported by reachability; an export of the network to ONNX may give a layer with a rule |

@@ -1339,8 +1339,9 @@ def _handle_graphmodule(
                     raise NotImplementedError(
                         f"graph node {node.name!r} (getitem on "
                         f"{getattr(src_node, 'name', src_node)!r}) is not "
-                        f"supported by reachability: the source is not a "
-                        f"multi-output op")
+                        f"supported by reachability: an index is a tuple of "
+                        f"whole numbers, slices, '...' and None that do not "
+                        f"depend on the input, such as x[:, 0]")
             elif (node.target is getattr and len(node.args) >= 2
                     and node.args[1] == 'shape'
                     and isinstance(src_node, fx.Node)
@@ -2362,6 +2363,7 @@ _SPATIAL_PASSTHROUGH = frozenset({
     # (e.g. the common Reshape -> Transpose(to NCHW) -> Conv export); the walk
     # must look past them to find the real spatial consumer.
     'OnnxTranspose', 'OnnxResize', 'OnnxSlice', 'OnnxSliceV9', 'OnnxGather',
+    'SwapAxes', 'Index', 'SplitAxis',
 })
 
 

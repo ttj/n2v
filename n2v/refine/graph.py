@@ -57,11 +57,13 @@ from n2v.nn.function_calls import MemoryWatch
 from n2v.nn.reach import constants_as_layers, is_inference_identity_function
 from n2v.refine.chain import _SAME_ENTRIES, _Values
 from n2v.refine.scalar import Piecewise, Table, usable
+from n2v.utils.call_modules import Index, SplitAxis, SwapAxes
 from n2v.utils.onnx_modules import OnnxSlice
 
 # Each entry of the result is an entry of the first argument.
 _MOVES = _SAME_ENTRIES + (OnnxSlice, ConverterSlice, OnnxSliceV9, OnnxGather, OnnxTranspose, OnnxSplit, OnnxSplit13,
-                          OnnxResize, nn.Upsample, nn.PixelShuffle, nn.PixelUnshuffle, nn.ChannelShuffle)
+                          SwapAxes, Index, SplitAxis, OnnxResize, nn.Upsample, nn.PixelShuffle, nn.PixelUnshuffle,
+                          nn.ChannelShuffle)
 
 # The same for functions, and for methods of a tensor by their names. The values show that such a call only moves
 # entries.

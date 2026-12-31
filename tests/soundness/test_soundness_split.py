@@ -740,7 +740,7 @@ def test_split_module_handed_to_reach_layer_is_refused(kind):
 
 class _TorchSplit(nn.Module):
     """Splits the channels of a (1, 2, 3, 5) tensor and returns the second
-    part, so that the split is the only node without a reach rule."""
+    part, so that the first part is a node that nobody reads."""
 
     def __init__(self, how):
         super().__init__()
@@ -757,19 +757,19 @@ class _TorchSplit(nn.Module):
 @pytest.mark.parametrize("kind,how", [("Star", "torch.split"),
                                       ("ImageZono", "torch.split"),
                                       ("Star", "Tensor.chunk")])
-def test_a_torch_model_that_splits_is_refused(kind, how):
+def test_a_torch_model_that_splits_holds_every_output(kind, how):
     """A torch model that splits a set-valued tensor (``torch.split``, a
-    function node, and ``Tensor.chunk``, a method node) has no reach rule:
-    the walker must raise NotImplementedError, on a flat set and on an image
-    set (the walker refuses before any code that reads the set type).
+    function node, and ``Tensor.chunk``, a method node), on a flat set and on
+    an image set: every output of a member point is in a returned set.
     Catches a split node answered as the identity or handed on whole, whose
-    result holds none of the parts."""
+    result holds none of the parts, and one that hands on the first part."""
     lo, hi = _tensor_box((2, 3, 5), crossing=(0, 7))
     image = kind in ("ImageStar", "ImageZono")
-    with pytest.raises(NotImplementedError):
-        reach_model(_TorchSplit(how), _any_set(kind, lo, hi), "approx",
-                    f"{how} in a torch model on {kind}",
-                    input_shape=None if image else (2, 3, 5))
+    what = f"{how} in a torch model on {kind}"
+    sets = reach_model(_TorchSplit(how), _any_set(kind, lo, hi), "approx",
+                       what, input_shape=None if image else (2, 3, 5))
+    assert_covered(sets, [x[1:] for x in samples(lo, hi)], what,
+                   out_chw=(1, 3, 5) if image else None)
 
 
 @pytest.mark.parametrize("kind", ["ImageStar", "Star"])

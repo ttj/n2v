@@ -22,6 +22,11 @@
 | `x.mean(dim=1, keepdim=True)` | ReduceMean | `reduce_mean_star_exact` |
 | `x.unsqueeze(1)` | Unsqueeze | `unsqueeze_star_exact` |
 | `x.unsqueeze(1).permute(0, 2, 1) @ x.unsqueeze(1)` | MatMul | `matmul_star_approx` |
+| `x.unsqueeze(1).transpose(-2, -1)` | Transpose | `transpose_star_exact` |
+| `x[:, :2]` | Slice | `slice_star_exact` |
+| `x[:, 0]` | Slice | `slice_star_exact` |
+| `x.chunk(2, dim=-1)[0]` | getitem | `graph walk (approx)` |
+| `x.split([1, 3], dim=1)[1]` | getitem | `graph walk (approx)` |
 | `torch.flatten(x, 1)` | Flatten | `flatten_star_exact` |
 | `x.flatten(1)` | Flatten | `flatten_star_exact` |
 | `x.view(x.size(0), -1)` | view | `reshape_star_exact` |

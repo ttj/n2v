@@ -146,7 +146,7 @@ For a transformer, `'backward'` is the stage that matters. The approximate sets 
 
 ### Write a transformer that n2v can read
 
-n2v reads the `forward` of a PyTorch model call by call, and a call without a layer stops every proof. In attention this is usually the swap of the last two axes: `k.transpose(1, 2)` has no layer, and `k.permute(0, 2, 1)`, the same swap as a fixed order of all axes, has one. The model below is a transformer layer for two tokens of four numbers. The specification says that the class stays the same when every number changes by at most 0.01:
+n2v reads the `forward` of a PyTorch model call by call, and a call without a layer stops every proof. The calls that attention is usually written with have one: matrix products, `softmax`, `view`, `transpose`, `chunk` and an index such as `x[:, 0]`. `n2v.check_support` names every call of your model that has none, and the [layer support page](../../reference/layer-support.md) lists the calls. The model below is a transformer layer for two tokens of four numbers. The specification says that the class stays the same when every number changes by at most 0.01:
 
 ```python
 class Encoder(nn.Module):
@@ -158,7 +158,7 @@ class Encoder(nn.Module):
         self.head = nn.Linear(8, 2)
 
     def forward(self, x):
-        scores = self.q(x) @ self.k(x).permute(0, 2, 1) / 2
+        scores = self.q(x) @ self.k(x).transpose(1, 2) / 2
         h = self.norm1(x + self.out(torch.softmax(scores, dim=-1) @ self.v(x)))
         return self.head(self.norm2(h + self.mlp(h)).flatten(1))
 

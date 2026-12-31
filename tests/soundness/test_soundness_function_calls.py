@@ -153,7 +153,7 @@ REFUSED = {
     "type of the softmax": lambda s, p, q: F.softmax(p, dim=1, dtype=torch.float32),
     "exp": lambda s, p, q: p.exp(),
     "max of two tensors": lambda s, p, q: torch.maximum(p, q),
-    "one entry": lambda s, p, q: p[:, :1],
+    "a list of entries": lambda s, p, q: p[:, [1, 0]],
     "shape as a number": lambda s, p, q: p * p.size(1),
     "F.linear": lambda s, p, q: F.linear(p, torch.outer(s.w, s.w)),
     "floor division": lambda s, p, q: p // 2,

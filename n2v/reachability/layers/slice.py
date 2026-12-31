@@ -22,6 +22,7 @@ from n2v.reachability.layers._layout import image_from_index_tensor, image_index
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
+from n2v.utils.call_modules import Index
 from n2v.utils.onnx_modules import slice_positions
 
 
@@ -43,9 +44,10 @@ def _kept_by_slice(tensor: np.ndarray, starts: np.ndarray, ends: np.ndarray, axe
 def _kept(layer, node: NodeInputs) -> Callable[[np.ndarray], np.ndarray]:
     """The function that returns, of a tensor of positions, the positions the
     Slice keeps."""
-    if isinstance(layer, OnnxSliceV9):
-        # Opset 9 and earlier: the slices are stored in the module, all of
-        # step 1, where torch's indexing is the ONNX rule.
+    if isinstance(layer, (OnnxSliceV9, Index)):
+        # An index of a PyTorch model, and opset 9 and earlier: the slices
+        # are stored in the module, those of opset 9 all of step 1, where
+        # torch's indexing is the ONNX rule.
         def kept(index: np.ndarray) -> np.ndarray:
             with torch.no_grad():
                 return layer(torch.from_numpy(index)).numpy()

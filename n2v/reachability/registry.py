@@ -281,7 +281,7 @@ from n2v.reachability.layers.where import where_box_approx, where_star_approx, w
 from n2v.nn.kan import KANLinear
 from n2v.nn.neural_ode import NeuralODE
 from n2v.sets import Box, GraphStar, Hexatope, ImplicitStar, Octatope, Star, Zono
-from n2v.utils import onnx_modules
+from n2v.utils import call_modules, onnx_modules
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.utils.erf_gelu import ErfGELU
@@ -430,7 +430,7 @@ def layer_word(layer) -> Optional[str]:
         return 'Compare'
     if isinstance(layer, OnnxWhere):
         return 'Where'
-    if isinstance(layer, OnnxTranspose):
+    if isinstance(layer, (OnnxTranspose, call_modules.SwapAxes)):
         return 'Transpose'
     if isinstance(layer, (OnnxSqueezeStaticAxes, OnnxSqueezeDynamicAxes)):
         return 'Squeeze'
@@ -450,11 +450,11 @@ def layer_word(layer) -> Optional[str]:
         return 'Concat'
     if isinstance(layer, (OnnxReshape, TensorReshape)):
         return 'Reshape'
-    if isinstance(layer, (OnnxSlice, onnx_modules.OnnxSlice, OnnxSliceV9)):
+    if isinstance(layer, (OnnxSlice, onnx_modules.OnnxSlice, OnnxSliceV9, call_modules.Index)):
         return 'Slice'
     if isinstance(layer, OnnxGather):
         return 'Gather'
-    if isinstance(layer, (OnnxSplit, OnnxSplit13, onnx_modules.OnnxSplit18)):
+    if isinstance(layer, (OnnxSplit, OnnxSplit13, onnx_modules.OnnxSplit18, call_modules.SplitAxis)):
         return 'Split'
     return None
 

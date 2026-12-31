@@ -24,11 +24,14 @@ from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
+from n2v.utils.call_modules import SwapAxes
 
 
 def _image_perm(layer, rank: int = 4) -> List[int]:
     """The permutation of the layer; the reverse of all axes when it names
     none, as ONNX defines."""
+    if isinstance(layer, SwapAxes):
+        return layer.order(rank)
     perm = layer.perm
     if perm is None:
         perm = list(range(rank))[::-1]
@@ -50,12 +53,14 @@ def _flat_order(layer, node: NodeInputs, s) -> np.ndarray:
         if s.dim == 0:
             return np.arange(0)
         raise UnsupportedError(
-            f"Transpose with perm={layer.perm} of a flat {type(s).__name__} needs the "
+            f"Transpose of a flat {type(s).__name__} by {layer} needs the "
             f"tracked shape of its input: without it, the rank of the tensor and the "
             f"length of its first axis are unknown")
     shape = tuple(int(n) for n in node.shapes[0])
     rank = len(shape)
-    if layer.perm is None:
+    if isinstance(layer, SwapAxes):
+        perm = layer.order(rank)
+    elif layer.perm is None:
         perm = list(range(rank))[::-1]
     else:
         perm = [int(p) for p in layer.perm]

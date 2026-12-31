@@ -642,24 +642,36 @@ class _IndexLastAxis(nn.Module):
         return x[..., 1:3]
 
 
-@pytest.mark.parametrize("kind", _ALL_KINDS)
-def test_tensor_indexing_in_a_torch_model_is_refused(kind):
-    """Indexing a tensor that holds sets (``x[..., 1:3]``) in a torch model
-    has no reach rule; the walker must raise NotImplementedError for every
-    set type (a flat set of a (1, 30) input, an image set of a (1, 2, 3, 5)
-    one). Catches a getitem on a set-valued node answered as the identity
-    (read as picking the one batch element), whose result keeps every entry
-    and so holds none of the indexed outputs."""
+@pytest.mark.parametrize("kind", ["Star", "Zono", "Box", "ImageStar",
+                                  "ImageZono"])
+def test_tensor_indexing_in_a_torch_model_holds_every_output(kind):
+    """``x[..., 1:3]`` of a tensor that holds sets, in a torch model (a flat
+    set of a (1, 30) input, an image set of a (1, 2, 3, 5) one): every output
+    of a member point is in a returned set. Catches a getitem on a set-valued
+    node answered as the identity (read as picking the one batch element),
+    whose result keeps every entry and so holds none of the indexed
+    outputs."""
     lo, hi = _tensor_box((2, 3, 5), crossing=(0, 7))
     image = kind in ("ImageStar", "ImageZono")
-    if image:
-        input_set = image_set(kind, lo, hi)
-    else:
-        input_set = flat_set(kind, lo.reshape(-1), hi.reshape(-1))
+    if not image:
+        lo, hi = lo.reshape(-1), hi.reshape(-1)
+    sets = reach_model(_IndexLastAxis(), _any_set(kind, lo, hi), "approx",
+                       f"x[..., 1:3] on {kind}",
+                       input_shape=(2, 3, 5) if image else (30,))
+    assert_covered(sets, [x[..., 1:3] for x in samples(lo, hi)],
+                   f"x[..., 1:3] on {kind}",
+                   out_chw=(2, 3, 2) if image else None)
+
+
+@pytest.mark.parametrize("kind", ["Hexatope", "Octatope"])
+def test_tensor_indexing_of_a_hexatope_or_octatope_is_refused(kind):
+    """An index has no rule for these two types: the walker must raise
+    NotImplementedError, not return a set."""
+    lo, hi = _tensor_box((2, 3, 5), crossing=(0, 7))
     with pytest.raises(NotImplementedError):
-        reach_model(_IndexLastAxis(), input_set, "approx",
-                    f"x[..., 1:3] on {kind}",
-                    input_shape=(2, 3, 5) if image else (30,))
+        reach_model(_IndexLastAxis(), flat_set(kind, lo.reshape(-1),
+                                               hi.reshape(-1)), "approx",
+                    f"x[..., 1:3] on {kind}", input_shape=(30,))
 
 
 # --------------------------------------------------------------------------- #

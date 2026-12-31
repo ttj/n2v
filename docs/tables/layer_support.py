@@ -311,6 +311,11 @@ ANSWERED_CALLS = (
     ("x.mean(dim=1, keepdim=True)", lambda x: x.mean(dim=1, keepdim=True)),
     ("x.unsqueeze(1)", lambda x: x.unsqueeze(1)),
     ("x.unsqueeze(1).permute(0, 2, 1) @ x.unsqueeze(1)", lambda x: x.unsqueeze(1).permute(0, 2, 1) @ x.unsqueeze(1)),
+    ("x.unsqueeze(1).transpose(-2, -1)", lambda x: x.unsqueeze(1).transpose(-2, -1)),
+    ("x[:, :2]", lambda x: x[:, :2]),
+    ("x[:, 0]", lambda x: x[:, 0]),
+    ("x.chunk(2, dim=-1)[0]", lambda x: x.chunk(2, dim=-1)[0]),
+    ("x.split([1, 3], dim=1)[1]", lambda x: x.split([1, 3], dim=1)[1]),
     ("torch.flatten(x, 1)", lambda x: torch.flatten(x, 1)),
     ("x.flatten(1)", lambda x: x.flatten(1)),
     ("x.view(x.size(0), -1)", lambda x: x.view(x.size(0), -1)),
@@ -326,7 +331,7 @@ ANSWERED_CALLS = (
 
 # Calls that a run refuses, as examples.
 REFUSED_CALLS = (
-    ("x[:, :2]", lambda x: x[:, :2]),
+    ("x[:, [2, 0]]", lambda x: x[:, [2, 0]]),
     ("torch.exp(x)", lambda x: torch.exp(x)),
     ("torch.maximum(x, -x)", lambda x: torch.maximum(x, -x)),
     ("torch.add(x, x, alpha=2)", lambda x: torch.add(x, x, alpha=2)),

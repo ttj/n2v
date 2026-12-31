@@ -46,6 +46,7 @@ from onnx2torch.node_converters.transpose import OnnxTranspose
 from onnx2torch.node_converters.unsqueeze import OnnxUnsqueezeStaticAxes
 
 from n2v.errors import UnsupportedError
+from n2v.utils.call_modules import Index, SplitAxis, SwapAxes
 from n2v.utils.model_preprocessing import model_number_type
 
 
@@ -192,6 +193,44 @@ def _permute(input, *dims) -> Optional[_Layer]:
     return None if order is None else (OnnxTranspose(perm=[d % len(order) for d in order]), [input])
 
 
+def _is_whole(*values) -> bool:
+    return all(isinstance(value, int) and not isinstance(value, bool) for value in values)
+
+
+def _transpose(input, dim0, dim1) -> Optional[_Layer]:
+    return (SwapAxes(dim0, dim1), [input]) if _is_whole(dim0, dim1) else None
+
+
+def _swapaxes(input, axis0, axis1) -> Optional[_Layer]:
+    return _transpose(input, axis0, axis1)
+
+
+def _index(input, index) -> Optional[_Layer]:
+    """``x[:, 0]`` and every other index that is a tuple of whole numbers, slices, ``...`` and ``None``. Only a tensor
+    takes a tuple. ``x[0]`` may also read an item of a shape or an output of a split, so it stays a call."""
+    def known(item) -> bool:
+        if isinstance(item, slice):
+            return all(part is None or _is_whole(part) for part in (item.start, item.stop, item.step))
+        return item is None or item is Ellipsis or _is_whole(item)
+
+    return (Index(index), [input]) if isinstance(index, tuple) and all(map(known, index)) else None
+
+
+def _split(tensor, split_size_or_sections, dim=0) -> Optional[_Layer]:
+    return _method_split(tensor, split_size_or_sections, dim)
+
+
+def _method_split(input, split_size, dim=0) -> Optional[_Layer]:
+    sizes = tuple(split_size) if isinstance(split_size, (list, tuple)) else split_size
+    if not _is_whole(dim, *(sizes if isinstance(sizes, tuple) else (sizes,))):
+        return None
+    return SplitAxis(dim, sizes=sizes), [input]
+
+
+def _chunk(input, chunks, dim=0) -> Optional[_Layer]:
+    return (SplitAxis(dim, chunks=chunks), [input]) if _is_whole(chunks, dim) else None
+
+
 def _unsqueeze(input, dim) -> Optional[_Layer]:
     return (OnnxUnsqueezeStaticAxes(axes=[dim]), [input]) if isinstance(dim, int) else None
 
@@ -261,6 +300,9 @@ _LAYERS: Dict[object, Callable[..., Optional[_Layer]]] = {
     torch.sign: _function('Sign'), 'sign': _function('Sign'),
     torch.mean: _mean, 'mean': _mean, torch.sum: _sum, 'sum': _sum,
     torch.permute: _permute, 'permute': _permute,
+    torch.transpose: _transpose, 'transpose': _transpose, torch.swapaxes: _swapaxes, 'swapaxes': _swapaxes,
+    torch.swapdims: _transpose, 'swapdims': _transpose,
+    operator.getitem: _index, torch.split: _split, 'split': _method_split, torch.chunk: _chunk, 'chunk': _chunk,
     torch.unsqueeze: _unsqueeze, 'unsqueeze': _unsqueeze, torch.squeeze: _squeeze, 'squeeze': _squeeze,
     F.max_pool2d: _max_pool, F.avg_pool2d: _avg_pool, F.adaptive_avg_pool2d: _global_pool,
 }

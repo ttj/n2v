@@ -29,6 +29,7 @@ from n2v.reachability.layers._layout import (
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
+from n2v.utils.call_modules import SplitAxis
 from n2v.utils.onnx_modules import OnnxSplit18
 
 
@@ -37,7 +38,7 @@ def _split(layer, sets: List, node: NodeInputs) -> List[Optional[List]]:
     if isinstance(layer, OnnxSplit13):
         sizes = node.constants.get('split')
         sizes = None if sizes is None else [int(v) for v in np.atleast_1d(sizes)]
-    elif isinstance(layer, OnnxSplit18):
+    elif isinstance(layer, (OnnxSplit18, SplitAxis)):
         sizes = None                    # follow from the length of the axis, below
     else:
         sizes = None if layer.split is None else list(layer.split)
@@ -58,7 +59,7 @@ def _split(layer, sets: List, node: NodeInputs) -> List[Optional[List]]:
                 "cannot be read; give input_shape")
         shape = tuple(int(v) for v in node.shapes[0])
         axis = layer.axis % len(shape)
-    if isinstance(layer, OnnxSplit18):
+    if isinstance(layer, (OnnxSplit18, SplitAxis)):
         sizes = layer.chunk_sizes(shape[axis])
     elif sizes is None:
         num_splits = layer.num_splits
