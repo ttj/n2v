@@ -721,6 +721,9 @@ class RobustnessResult:
     where:
         epsilon_total = 1 - (1 - epsilon_1)(1 - epsilon_2)
         delta_total = delta_1 * delta_2
+    It needs the learned distribution of the outputs to equal the true one
+    inside the set, because epsilon_2 is measured on the learned one (see
+    epsilon_total in VerificationResult).
 
     The outcome field classifies the result as:
         'verified' = no flow-set violation, joint probabilistic certificate holds

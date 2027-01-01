@@ -269,6 +269,7 @@ THREE_AXES = {
     "the first token": lambda x: x[:, 0:1],
     "split into sizes": lambda x: x.split([1, 1], 1)[0],
     "chunk": lambda x: x.chunk(2, 1)[1],
+    "concatenation": lambda x: torch.cat([x, 2 * x], 2),
 }
 
 
@@ -290,13 +291,14 @@ def test_an_image_set_does_not_stand_for_a_tensor_of_three_axes(kind, name):
     np.testing.assert_allclose(np.ravel(flat.bounds()[0]), y, atol=1e-9)
 
 
-@pytest.mark.parametrize("operator", ["Slice", "Split", "Transpose"])
+@pytest.mark.parametrize("operator", ["Concat", "Slice", "Split", "Transpose"])
 @pytest.mark.parametrize("kind", [ImageStar, ImageZono])
 def test_an_image_set_does_not_stand_for_an_onnx_tensor_of_three_axes(kind, operator, tmp_path):
     import onnx
     from onnx import TensorProto, helper, numpy_helper
     ints = lambda n, *v: numpy_helper.from_array(np.array(v, np.int64), n)  # noqa: E731
     node, given, out = {
+        "Concat": (dict(inputs=["x", "x"], outputs=["y"], axis=2), [], (1, 2, 6)),
         "Slice": (dict(inputs=["x", "a", "b", "c"], outputs=["y"]), [ints("a", 1), ints("b", 3), ints("c", 2)],
                   (1, 2, 2)),
         "Split": (dict(inputs=["x", "s"], outputs=["y", "z"], axis=1), [ints("s", 1, 1)], (1, 1, 3)),

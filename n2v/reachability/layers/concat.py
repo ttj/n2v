@@ -25,7 +25,7 @@ import numpy as np
 
 from n2v.errors import UnsupportedError
 from n2v.reachability.layers._join import join_star_systems, same_predicate_system
-from n2v.reachability.layers._layout import image_tensor_axis, select_entries
+from n2v.reachability.layers._layout import check_image_shape, image_tensor_axis, select_entries
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, ImplicitStar, Star, Zono
 from n2v.sets.image_star import ImageStar
@@ -153,6 +153,8 @@ def _concat(layer, sets: List, node: NodeInputs, exact: bool) -> List:
 
     if isinstance(sets[0], (ImageStar, ImageZono)):
         # The tensor of an image set is (1, C, H, W); the set stores (H, W, C).
+        for s in sets:
+            check_image_shape(s, node)
         stored_axis = {1: 2, 2: 0, 3: 1}[image_tensor_axis(layer.axis, "Concat")]
         return [concat_pieces([pieces[k] for pieces in lists], stored_axis, exact)
                 for k in range(len(sets))]

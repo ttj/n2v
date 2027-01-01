@@ -286,7 +286,7 @@ class ClopperPearsonConfig:
             again with new seeds until a certificate appears weakens it: for up to
             ``R`` attempts, use ``beta / R``.
         check_oracle: Evaluate a few draws again one at a time and raise if a
-            decision changes. The counts are binomial only when each outcome
+            decision changes, or an output by more than rounding. The counts are binomial only when each outcome
             depends on its own draw alone. Default ``True``.
         dtype: Number type of the draws for a model that is a function, ``'float32'``
             or ``'float64'``. ``None`` (the default) means float32. A PyTorch module
@@ -432,13 +432,17 @@ def _count(model_fn, violates, x, config):
 
     The bounds need draws whose outcomes are independent. A model that mixes the entries of a batch,
     such as one with batch normalization in training mode, breaks this. The first draws are
-    therefore evaluated again one by one, and a different flag is an error.
+    therefore evaluated again one by one. A different flag is an error, and so is an output that changes
+    by more than rounding: for a rare violation the flags of a few draws are equal anyway.
     """
-    g = _as_flags(violates, _batched_inference(model_fn, x, config.batch_size))
+    y = _batched_inference(model_fn, x, config.batch_size)
+    g = _as_flags(violates, y)
     if config.check_oracle:
-        head = x[:_ORACLE_CHECK_DRAWS]
-        again = _as_flags(violates, _batched_inference(model_fn, head, 1))
-        if np.any(again != g[:head.shape[0]]):
+        head = y[:_ORACLE_CHECK_DRAWS]
+        alone = _batched_inference(model_fn, x[:_ORACLE_CHECK_DRAWS], 1)
+        size = np.abs(head[np.isfinite(head)]).max(initial=0.0)
+        if (np.any(_as_flags(violates, alone) != g[:len(head)])
+                or not np.allclose(alone, head, rtol=1e-3, atol=1e-5 + 1e-3 * size, equal_nan=True)):
             raise RuntimeError(_BATCH_DEPENDENT)
     return g
 

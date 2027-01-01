@@ -288,6 +288,20 @@ class TestVerify:
         clopper_pearson_verify(leaky, UNIT, HalfSpace([[1., 0.]], [0.]), seed=0,
                                check_oracle=False)
 
+    @pytest.mark.parametrize("seed", range(5))
+    def test_a_rare_violation_does_not_hide_a_batch_dependent_oracle(self, seed):
+        """Alone x0 + x1 exceeds 0.95 * 2 for a small share of the box, in a batch x0 + mean(x1) never does."""
+        def mixing(x):
+            return x[:, :1] + x[:, 1:].mean(axis=0, keepdims=True)
+        with pytest.raises(RuntimeError, match="function of the draw"):
+            clopper_pearson_verify(mixing, UNIT, HalfSpace([[-1.]], [-1.9]), seed=seed)
+
+    def test_outputs_that_are_no_numbers_pass_the_batch_check(self):
+        """NaN and infinity are the same alone and in a batch."""
+        def undefined(x):
+            return np.where(x[:, :1] > .5, np.nan, np.where(x[:, :1] < .2, np.inf, x[:, :1]))
+        clopper_pearson_verify(undefined, UNIT, HalfSpace([[1.]], [.1]), seed=0)
+
     def test_config_and_kwargs_are_exclusive(self):
         with pytest.raises(TypeError):
             clopper_pearson_verify(_linear, UNIT, HalfSpace([[1., 0.]], [0.]),

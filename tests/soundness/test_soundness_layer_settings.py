@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import n2v
+from n2v.errors import UnsupportedError
 from n2v.nn.layer_ops.dispatcher import reach_layer
 from n2v.nn.reach import trace_model
 from n2v.reachability.rule import NodeInputs
@@ -110,3 +111,35 @@ def test_the_bounds_before_a_layer_use_the_setting_too(prepass, trace):
     found = compute_intermediate_bounds(model, Star.from_bounds(point, point), prepass, input_shape=(1,))
     low, high = (float(np.reshape(end, -1)[0]) for end in list(found.values())[-1])
     assert low <= y <= high and high - low < 1e-12
+
+
+@pytest.mark.parametrize("method", ["approx", "exact", "split"])
+def test_no_proof_with_a_slope_that_16_bits_round(method):
+    """Next to numbers of 16 bits PyTorch takes the slope 0.1 in 32 bits on the processor and may take it in 16 bits on
+    a graphics card. The two differ by 2e-4 of the slope, so no set is built with one of them."""
+    net = _Net(nn.LeakyReLU(0.1)).half()
+    y = net(torch.tensor([[-5.0]]).half()).item()
+    for g in (np.nextafter(y, 1), y + 1e-4 * abs(y)):
+        spec = n2v.Spec.from_box([-5.0], [-5.0], n2v.HalfSpace(np.array([[1.0]]), np.array([[g]])))      # y is in it
+        assert n2v.verify(net, spec, methods=method).verdict != "UNSAT"
+        assert n2v.verify(net, spec).verdict != "UNSAT"
+    far = n2v.Spec.from_box([-5.0], [-5.0], n2v.HalfSpace(np.array([[1.0]]), np.array([[-10.0]])))
+    refused = n2v.verify(net, far, methods=method)
+    assert refused.verdict == "UNKNOWN" and "slope 0.1" in refused.reason
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("kind", [Star, Zono, Box])
+def test_the_slope_in_16_bits(kind, dtype):
+    """A slope that the type holds is used, another one is refused, in a chain and in a graph."""
+    ends = np.array([[-5.0]]), np.array([[5.0]])
+    for slope in (0.125, 0.1):
+        graph = _Net(nn.LeakyReLU(slope)).to(dtype)
+        for net in (graph, nn.Sequential(graph.first, graph.layer, graph.last)):
+            reached = n2v.NeuralNetwork(net, input_size=(1,))
+            if slope == 0.1:
+                with pytest.raises(UnsupportedError, match="slope 0.1 of a LeakyReLU"):
+                    reached.reach(kind.from_bounds(*ends), "approx")
+            else:
+                low, high = reached.reach(kind.from_bounds(*ends), "approx")[0].bounds()
+                assert -5.1 < np.ravel(low)[0] <= -0.625 and np.ravel(high)[0] >= 5

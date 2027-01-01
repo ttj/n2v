@@ -204,8 +204,8 @@ class ProbVerifyConfig:
 
         t: ODE end-time. Defaults to the calibrated score's time and
             must agree with it when specified.
-        n_ode_steps: ODE step count for rk4 and euler. AMLS counts grid
-            points, as does dopri5 (at least two points). Default ``30``.
+        n_ode_steps: ODE step count for rk4 and euler, and the number of
+            grid points (at least two) for dopri5. Default ``30``.
         ode_method: ODE solver. Default ``'rk4'``.
         ode_atol, ode_rtol: ODE tolerances. Defaults ``1e-5``.
 
