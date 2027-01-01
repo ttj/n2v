@@ -3,6 +3,7 @@
 import os
 import signal
 import threading
+import time
 from typing import Any, Mapping, Optional, Tuple
 
 import numpy as np
@@ -48,7 +49,7 @@ def _limit_memory(gib: float) -> None:
 
 
 def serve(work, question, options, workers: int, memory: Optional[float], answers, lifeline) -> None:
-    """The body of the process: send what `work` returns, or an error as an answer."""
+    """The body of the process: send what `work` returns, or an error as an answer, with the time of its end."""
     os.setsid()                   # a process group of its own, which the command stops as a whole
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, signal.SIG_DFL)
@@ -71,4 +72,4 @@ def serve(work, question, options, workers: int, memory: Optional[float], answer
         if full and memory is not None:
             text = f"over the limit of {memory:g} GiB. {text}"
         answer = ("memory" if full else "error", "", text, None)
-    answers.send(answer)
+    answers.send((time.monotonic(), answer))      # one clock for all processes of the system

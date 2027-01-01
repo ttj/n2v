@@ -240,6 +240,11 @@ def _file_name(question: Question, repeat: int) -> str:
     return f"{readable}-{digest}-{repeat}.npz"
 
 
+def _written(limit: Optional[float]) -> str:
+    """A time limit as the table holds it."""
+    return "" if limit is None else f"{limit:g}"
+
+
 class _Table:
     """The CSV of results, with the settings of the run next to it. One process writes it, row by row."""
 
@@ -247,7 +252,8 @@ class _Table:
         self.path = Path(path)
         self.settings_path = settings_path(path)
         self.folder = self.path.with_name(self.path.stem + ".counterexamples")
-        self.done: Dict[Tuple[str, str, str], str] = {}         # the question and its run: the checksum of its files
+        # The question and its run: the time limit of the row and the checksum of its files.
+        self.done: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
         self.verdicts = collections.Counter()
         if self.path.exists():
             self._read()
@@ -262,7 +268,7 @@ class _Table:
     def _read(self) -> None:
         rows, whole, size = _rows(self.path)
         for row in rows:
-            self.done[row["onnx"], row["vnnlib"], row["repeat"]] = row["files"]
+            self.done[row["onnx"], row["vnnlib"], row["repeat"]] = row["timeout"], row["files"]
             self.verdicts[row["verdict"]] += 1
         if whole < size:
             os.truncate(self.path, whole)
@@ -276,18 +282,25 @@ class _Table:
             raise UsageError(f"{self.path} was written with other settings: {name} was {old!r} and is {new!r}. "
                              "Choose another file with --out")
 
-    def missing(self, questions: Sequence[Question], files: Sequence[str], repeat: int) -> List[Tuple[Question, int]]:
-        """The questions and runs without a row. A row answers for the files that its question had then."""
+    def missing(self, questions: Sequence[Question], limits: Sequence[Optional[float]], files: Sequence[str],
+                repeat: int) -> List[Tuple[Question, int]]:
+        """The questions and runs without a row. A row answers for the time limit and the files that its question had
+        then."""
         todo = []
         for k in range(repeat):
-            for question, mark in zip(questions, files):
-                before = self.done.get((question.onnx, question.vnnlib, str(k)))
+            for question, limit, mark in zip(questions, map(_written, limits), files):
+                before, read = self.done.get((question.onnx, question.vnnlib, str(k)), (None, None))
                 if before is None:
                     todo.append((question, k))
-                elif before != mark:
-                    raise UsageError(f"{self.path} has an answer for {question.onnx} {question.vnnlib}, but the "
-                                     "network or the property held something else then. Choose another file with "
-                                     "--out, or delete the row")
+                    continue
+                if before != limit:
+                    other = f"with a limit of {before or 'none'} and now {limit or 'none'}"
+                elif read != mark:
+                    other = "but the network or the property held something else then"
+                else:
+                    continue
+                raise UsageError(f"{self.path} has an answer for {question.onnx} {question.vnnlib}, {other}. Choose "
+                                 "another file with --out, or delete the row")
         return todo
 
     def add(self, question: Question, limit: Optional[float], repeat: int, answer, seconds: float,
@@ -301,9 +314,9 @@ class _Table:
             np.savez(file, x=found[0], y=found[1])
             name = f"{self.folder.name}/{file.name}"
         with open(self.path, "a", newline="", encoding="utf-8") as table:
-            csv.writer(table).writerow([question.onnx, question.vnnlib, "" if limit is None else f"{limit:g}", repeat,
+            csv.writer(table).writerow([question.onnx, question.vnnlib, _written(limit), repeat,
                                         verdict, f"{seconds:.2f}", method, " ".join(note.split()), name, files])
-        self.done[question.onnx, question.vnnlib, str(repeat)] = files
+        self.done[question.onnx, question.vnnlib, str(repeat)] = _written(limit), files
         self.verdicts[verdict] += 1
 
 
@@ -361,27 +374,32 @@ class _Running:
         lifeline, self.lifeline = context.Pipe(duplex=False)
         self.process = context.Process(target=serve, args=(ask, question, options, workers, memory, answers, lifeline))
         self.answered = False
+        self.finished: Optional[float] = None
         self.process.start()
         self.began = time.monotonic()
         answers.close()
         lifeline.close()
 
     def seconds(self) -> float:
-        return time.monotonic() - self.began
+        """The time until the answer was there, or until now."""
+        return (self.finished or time.monotonic()) - self.began
 
     def result(self, grace: float, memory: Optional[float]):
         """The answer as (verdict, method, note, counterexample), or None while the question runs."""
-        late = self.limit is not None and self.seconds() > self.limit
+        ended = self.process.exitcode is not None       # asked first: an answer may come before the end
         if self.answers.poll():
             try:
-                answer = self.answers.recv()
+                self.finished, answer = self.answers.recv()
             except (EOFError, OSError):
                 self.process.join(5)
                 return "error", "", _ending(self.process.exitcode), None
             self.answered = True
-            if late and answer[0] != "timed-out":
+            if self.limit is not None and self.seconds() > self.limit and answer[0] != "timed-out":
                 return "timed-out", "", f"{answer[0]} after the limit of {self.limit:g} s", None
             return answer
+        if ended:                                       # a process that it started can hold the pipe open
+            return "error", "", _ending(self.process.exitcode), None
+        late = self.limit is not None and self.seconds() > self.limit
         if late and self.seconds() > self.limit + grace:
             return "timed-out", "", f"stopped {grace:g} s after the limit of {self.limit:g} s", None
         if memory is not None and _resident(self.process.pid) > memory * 2 ** 30:
@@ -495,7 +513,7 @@ def _run(questions: Sequence[Question], out: str, options: Mapping[str, Any], jo
                 "jobs": jobs, "machine": _machine()}
     files = _checksums(questions)
     table = _Table(out, settings)
-    todo = table.missing(questions, files, repeat)
+    todo = table.missing(questions, [options.get("timeout", q.timeout) for q in questions], files, repeat)
     mark_of = {(q.onnx, q.vnnlib): mark for q, mark in zip(questions, files)}
     total, before = len(questions) * repeat, len(table.done)
     if before:
