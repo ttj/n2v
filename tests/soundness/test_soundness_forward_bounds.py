@@ -353,6 +353,9 @@ def test_cases_need_one_row_each(tmp_path):
     G, g = torch.stack([row, row]), [best - 0.3, best + 0.1]
     assert search.prove(lb, ub, G, g, cases=[0, 0])                 # one row of the case holds
     assert not search.prove(lb, ub, G, g, cases=[0, 1], parts=30)
+    for wrong in ([2 ** 63 - 1, 2 ** 63], [0, float("nan")]):       # as floats two cases became one, or one was lost
+        with pytest.raises(ValueError, match="integers"):
+            search.prove(lb, ub, G, g, cases=wrong, parts=30)
 
 
 def test_a_center_that_is_a_counterexample_ends_the_search(tmp_path):

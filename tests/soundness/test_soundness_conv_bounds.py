@@ -867,6 +867,16 @@ def test_rows_of_one_case_count_together(tmp_path):
             cb.Search(net).prove(lb, ub, G, g, cases=wrong)
 
 
+@pytest.mark.parametrize("cases", [[2 ** 63 - 1, 2 ** 63], [2. ** 53, 2. ** 53 + 1], [0, float("nan")]])
+def test_the_numbers_of_the_cases_are_integers(cases):
+    """Two cases, and the one point reaches the second. As floats their numbers are equal, or not even equal to
+    themselves, so that two cases became one or a case was lost."""
+    how = dict(lb=[0.], ub=[0.], G=[[1.], [1.]], g=[-1., 1.])
+    assert not cb.Search(cb.ConvNet([], [(1,)])).prove(**how, cases=[0, 1])
+    with pytest.raises(ValueError, match="integers"):
+        cb.Search(cb.ConvNet([], [(1,)])).prove(**how, cases=cases)
+
+
 @pytest.mark.parametrize("again", AGAIN)
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_a_case_that_is_reached_is_never_proved(tmp_path, seed, again):

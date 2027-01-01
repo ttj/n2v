@@ -716,7 +716,7 @@ class Search(Parts):
               **how) -> bool:
         """True only when 64-bit bounds with their rounding terms prove G y > g for the rows of G. False means nothing.
 
-        Every row has to hold. With ``cases``, a number for each row, one row of each case has to hold: the rows of
+        Every row has to hold. With ``cases``, an integer for each row, one row of each case has to hold: the rows of
         a case with G y <= g are then an unsafe set that the outputs do not reach. ``seconds`` limits the search,
         ``fit`` is the number of ascent steps for the bounds of the layers, ``rounds`` the most calls of ``assume``
         before the splits, ``again`` holds its numbers after each split, or None, and ``wave`` and ``how`` go to
@@ -727,10 +727,7 @@ class Search(Parts):
         real = dict(dtype=torch.float64, device=net.device)
         G, g = (torch.tensor(np.asarray(a, dtype=np.float64), **real) for a in (G, g))
         G, g = G.reshape(-1, *net.shapes[-1]), g.reshape(-1)
-        cases = np.arange(len(g)) if cases is None else np.asarray(cases)
-        members = [np.flatnonzero(cases == k) for k in np.unique(cases)]
-        if len(G) != len(g) or len(cases) != len(g) or not len(g):
-            raise ValueError("the rows, their thresholds and their cases do not match")
+        members = case_rows(cases, len(G), len(g))
         self.member = torch.zeros(len(members), len(g), **real)     # which rows count together
         for k, rows in enumerate(members):
             self.member[k, torch.as_tensor(rows, device=net.device)] = 1
@@ -910,6 +907,19 @@ class Search(Parts):
         lo[z], up[z] = torch.fmax(lo[z], low), torch.fmin(up[z], -high)                     # a NaN changes nothing
         left = _open(lo[z], up[z])
         return rows.each(lambda y: y[left]), z[left]
+
+
+def case_rows(cases, rows, thresholds) -> List[np.ndarray]:
+    """The rows of each case. ``cases`` has an integer for each row, and None means that each row is its own case.
+
+    Only integers: as floats two large numbers can be equal, and nan is not equal to itself, so a case could be lost.
+    """
+    cases = np.arange(thresholds) if cases is None else np.asarray(cases)
+    if rows != thresholds or len(cases) != thresholds or not thresholds:
+        raise ValueError("the rows, their thresholds and their cases do not match")
+    if cases.dtype.kind not in "iu":
+        raise ValueError(f"the numbers of the cases are {cases.dtype}, not integers")
+    return [np.flatnonzero(cases == k) for k in np.unique(cases)]
 
 
 def property_rows(prop, most=1000):

@@ -25,7 +25,7 @@ from typing import Callable, List, Tuple
 import numpy as np
 import torch
 
-from n2v.nn.conv_bounds import ConvNet, Op
+from n2v.nn.conv_bounds import ConvNet, Op, case_rows
 from n2v.utils.ns_certificate import require_gradual_underflow
 
 _U = torch.finfo(torch.float64).eps / 2
@@ -302,7 +302,7 @@ class ForwardSearch:
     def prove(self, lb, ub, G, g, cases=None, seconds=math.inf, parts=10 ** 6) -> bool:
         """True only when bounds with their rounding prove G y > g for the rows of G. False means nothing.
 
-        Every row has to hold. With ``cases``, a number for each row, one row of each case has to hold, as in
+        Every row has to hold. With ``cases``, an integer for each row, one row of each case has to hold, as in
         ``conv_bounds.Search.prove``. ``seconds`` and ``parts`` limit the search.
         """
         require_gradual_underflow()
@@ -311,10 +311,7 @@ class ForwardSearch:
         real = dict(dtype=torch.float64, device=net.device)
         G, g = (torch.tensor(np.asarray(z, dtype=np.float64), **real) for z in (G, g))
         G, g = G.reshape(-1, *net.shapes[-1]), g.reshape(-1)
-        cases = np.arange(len(g)) if cases is None else np.asarray(cases)
-        if len(G) != len(g) or len(cases) != len(g) or not len(g):
-            raise ValueError("the rows, their thresholds and their cases do not match")
-        members = [torch.as_tensor(np.flatnonzero(cases == k), device=net.device) for k in np.unique(cases)]
+        members = [torch.as_tensor(rows, device=net.device) for rows in case_rows(cases, len(G), len(g))]
         lb, ub = (np.array(z, dtype=np.float64).reshape(-1) for z in (lb, ub))
         if not (np.isfinite(lb).all() and np.isfinite(ub).all() and (lb <= ub).all()):
             return False
