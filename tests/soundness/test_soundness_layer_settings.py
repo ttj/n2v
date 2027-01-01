@@ -12,7 +12,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import n2v
-from n2v.errors import UnsupportedError
 from n2v.nn.layer_ops.dispatcher import reach_layer
 from n2v.nn.reach import trace_model
 from n2v.reachability.rule import NodeInputs
@@ -114,32 +113,30 @@ def test_the_bounds_before_a_layer_use_the_setting_too(prepass, trace):
 
 
 @pytest.mark.parametrize("method", ["approx", "exact", "split"])
-def test_no_proof_with_a_slope_that_16_bits_round(method):
-    """Next to numbers of 16 bits PyTorch takes the slope 0.1 in 32 bits on the processor and may take it in 16 bits on
-    a graphics card. The two differ by 2e-4 of the slope, so no set is built with one of them."""
+def test_no_proof_with_a_slope_of_16_bits(method):
+    """PyTorch multiplies numbers of 16 bits with the slope 0.1 in 32 bits. In 16 bits it is 2e-4 of its size away."""
     net = _Net(nn.LeakyReLU(0.1)).half()
     y = net(torch.tensor([[-5.0]]).half()).item()
     for g in (np.nextafter(y, 1), y + 1e-4 * abs(y)):
         spec = n2v.Spec.from_box([-5.0], [-5.0], n2v.HalfSpace(np.array([[1.0]]), np.array([[g]])))      # y is in it
         assert n2v.verify(net, spec, methods=method).verdict != "UNSAT"
         assert n2v.verify(net, spec).verdict != "UNSAT"
-    far = n2v.Spec.from_box([-5.0], [-5.0], n2v.HalfSpace(np.array([[1.0]]), np.array([[-10.0]])))
-    refused = n2v.verify(net, far, methods=method)
-    assert refused.verdict == "UNKNOWN" and "slope 0.1" in refused.reason
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("kind", [Star, Zono, Box])
-def test_the_slope_in_16_bits(kind, dtype):
-    """A slope that the type holds is used, another one is refused, in a chain and in a graph."""
-    ends = np.array([[-5.0]]), np.array([[5.0]])
-    for slope in (0.125, 0.1):
-        graph = _Net(nn.LeakyReLU(slope)).to(dtype)
+def test_the_settings_in_16_bits(kind, dtype):
+    """The slope in 32 bits, the limits of a clip in 16 bits, in a chain and in a graph, as the network computes."""
+    for layer, x, setting in ((nn.LeakyReLU(0.1), -1.0, -float(np.float32(0.1))),
+                              (nn.Hardtanh(-0.1, 0.7), 1.0, torch.tensor(0.7).to(dtype).item())):
+        graph, point = _Net(layer).to(dtype), np.array([[x]])
+        numbers = torch.arange(1, 1025).to(dtype) * -1
+        if isinstance(layer, nn.LeakyReLU):
+            assert torch.equal(layer(numbers), (numbers.double() * -setting).to(dtype))
+        else:
+            assert graph(torch.tensor(point).to(dtype)).item() == setting
         for net in (graph, nn.Sequential(graph.first, graph.layer, graph.last)):
-            reached = n2v.NeuralNetwork(net, input_size=(1,))
-            if slope == 0.1:
-                with pytest.raises(UnsupportedError, match="slope 0.1 of a LeakyReLU"):
-                    reached.reach(kind.from_bounds(*ends), "approx")
-            else:
-                low, high = reached.reach(kind.from_bounds(*ends), "approx")[0].bounds()
-                assert -5.1 < np.ravel(low)[0] <= -0.625 and np.ravel(high)[0] >= 5
+            reached, = n2v.NeuralNetwork(net, input_size=(1,)).reach(kind.from_bounds(point, point), "approx")
+            low, high = reached.bounds()
+            assert np.ravel(low)[0] <= setting <= np.ravel(high)[0]
+            assert np.ravel(high)[0] - np.ravel(low)[0] < 1e-9

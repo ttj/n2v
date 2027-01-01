@@ -48,7 +48,6 @@ from onnx2torch.node_converters.transpose import OnnxTranspose
 from onnx2torch.node_converters.unsqueeze import OnnxUnsqueezeDynamicAxes, OnnxUnsqueezeStaticAxes
 from onnx2torch.node_converters.where import OnnxWhere
 
-from n2v.errors import UnsupportedError
 from n2v.nn.layer_ops.avgpool2d_reach import avgpool2d_star_exact, avgpool2d_zono_exact
 from n2v.nn.layer_ops.bilinear_matmul_reach import (
     matmul_box_approx,
@@ -330,25 +329,20 @@ _GRAPH_WORDS = (
 def settings_in_type(layer, dtype: Optional[str]):
     """The layer with its slope or its limits as torch uses them on numbers of this type ('float32').
 
-    torch rounds the slope 0.01 of a LeakyReLU to the type of the input. Next to numbers of 16 bits it is taken in 32
-    bits on the processor and can be taken in 16 bits on a graphics card, so only a slope that is the same number in
-    both is used. The layer itself comes back where nothing changes, or where the type is not known.
-
-    Raises:
-        UnsupportedError: A slope that 16 bits would round, in a network of 16 bits.
+    torch rounds the slope 0.01 of a LeakyReLU to the type of the input, but next to numbers of 16 bits it multiplies
+    with the slope in 32 bits, on the processor and on a graphics card. The limits are rounded to 16 bits there. The
+    layer itself comes back where nothing changes, or where the type is not known.
     """
     if dtype is None or not isinstance(layer, (nn.LeakyReLU, OnnxClip, nn.Hardtanh)):
         return layer
+    if isinstance(layer, nn.LeakyReLU) and dtype in ('float16', 'bfloat16'):
+        dtype = 'float32'
 
     def rounded(value):
         return None if value is None else float(torch.as_tensor(value, dtype=torch.float64).to(getattr(torch, dtype)))
     names = ('negative_slope',) if isinstance(layer, nn.LeakyReLU) else ('min_val', 'max_val')
     given = [getattr(layer, name) for name in names]
     used = [rounded(value) for value in given]
-    if isinstance(layer, nn.LeakyReLU) and dtype in ('float16', 'bfloat16') and used != given:
-        raise UnsupportedError(
-            f"the slope {given[0]} of a LeakyReLU meets numbers of the type {dtype}, where the processor and a "
-            f"graphics card can round it in different ways; take a slope that {dtype} holds, or the network in float32")
     if used == given:
         return layer
     return nn.LeakyReLU(*used) if isinstance(layer, nn.LeakyReLU) else OnnxClip(*used)
