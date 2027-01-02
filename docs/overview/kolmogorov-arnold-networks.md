@@ -39,7 +39,7 @@ For a star $\{c + V\alpha : C\alpha \le d\}$ and one cell, each edge becomes $\v
 - **Split and relax** (`method='approx'` with `kan_split=True`). Split at the knots, then add one predicate variable per relaxed edge.
 - **One star** (`method='approx'`). As before, over the whole range of $x_p$.
 
-With `kan_tighten`, the range $\varphi_{q,p}(x_p) \in [\underline\varphi, \overline\varphi]$ is added as two more constraints per edge. Without it, the variables of one output appear only through their sum, so one variable per output is just as tight.
+With `kan_tighten=True`, the range $\varphi_{q,p}(x_p) \in [\underline\varphi, \overline\varphi]$ is added as two more constraints per edge. With `False` it is not, the variables of one output appear only through their sum, and one variable per output is just as tight. The default is `True` for a layer with at most 256 relaxed edges. A larger layer then gets one variable per output and two constraints on the sum of the ranges.
 
 Zonotopes use the chord slope and one new generator per output, boxes the sum of the edge ranges.
 

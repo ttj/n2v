@@ -259,7 +259,16 @@ class TestProbabilisticSetRepr:
                                 m=m, ell=ell, epsilon=0.1, dim=2)
         assert repr(pset) == (
             f"ProbabilisticSet(dim=2, threshold=1.2500, coverage=0.9000, "
-            f"confidence={float(confidence):.4f})")
+            f"confidence={int(confidence * 10**4) / 10**4:.4f})")       # cut off, not rounded
+
+    def test_repr_does_not_round_up_to_certainty(self):
+        """m = 1000, rank 999, epsilon 0.02 is a confidence of 0.99999996, which the box prints as 0.9999 too."""
+        from n2v.probabilistic.flow.scores import BallScore
+        from n2v.probabilistic.flow.sets import ProbabilisticSet
+
+        pset = ProbabilisticSet(BallScore(torch.zeros(2)), threshold=1.0, m=1000, ell=999, epsilon=0.02, dim=2)
+        assert 0.99995 < pset.confidence < 1
+        assert repr(pset).endswith("coverage=0.9800, confidence=0.9999)")
 
 
 # The model y = (4 x0 + 1, 2 x1 - 3) on the box x0 in [-3, 1], x1 in

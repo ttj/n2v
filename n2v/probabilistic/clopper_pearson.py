@@ -31,7 +31,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v.probabilistic._binomial import binomial_limit
+from n2v.probabilistic._binomial import binomial_limit, confidence_of
 from n2v.probabilistic._draws import check_dtype, draw_type, draw_uniform, question
 from n2v.probabilistic.conformal_reach import _batched_inference
 from n2v.sets.box import Box
@@ -182,7 +182,7 @@ class ViolationCertificate:
 
     @property
     def confidence(self) -> float:
-        return 1.0 - self.beta
+        return confidence_of(self.beta)
 
     @property
     def empirical_rate(self) -> float:
@@ -508,7 +508,7 @@ def _verify(model, inputs, spec, config, bound) -> "VerificationResult":
     else:
         verdict = 'UNKNOWN'
     return VerificationResult(
-        verdict, epsilon_total=limit, delta_total=1.0 - config.beta, n_samples_used=config.n_samples,
+        verdict, epsilon_total=limit, delta_total=confidence_of(config.beta), n_samples_used=config.n_samples,
         counterexample_x=witness, counterexample_y=output, total_time_s=time.perf_counter() - started)
 
 

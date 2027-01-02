@@ -8,6 +8,7 @@ The same calls, run in both versions, showed these differences. The list may not
 
 - `Star.sample(100)` and `Box.sample(100)` returned one point per column. They return one point per row now, as the other sets always did.
 - `contains` of a star accepted points up to about 1e-9 outside the set, and `contains` of a hexatope or an octatope points up to 1e-7 outside. No set does that now. `tol=` gives the tolerance.
+- The exact method returned stars without a point behind a max pooling layer. It leaves out the stars that are proven empty now, so a result can have fewer sets and tighter bounds.
 - `contains` answers with an array for points given as rows, also for a single row. For a vector it answers with one `bool`, as before.
 
 `n2v.verify` came after the July version, and its defaults changed once:

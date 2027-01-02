@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Optional, Sequence, Tuple
 
+from n2v.probabilistic._binomial import confidence_of
 from n2v.probabilistic.clopper_pearson import clopper_pearson_lower, clopper_pearson_upper
 from n2v.results import VerifyResult
 
@@ -73,7 +74,7 @@ class JoinedCertificate:
 
     @property
     def confidence(self) -> float:
-        return 1.0 - self.beta
+        return confidence_of(self.beta)
 
     def __str__(self) -> str:
         """The guarantee in one sentence, both ends rounded outward, and a line per reason of an open draw."""

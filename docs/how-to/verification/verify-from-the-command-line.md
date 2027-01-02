@@ -4,7 +4,7 @@ The command `n2v verify` decides a VNN-LIB query over ONNX files. This guide run
 
 ## Run a query
 
-`pip install -e .` puts the command `n2v` on the path. `python -m n2v` is the same command. The paths below are relative to the root of the repository.
+`pip install -e .` puts the command `n2v` on the path. `python -m n2v` is the same command. `n2v verify` reads a query with the official parser of the standard, the package `vnnlib`, which `pip install -e .` installs. Everything else in n2v has its own reader and runs without this package. The paths below are relative to the root of the repository.
 
 ```bash
 n2v verify examples/tutorial/data/acasxu/prop_2_v2.vnnlib \
@@ -95,6 +95,8 @@ OUTC
 ## What the command refuses
 
 **Element types other than `real`.** The sets of n2v hold every output of the network as a function over the real numbers. They do not model the rounding of a float32 run, so n2v cannot answer a query that declares `float32`. To ask about the network over the real numbers, declare the variables of the query as `real`. The ONNX file stays as it is.
+
+**VNN-LIB 1.0.** The query has to be one of version 2.0 or 2.1. [`n2v batch`](verify-a-list-of-questions.md), [`n2v reach`](../reachability/bound-the-outputs-from-the-command-line.md) and [`n2v.verify`](#n2v.verify) in Python read files of version 1.0 as well.
 
 **Queries that n2v has no method for.** The run ends with an error for hidden nodes, several inputs or outputs of one network, more than two networks, a linear constraint over several inputs of one network, a comparison between an input and an output, and a product of two variables in a query over two networks.
 

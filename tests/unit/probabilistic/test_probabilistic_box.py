@@ -488,6 +488,14 @@ class TestGuaranteeFromTheCalibration:
             100 * float(_binomial_confidence(100, 99, 0.05)), abs=0.005)
         assert float(stated_coverage[1]) == pytest.approx(95.0, abs=0.005)
 
+    def test_guarantee_string_says_for_which_inputs_it_holds(self):
+        """The coverage is a share of random inputs. Without this the
+        sentence reads as one about every distribution of the inputs."""
+        pbox = ProbabilisticBox(np.array([0.0]), np.array([1.0]), m=1000, ell=999, epsilon=0.01)
+        assert pbox.get_guarantee_string() == (
+            "With 99.95% confidence, at least 99.00% of outputs are contained in this set, "
+            "for inputs drawn like the samples")
+
     def test_the_display_never_states_more_than_the_box(self):
         """m = 2000, rank 1999, epsilon 0.000001 is a coverage of 0.999999;
         m = 1000, rank 999, epsilon 0.02 is a confidence of 0.99999996. To

@@ -6,7 +6,7 @@ Erf is increasing, convex below 0 and concave above it. The rules are those
 of _curve.py. Its second derivative, -4 / sqrt(pi) x exp(-x^2), has its
 largest size at |x| = 1 / sqrt(2), 0.96788, and falls after that.
 
-Accuracy assumed: scipy's erf is within 16 units of roundoff (2^-49),
+Accuracy assumed: scipy's erf is within 32 units of roundoff (2^-48),
 relative to the exact value. (Measured: 3.)
 """
 

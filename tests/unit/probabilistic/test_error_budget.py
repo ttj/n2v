@@ -1,9 +1,13 @@
 """The confidence holds for the verdict, not for each group alone, and the
 coverage is estimated on outputs that the set has not seen."""
+from fractions import Fraction
+
 import numpy as np
 import pytest
 
 from n2v import Box, HalfSpace, ProbabilisticSet, flow_reach
+from n2v.probabilistic import (certify_verdicts, certify_violations, clopper_pearson_verify, scenario_reach,
+                               scenario_verify)
 from n2v.probabilistic.flow import (FlowScore, amls_bounded_certify_spec,
                                     amls_bounded_certify_spec_union, raw_mc_certify_spec)
 from n2v.utils.verify_specification import ProbVerifyConfig, verify_specification
@@ -66,3 +70,21 @@ def test_the_coverage_is_estimated_on_new_samples(seed):
     seen.clear()
     region.estimate_coverage(network, box, n_test=500, seed=seed)
     np.testing.assert_array_equal(np.concatenate(again), np.concatenate(seen))
+
+
+_UNIT = Box(np.zeros(2), np.ones(2))
+_NEVER = HalfSpace(np.array([[-1.0, 0.0]]), np.array([[-5.0]]))      # y0 >= 5
+
+
+@pytest.mark.parametrize("beta", [1e-4, 1e-9, 1e-17])
+@pytest.mark.parametrize("stated", [
+    lambda beta: scenario_reach(lambda x: x, _UNIT, n_samples=100, beta=beta, seed=0).confidence,
+    lambda beta: scenario_verify(lambda x: x, _UNIT, _NEVER, n_samples=100, beta=beta, seed=0).delta_total,
+    lambda beta: clopper_pearson_verify(lambda x: x, _UNIT, _NEVER, n_samples=100, beta=beta, seed=0).delta_total,
+    lambda beta: certify_violations(0, 100, beta=beta).confidence,
+    lambda beta: certify_verdicts(['UNSAT'] * 100, beta=beta).confidence,
+], ids=["scenario_reach", "scenario_verify", "clopper_pearson_verify", "certify_violations", "certify_verdicts"])
+def test_no_method_states_more_confidence_than_one_minus_beta(stated, beta):
+    """1 - beta in floating point lies above the exact value for about every second beta, and is 1 for 1e-17."""
+    confidence = Fraction(stated(beta))
+    assert 1 - Fraction(beta) - Fraction(1, 2**52) <= confidence <= 1 - Fraction(beta) < 1

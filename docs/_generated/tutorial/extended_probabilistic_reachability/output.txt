@@ -7,7 +7,7 @@ lower bounds: [-1.44330391 -1.5345608 ]
 upper bounds: [2.44098231 1.99393857]
 coverage: 0.99
 confidence: 0.999521
-With 99.95% confidence, at least 99.00% of outputs are contained in this set
+With 99.95% confidence, at least 99.00% of outputs are contained in this set, for inputs drawn like the samples
 
 === the same samples, three values of epsilon ===
 epsilon 0.001  same box: True  coverage 0.999  confidence 0.2642

@@ -35,6 +35,7 @@ import torch.nn as nn
 from scipy.optimize import brentq
 from scipy.special import gammaln
 
+from n2v.probabilistic._binomial import confidence_of
 from n2v.probabilistic.clopper_pearson import (
     _BATCH_DEPENDENT,
     _ORACLE_CHECK_DRAWS,
@@ -258,4 +259,4 @@ def scenario_reach(
         raise ValueError(f"all {n} samples support the box, so there is nothing to certify; "
                          "increase n_samples or use method='clopper_pearson'")
     return ProbabilisticBox._with_statement(Box(lb, ub), scenario_upper(k, n, config.beta),
-                                            1.0 - config.beta, n, n - k)
+                                            confidence_of(config.beta), n, n - k)

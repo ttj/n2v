@@ -36,6 +36,7 @@ from n2v.probabilistic._draws import check_width
 from n2v.probabilistic.flow.scores import FlowScore, NonconformityScore
 from n2v.probabilistic.flow.calibrate import compute_guarantee
 from n2v.sets.halfspace import HalfSpace
+from n2v.sets.probabilistic_box import _cut_off
 
 # Keeps the draws of estimate_coverage apart from those of flow_reach, which
 # uses the seed itself.
@@ -395,6 +396,6 @@ class ProbabilisticSet:
         return (
             f"ProbabilisticSet(dim={self.dim}, "
             f"threshold={self.threshold:.4f}, "
-            f"coverage={self.coverage:.4f}, "
-            f"confidence={self.confidence:.4f})"
+            f"coverage={_cut_off(self.coverage, 4)}, "
+            f"confidence={_cut_off(self.confidence, 4)})"
         )

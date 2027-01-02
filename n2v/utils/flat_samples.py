@@ -26,7 +26,8 @@ def sample_shape(model: nn.Module, input_size: Optional[tuple], size: int) -> Tu
     if input_size is not None:
         shape = tuple(int(d) for d in input_size)
         if int(np.prod(shape)) != size:
-            raise ValueError(f"the input size {shape} of the model has not the {size} entries of the input")
+            raise ValueError(f"the input_size {shape} of the network has {int(np.prod(shape))} entries, and the given "
+                             f"input has {size}")
         return shape
     declared = getattr(model, 'meta', {}).get('onnx_input_shape')
     if declared is None:

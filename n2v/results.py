@@ -164,6 +164,12 @@ class ReachResult(Sequence):
         Bounds of every output entry over all the sets: the lowest lower
         and the highest upper end of the sets' own bounds().
 
+        Every set counts, and any interval bounds a set that has no point,
+        so such a set can widen the result. The exact rules drop a piece
+        that is proven empty. Where a set may still be empty,
+        `[s for s in result if not s.is_empty()]` leaves it out, for the
+        price of one LP per set.
+
         Args:
             lp_solver: The LP solver for the sets that solve an LP; None
                 for the solver of the settings.
@@ -252,9 +258,9 @@ class SupportReport:
     """Which rule the sound reach has for each layer of a network.
 
     Attributes:
-        supported: Every layer has a rule of its method. It does not say
-            that a run ends in time, and a rule can still refuse the sets
-            that reach it.
+        supported: Every layer has a rule of its method, and the method
+            takes the set type. It does not say that a run ends in time,
+            and a rule can still refuse the sets that reach it.
         layers: One `(reference, type, method, rule)` per layer, in the
             order of the graph: n2v's reference of the layer (a key of
             `layer_methods`), its type, the method asked for it, and the
@@ -262,7 +268,8 @@ class SupportReport:
             function or method call that the walk answers itself.
         gaps: One line per layer without a rule, starting with the
             reference of the layer, with the way around it where there is
-            one.
+            one. A last line follows where the method 'exact' does not take
+            the set type.
     """
     supported: bool
     layers: Tuple[Tuple[str, str, str, Optional[str]], ...]
@@ -270,11 +277,11 @@ class SupportReport:
 
     def __str__(self) -> str:
         width = max([len(reference) for reference, _, _, _ in self.layers] + [3])
-        missing = {line.split(':', 1)[0] for line in self.gaps}
+        missing = {line.split(':', 1)[0] for line in self.gaps} & {row[0] for row in self.layers}
         lines = [f"  {reference:<{width}}  {method:<6}  "
                  f"{rule or ('no rule' if reference in missing else 'decided by the walk')}"
                  for reference, _, method, rule in self.layers]
-        count = len(self.gaps)
-        head = ("every layer has a rule" if self.supported
-                else f"{count} layer{'' if count == 1 else 's'} without a rule")
+        count = len(missing)
+        head = (f"{count} layer{'' if count == 1 else 's'} without a rule" if count
+                else "every layer has a rule" + ("" if self.supported else ", but the run is refused"))
         return '\n'.join([head] + lines + list(self.gaps))

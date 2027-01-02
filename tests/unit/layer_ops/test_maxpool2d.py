@@ -11,6 +11,7 @@ from n2v.nn.layer_ops import (
 )
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.errors import ModelError, UnsupportedError
+from n2v.utils.lpsolver import LPFailure
 
 class TestMaxPool2DReach:
     """Tests for MaxPool2D layer reachability."""
@@ -180,8 +181,54 @@ def test_maxpool_kernels_answer_an_image_of_no_channel(kernel):
 
 def test_maxpool_exact_rule_refuses_a_solver_name_that_is_no_solver():
     """API unit test: the exact star rule, called directly, refuses an LP
-    solver name that names no solver with ValueError, as its docstring
-    states, although none of its steps passes the name to an LP."""
+    solver name that names no solver with ValueError, also where no window
+    is split and no LP runs."""
     with pytest.raises(ValueError, match="no-such-solver"):
         maxpool2d_reach.maxpool2d_star_exact(nn.MaxPool2d(2), [_image("ImageStar")], NodeInputs(),
                                              RuleOptions(lp_solver="no-such-solver"))
+
+
+def _window_of_one_variable(*entries):
+    """The image of one 2 by 2 window whose entries are slope * a + offset for one variable a in [-1, 1],
+    given as (slope, offset) row by row."""
+    offsets_and_slopes = [(offset, slope) for slope, offset in entries]
+    return ImageStar(np.array(offsets_and_slopes, dtype=np.float64).reshape(2, 2, 1, 2), np.zeros((0, 1)),
+                     np.zeros((0, 1)), np.array([-1.0]), np.array([1.0]))
+
+
+# a - 0.1, 2 a, -a - 0.1 and -2 a: the interval bounds let each entry be the largest, and only 2 a and -2 a ever are.
+_TWO_OF_FOUR = ((1.0, -0.1), (2.0, 0.0), (-1.0, -0.1), (-2.0, 0.0))
+
+
+def test_maxpool_exact_drops_a_piece_that_is_proven_empty():
+    """Regression (issue 174): the exact rule kept the piece of every entry
+    that the interval bounds let be the largest, so two of these four pieces
+    had no point, and the bounds over the pieces started at -1.1 although the
+    largest entry is never below 0."""
+    pieces = maxpool2d_reach.maxpool2d_star_exact(nn.MaxPool2d(2), [_window_of_one_variable(*_TWO_OF_FOUR)],
+                                                  NodeInputs(), RuleOptions())
+    assert [piece.is_empty() for piece in pieces] == [False, False]
+    assert sorted(float(piece.V[0, 0, 0, 1]) for piece in pieces) == [-2.0, 2.0]
+    assert min(piece.bounds()[0].item() for piece in pieces) >= -1e-6
+
+
+def test_maxpool_exact_keeps_a_piece_where_no_lp_decides(monkeypatch):
+    """A solve that decides nothing is no proof that a piece is empty: every
+    piece stays. Catches a rule that reads a failed LP as an empty piece and
+    loses outputs."""
+    def undecided(self, *, lp_solver=None):
+        raise LPFailure("injected")
+
+    monkeypatch.setattr(Star, "is_empty", undecided)
+    pieces = maxpool2d_reach.maxpool2d_star_exact(nn.MaxPool2d(2), [_window_of_one_variable(*_TWO_OF_FOUR)],
+                                                  NodeInputs(), RuleOptions())
+    assert sorted(float(piece.V[0, 0, 0, 1]) for piece in pieces) == [-2.0, -1.0, 1.0, 2.0]
+
+
+def test_maxpool_exact_keeps_a_piece_of_one_point():
+    """The constant 0 next to a and -a is the largest entry at a = 0 alone.
+    Its piece holds that one point, so it is not empty and stays."""
+    pieces = maxpool2d_reach.maxpool2d_star_exact(
+        nn.MaxPool2d(2), [_window_of_one_variable((1.0, 0.0), (-1.0, 0.0), (0.0, 0.0), (0.0, -5.0))],
+        NodeInputs(), RuleOptions())
+    assert sorted(float(piece.V[0, 0, 0, 1]) for piece in pieces) == [-1.0, 0.0, 1.0]

@@ -18,7 +18,7 @@ Read it from the inside out:
 - The statement asks that this share be at least $\delta_1 = 1 - \varepsilon$, the coverage of the box. In this chapter $\varepsilon$ is the miscoverage level, not a perturbation radius.
 - The box is built from random samples, so the share is itself random. The outer probability is over the draw of these samples. The share reaches the coverage with probability at least $\delta_2$, the confidence.
 
-The method `get_guarantee_string()` of the box returns the statement as a sentence, for example "With 99.95% confidence, at least 99.00% of outputs are contained in this set". The two percentages are the stored numbers cut off after two decimals. A confidence closer to 1 than a float64 number can tell apart is stored as 1 and printed as 100.00%.
+The method `get_guarantee_string()` of the box returns the statement as a sentence, for example "With 99.95% confidence, at least 99.00% of outputs are contained in this set, for inputs drawn like the samples". The two percentages are the stored numbers cut off after two decimals. The confidence is rounded down before it is stored, so one just below 1 is not printed as 100.00%.
 
 ## Conformal inference, step by step
 

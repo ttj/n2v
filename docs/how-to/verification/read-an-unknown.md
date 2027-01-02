@@ -62,7 +62,7 @@ UNSAT: split: every region proved (1) (0.26 s)
   split    UNSAT           0.01 s  every region proved (1)
 ```
 
-Without a `timeout` this stage gives up after 20 seconds. If its outcome is `'timeout'`, a call with a longer `timeout=` gives it more time. [Proofs by splits](../../overview/proofs-by-splits.md) explains how it works.
+Without a `timeout` this stage gives up after 20 seconds, and its note then ends with `in 20 s, the time of this method without a time limit`. If its outcome is `'timeout'`, a call with a longer `timeout=` gives it more time. [Proofs by splits](../../overview/proofs-by-splits.md) explains how it works.
 
 ## Add the exact stage
 

@@ -17,7 +17,7 @@ n2v.errors.UnsupportedError: The exact method has no rule for 1 layer of this ne
 ### The exact method is refused for a set type
 
 ```text
-n2v.errors.UnsupportedError: method='exact' has no rules for a Box; use method='approx'
+n2v.errors.UnsupportedError: method='exact' takes a Star or an ImageStar, not the set type Box; use method='approx'
 ```
 
 **Cause.** A run with the method `'exact'` takes a `Star` or an `ImageStar` as input set. For a `Box`, `Zono`, `ImageZono`, `Hexatope` or `Octatope` the method `'exact'` is refused as a whole, before the first layer. The exact rules that these set types have run under the method `'approx'`.
@@ -125,18 +125,17 @@ UNKNOWN: no method decided. falsify: no counterexample in 1 of 1 regions, approx
 ### A stage is unsupported for a convolutional network
 
 ```text
-UNKNOWN: no method decided. approx: Star reachability not implemented for layer type: Conv2d (0.02 s)
-  approx   unsupported     0.02 s  Star reachability not implemented for layer type: Conv2d
+UNKNOWN: no method decided. approx: Sequential does not run on an input of the shape (1, 16) or (16,), so its trace cannot be compared with it: Expected 3D (unbatched) or 4D (batched) input to conv2d, but got input of size: [1, 16] (0.02 s)
 ```
 
-**Cause.** The PyTorch model was given without the shape of its input, so `n2v.verify` built a flat star from the box of each input region, and a flat star is refused at a convolution.
+**Cause.** The PyTorch model was given without the shape of its input, so `n2v.verify` runs it on a flat vector with one entry per input of the specification, which a convolution does not take. This is the answer of a call without the search, such as `methods="approx"`. With the search the same cause gives the error of the next section.
 
 **Fix.** Give the input shape without the batch axis, as in `n2v.verify(n2v.NeuralNetwork(model, input_size=(1, 28, 28)), spec)`. With it, `n2v.verify` builds an `n2v.ImageStar` for a network that has a convolution or a pooling layer. The extended tutorial [A convolutional network](../getting-started/extended-tutorials/convolutional-network.md) shows such a run.
 
 ### The search fails on a convolutional network
 
 ```text
-RuntimeError: Expected 3D (unbatched) or 4D (batched) input to conv2d, but got input of size: [1, 16]
+ValueError: the property has 16 inputs and the network does not run on them: Expected 3D (unbatched) or 4D (batched) input to conv2d, but got input of size: [1, 16]. A network that reads another shape, such as an image, needs n2v.NeuralNetwork(model, input_size=(channels, height, width))
 ```
 
 **Cause.** The search of `n2v.verify` and `n2v.falsify` feeds the flat box of the specification to a PyTorch model that does not say the shape of its input.

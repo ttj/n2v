@@ -23,7 +23,7 @@ print(n2v.check_support(model, method="exact", set_type=n2v.Star))
 Sigmoid_4: the rule of Sigmoid on a Star is an over-approximation. To accept it there, pass layer_methods={'Sigmoid_4': 'approx'}
 ```
 
-Each row is a layer reference, the method asked for it and the rule of that method. `set_type` takes Star, Zono, Box, Hexatope or Octatope, and also ImageStar or ImageZono, which give the rules of Star or Zono. `layer_methods` takes the same mapping as [`n2v.ReachConfig`](#n2v.ReachConfig).
+Each row is a layer reference, the method asked for it and the rule of that method. `set_type` takes Star, Zono, Box, Hexatope, Octatope or ImplicitStar, and also ImageStar or ImageZono, which give the rules of Star or Zono. `layer_methods` takes the same mapping as [`n2v.ReachConfig`](#n2v.ReachConfig).
 
 ## How to read a cell
 
@@ -43,7 +43,7 @@ How a method picks the rule of a layer:
 
 The method of a run applies to every layer. `layer_methods` sets the method of single layers by layer reference (`ReLU_2`) or by layer type (`ReLU`).
 
-The method `'exact'` for a whole run takes a Star or an ImageStar. With a Zono, a Box, a Hexatope or an Octatope it is refused before the first layer. On those set types the exact rules run under the method `'approx'`: by themselves where the cell is exact alone, and where `layer_methods` sets the layer to `'exact'`.
+The method `'exact'` for a whole run takes a Star or an ImageStar. With any other set type it is refused before the first layer, and the last line of the report says so. On those set types the exact rules run under the method `'approx'`: by themselves where the cell is exact alone, and where `layer_methods` sets the layer to `'exact'`.
 
 ## Columns and forms
 

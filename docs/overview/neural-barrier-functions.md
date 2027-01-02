@@ -8,9 +8,10 @@ Let $\dot x = f(x) + g(x)u$ on a box $X$, let $h$ be a scalar network, and let $
 
 1. $h \ge 0$ on the initial set and $h < 0$ on the unsafe set;
 2. $\dot h(x) + \alpha(h(x)) \ge 0$ for all $x \in X$ with $h(x) \ge -\varepsilon$, or, for `alpha=None`, $\dot h(x) \ge 0$ for all $x$ with $-\varepsilon \le h(x) \le 0$;
-3. $h < 0$ on the faces of $X$.
+3. $h < 0$ on the faces of $X$;
+4. $u_{\min} \le \pi(x) \le u_{\max}$ for all $x \in X$ with $h(x) \ge -\varepsilon$, if there are a controller $\pi$ and limits of the input.
 
-Here $\dot h = \nabla h \cdot (f + g\pi)$ for a controller $\pi$, and $\dot h = \sup_{u \in U} \nabla h \cdot (f + g u)$ without one.
+The conditions on the initial and the unsafe set are checked where these sets are given. Here $\dot h = \nabla h \cdot (f + g\pi)$ for a controller $\pi$, and $\dot h = \sup_{u \in U} \nabla h \cdot (f + g u)$ without one.
 
 ## Why they imply safety
 
@@ -22,7 +23,7 @@ If $h$ has kinks, the solution may run along one, where $\nabla h$ does not exis
 
 ## Bounds
 
-Everything is bounded over boxes, which are split until the condition is decided.
+Everything is bounded over boxes, which are split until the condition is decided. The bounds are padded for floating-point rounding, without directed rounding.
 
 **Value and gradient together.** One forward pass carries an interval for the activations and an interval matrix $[J]$ for their derivatives. After every layer the activations are intersected with the mean-value form $h(c) + [J](x - c)$, whose error shrinks quadratically with the box. For KAN layers the derivative of each edge is bounded like the edge itself, from samples of $\varphi'$ and a bound on $\varphi'''$.
 

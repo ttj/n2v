@@ -17,7 +17,7 @@ import os
 import time
 from dataclasses import replace
 from functools import partial
-from typing import Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -102,8 +102,11 @@ def _wrong_count(backend) -> Optional[ValueError]:
         with torch.no_grad():
             y = net.model(x)
     except (RuntimeError, ValueError) as error:
+        flat = net.input_size is None and x.shape == (1, size)
         return ValueError(f"the property has {_counted(size, 'input')} and the network does not run on "
-                          f"{'it' if size == 1 else 'them'}: {error}")
+                          f"{'it' if size == 1 else 'them'}: {error}" + (
+                              ". A network that reads another shape, such as an image, needs n2v.NeuralNetwork(model, "
+                              "input_size=(channels, height, width))" if flat else ""))
     if isinstance(backend, _Linear) and isinstance(y, torch.Tensor):
         for half in (half for region in backend.spec.regions for group in region.unsafe for half in group):
             if half.G.shape[1] != y.numel():
@@ -322,12 +325,14 @@ def _as_graph(net: NeuralNetwork, size: int, device: Optional[torch.device]
     return graph if own.type == 'cpu' else copy.deepcopy(graph).cpu(), dims, device or own
 
 
-def _time_of_splits() -> Tuple[float, str]:
-    """The seconds that 'split' has, and what its note adds when it has used them without a time limit of the call."""
+def _time_of_splits() -> Tuple[float, Callable[[], str]]:
+    """The seconds that 'split' has, and a function that gives the end of its note after the search: these seconds
+    when the search has used them up and the call has no time limit, else nothing."""
     left = check_time()
     if left < float('inf'):
-        return left, ""
-    return OWN_SECONDS, f" in {OWN_SECONDS:g} s, {_OWN_TIME}"
+        return left, lambda: ""
+    over = time.monotonic() + OWN_SECONDS
+    return OWN_SECONDS, lambda: f" in {OWN_SECONDS:g} s, {_OWN_TIME}" if time.monotonic() >= over else ""
 
 
 class _Linear:
@@ -408,7 +413,7 @@ class _Linear:
         proved = {index: self.spec.regions[index].proved for index in self.open}
         boxes = {index: _proof_box(part.lb, part.ub, input_type, self.proof_box) for index, part in proved.items()}
         ways = self._searches(boxes)
-        left, note = _time_of_splits()
+        left, time_note = _time_of_splits()
         over = time.monotonic() + left
         for number, (search, share, most) in enumerate(ways, 1):
             now, last = time.monotonic(), number == len(ways)
@@ -420,7 +425,7 @@ class _Linear:
             if not self.open:
                 return 'UNSAT', f"every region proved ({total})", None
         check_time()
-        return 'UNKNOWN', f"{len(self.open)} of {total} regions not proved{note}", None
+        return 'UNKNOWN', f"{len(self.open)} of {total} regions not proved{time_note()}", None
 
     def _searches(self, boxes: dict) -> list:
         """The searches of 'split' in their order: (search, share of the time left, most seconds). A search takes
@@ -452,7 +457,9 @@ class _Linear:
                 few = decide.few_changes(traced, dims, every, device)
                 ways.append((partial(self._one_by_one, partial(decide.split_few, few)), decide.FEW_SHARE, forever))
             except UnsupportedError as reason:
-                reasons.append(str(reason))
+                # Both searches name a module that neither of them takes. Once is enough.
+                if str(reason).removesuffix(" in this form") not in reasons:
+                    reasons.append(str(reason))
         try:
             if graph is not None:
                 search = decide.layers_of(graph, every, device)
@@ -613,7 +620,7 @@ class _Nonlinear:
             if found is not None:
                 return 'SAT', note, Counterexample(*found)
             outcome, note = 'UNKNOWN', "a candidate that the network does not confirm"
-        return outcome, note + (time_note if outcome == 'UNKNOWN' else ""), None
+        return outcome, note + (time_note() if outcome == 'UNKNOWN' else ""), None
 
 
 class _Relational:
@@ -676,7 +683,7 @@ class _Relational:
         if outcome == 'UNSAT':
             return outcome, "the box of the shared inputs is proved", None
         if outcome == 'UNKNOWN':
-            return outcome, f"the box of the shared inputs is not proved{time_note}", None
+            return outcome, f"the box of the shared inputs is not proved{time_note()}", None
         if len({_input_type(net.model) for net in self.nets}) == 1:
             found = replayed_pair(*self.nets, self.spec, x, box=self.box)
             if found is not None:
@@ -927,7 +934,10 @@ def falsify(model, spec, config: Optional[FalsifyConfig] = None, *,
     Args:
         model: As in `verify`.
         spec: As in `verify`.
-        config: The options of the search, None for the defaults.
+        config: The options of the search, None for the defaults. For a
+            property kept as expression trees and for a property over two
+            networks the search draws `n_samples` points and reads no other
+            option.
         counterexample_box: As in `verify`.
         seed: The seed of the search.
         timeout: As in `verify`.

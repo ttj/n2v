@@ -12,8 +12,10 @@ import numpy as np
 import onnx
 import pytest
 import torch
+import torch.nn as nn
 from onnx import TensorProto, helper, numpy_helper
 
+from n2v.nn.reach import trace_model
 from n2v.refine.graph import Convolution, GraphNet, LastAxis, Matrix, Op, agrees, lower_graph
 from n2v.refine.graph_bounds import _LOST, GraphBatch, _least_quadratic, _lines, _range
 from n2v.refine.graph_split import Region, _cut, _sums, verify_regions
@@ -525,6 +527,15 @@ def test_agrees_notices_another_network(tmp_path):
     assert agrees(graph, model, (1, N), np.zeros(N), np.ones(N))
     other, _ = lowered(tmp_path, dense, 1)
     assert not agrees(other, model, (1, N), np.zeros(N), np.ones(N))
+
+
+@pytest.mark.parametrize("dtype, same", [(torch.float64, True), (torch.float32, False)], ids=["64-bit", "32-bit"])
+def test_agrees_compares_at_points_of_the_number_type_of_the_network(dtype, same):
+    """Regression: every point was cast to 32 bits, so a box above 3.4e38 gave a RuntimeWarning, and a network in 64
+    bits was compared at infinity. A network in 32 bits has no value there to compare with."""
+    model = trace_model(nn.Sequential(nn.Linear(N, 2), nn.ReLU()).to(dtype).eval())
+    graph = lower_graph(model, (1, N))
+    assert agrees(graph, model, (1, N), np.full(N, 1e39), np.full(N, 2e39)) is same
 
 
 # ---- splits ----

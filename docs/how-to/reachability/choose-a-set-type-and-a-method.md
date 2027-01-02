@@ -14,7 +14,7 @@ A run of `n2v.reach` needs a set type for the input set and a method, `'exact'` 
 | A Sigmoid or Tanh layer, with `'exact'` everywhere else | `Star`, `'exact'`, with `layer_methods` | See [How to accept an approximation at one layer](accept-an-approximation-at-one-layer.md). |
 | A ReLU network, under `'approx'` | `Hexatope` or `Octatope` | The ReLU rule of these types splits every neuron whose input range contains 0, so the number of sets grows as under `'exact'`. Their bounds come from linear programs. They have no rule for LeakyReLU, Sigmoid or Tanh. |
 
-The method `'exact'` runs on a `Star` or an `ImageStar` only. Any other set type refuses it as a whole, with the message `method='exact' has no rules for a Zono; use method='approx'` (with the name of the set type). Under `'approx'`, a layer that has only an exact rule runs that rule, and the record of the run names it.
+The method `'exact'` runs on a `Star` or an `ImageStar` only. Any other set type refuses it as a whole, with the message `method='exact' takes a Star or an ImageStar, not the set type Zono; use method='approx'` (with the name of the set type). Under `'approx'`, a layer that has only an exact rule runs that rule, and the record of the run names it.
 
 ## What `n2v.check_support` reports
 

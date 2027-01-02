@@ -608,10 +608,9 @@ def reach_pytorch_model(
             f"Unsupported input set type: {type(input_set).__name__}. "
             f"Supported types: Star, ImageStar, ImplicitStar, Zono, ImageZono, Box, Hexatope, Octatope"
         )
-    if method == 'exact' and not isinstance(input_set, (Star, ImageStar)):
-        raise UnsupportedError(
-            f"method='exact' has no rules for a {type(input_set).__name__}; "
-            f"use method='approx'")
+    refusal = exact_refusal(type(input_set)) if method == 'exact' else None
+    if refusal:
+        raise UnsupportedError(refusal)
 
     model = trace_model(model, dummy_shapes(input_set, kwargs.get('input_shape')))
 
@@ -1016,6 +1015,14 @@ def _nodes_without_exact_rule(graph_module: fx.GraphModule, references: Dict[str
 
 _SET_FAMILIES = {Star: (Star, ImageStar), ImageStar: (Star, ImageStar),
                  Zono: (Zono, ImageZono), ImageZono: (Zono, ImageZono)}
+
+
+def exact_refusal(set_class: type) -> Optional[str]:
+    """Why a run with the method 'exact' refuses an input set of this class,
+    whatever rules the layers have, or None for a star."""
+    if issubclass(set_class, (Star, ImageStar)):
+        return None
+    return f"method='exact' takes a Star or an ImageStar, not the set type {set_class.__name__}; use method='approx'"
 
 
 def set_family(set_class: type) -> Tuple[type, ...]:

@@ -1171,24 +1171,25 @@ def _without_unused(ops: List[Op]) -> List[Op]:
 
 def agrees(net: GraphNet, model: nn.Module, input_shape, lb, ub, points: int = 8, tolerance: float = 1e-4) -> bool:
     """Whether the operations give the outputs of the loaded model at random
-    points of a box. This checks how the graph was read, up to the float32
-    rounding of the model. Merged operations are compared with the operations
-    one by one, which show the size of that rounding."""
+    points of a box, in the number type of the model. This checks how the
+    graph was read, up to the float32 rounding of the model. Merged
+    operations are compared with the operations one by one, which show the
+    size of that rounding."""
     rng = np.random.default_rng(0)
     lb, ub = (np.asarray(end, dtype=np.float64).reshape(-1) for end in (lb, ub))
     kinds = {p.dtype for p in model.state_dict().values() if p.is_floating_point()}
     dtype = kinds.pop() if len(kinds) == 1 else torch.float32
-    x = np.vstack([(lb + ub) / 2, lb + (ub - lb) * rng.random((points - 1, lb.size))]).astype(np.float32)
+    x = torch.as_tensor(np.vstack([(lb + ub) / 2, lb + (ub - lb) * rng.random((points - 1, lb.size))])).to(dtype)
     with torch.no_grad():
-        mine = net(torch.as_tensor(x))
+        mine = net(x)
         for plain in net.plain:
-            other, sizes = plain(torch.as_tensor(x)), net_sizes(plain, torch.as_tensor(x).double())
+            other, sizes = plain(x), net_sizes(plain, x.double())
             if not bool(((mine - other).abs() <= 1e-9 * (1.0 + sizes)).all()):
                 return False
             net, mine = plain, other
-        sizes = net_sizes(net, torch.as_tensor(x).double())
+        sizes = net_sizes(net, x.double())
         for row, y, size in zip(x, mine, sizes):
-            theirs = model(torch.as_tensor(row).reshape(tuple(input_shape)).to(dtype)).reshape(-1).double()
+            theirs = model(row.reshape(tuple(input_shape))).reshape(-1).double()
             if theirs.shape != y.shape or not bool(((theirs - y).abs() <= tolerance * (1.0 + size)).all()):
                 return False
     return True

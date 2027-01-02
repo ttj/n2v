@@ -74,7 +74,7 @@ solve  min f a  over the variables S, subject to R and the shared rows
 
 The second argument needs only that the relaxation holds for the bounds it was built with. It covers ReLU, LeakyReLU, the S-shaped activations, sign, rounding, sine, cosine, powers, max pooling, products and quotients. Bounds from a pass over the network (`bounds_prepass`) can be tighter than those of the star and then cut it. Rows built from them count as shared.
 
-A star without shared rows is never empty. For a star with shared rows, only their cone is checked.
+A star whose rows all come from such relaxations is never empty. So `is_empty` answers `False` for a star without shared rows, and for one with shared rows it checks only their cone.
 
 ## When it helps
 
@@ -124,7 +124,7 @@ print(C.owner[-1] == n)
 True
 ```
 
-A new row that names exactly one new variable belongs to it. Pass `local=False` if the new rows also cut the earlier variables. Any other NumPy operation on `C` forgets the owners. The star then solves whole programs, which takes longer and gives the same bounds.
+A new row that names exactly one new variable belongs to it. Pass `local=False` if the new rows also cut the earlier variables. Otherwise `is_empty` does not notice when they make the star empty, and the set is kept. Any other NumPy operation on `C` forgets the owners. The star then solves whole programs, which takes longer and gives the same bounds.
 
 ## Where to go next
 

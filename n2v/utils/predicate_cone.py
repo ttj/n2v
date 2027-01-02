@@ -122,7 +122,8 @@ def append_rows(new_C, old, local: bool = True) -> ConstraintMatrix:
         old: The star or constraint matrix it extends; its rows keep their owners.
         local: Set to ``False`` when the relaxation uses bounds from elsewhere
             that can be tighter than the star's own. The new rows then also cut
-            the earlier predicates, so they are shared.
+            the earlier predicates, so they are shared. With ``True``,
+            ``Star.is_empty`` does not notice when such rows make the star empty.
     """
     new_C = np.asarray(new_C, dtype=np.float64)
     old_C, n = (old.C, old.num_generators) if hasattr(old, 'num_generators') else (old, np.shape(old)[1])
@@ -368,8 +369,9 @@ def solve_lp(f: np.ndarray, A=None, b=None, lb=None, ub=None, lp_solver: Optiona
 
 
 def check_feasibility(A=None, b=None, lb=None, ub=None, lp_solver: Optional[str] = None) -> bool:
-    """`n2v.utils.lpsolver.check_feasibility`. Only the shared rows can make a
-    star empty, so only their cone is checked where the rows have owners."""
+    """`n2v.utils.lpsolver.check_feasibility`. Where the rows have owners, only
+    the shared rows can make a star empty (see `append_rows`), so only their
+    cone is checked."""
     parts = _usable(A, b, lb, ub)
     if parts is None:
         return lpsolver.check_feasibility(A=A, b=b, lb=lb, ub=ub, lp_solver=lp_solver)

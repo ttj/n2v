@@ -21,7 +21,7 @@ import numpy as np
 from n2v._budget import check_time
 from n2v.sets._membership import images_as_rows
 from n2v.sets._rounding import radius_after_scaling
-from n2v.sets.base import ReachableSet, float64_copy, image_bounds
+from n2v.sets.base import ReachableSet, float64_copy, image_bounds, refuse_unordered_bounds
 from n2v.sets.star import Star
 
 from n2v.utils.ns_certificate import outward_center_radius
@@ -272,13 +272,15 @@ class ImageStar(ReachableSet):
             ImageStar object
 
         Raises:
-            ValueError: flat bounds come without a shape, or a bound has
+            ValueError: flat bounds come without a shape, a bound has
                 neither the image shape nor its entries flat, for example a
-                channels-first image.
+                channels-first image, a bound holds NaN or is infinite, or a
+                lower bound lies above its upper bound.
         """
         lb_flat, ub_flat, (height, width, num_channels) = image_bounds(lb, ub, shape)
-        lb_flat = np.asarray(lb_flat, dtype=np.float64)
-        ub_flat = np.asarray(ub_flat, dtype=np.float64)
+        lb_flat = float64_copy("lb", lb_flat, finite=True)
+        ub_flat = float64_copy("ub", ub_flat, finite=True)
+        refuse_unordered_bounds(lb_flat, ub_flat)
         dim = height * width * num_channels
 
         # Center and generators (only for dimensions with nonzero range). The

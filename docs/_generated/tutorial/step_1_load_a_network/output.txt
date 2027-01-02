@@ -36,7 +36,8 @@ supported: True
   Linear_1  exact   linear_zono_exact
   ReLU_2    exact   no rule
   Linear_3  exact   linear_zono_exact
-ReLU_2: the rule of ReLU on a Zono is an over-approximation. To accept it there, pass layer_methods={'ReLU_2': 'approx'}
+ReLU_2: the rule of ReLU on a Zono is an over-approximation
+method='exact' takes a Star or an ImageStar, not the set type Zono; use method='approx'
 supported: False
 
 == The rules of the approximate method on a zonotope ==

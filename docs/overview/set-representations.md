@@ -131,7 +131,7 @@ A [`n2v.ProbabilisticBox`](#n2v.ProbabilisticBox) is a box of outputs together w
 | Octatope | $c + V\alpha$, unit rows on two variables | exact | linear programs | exact for a unit row, otherwise larger | approximate |
 | Probabilistic box | a box with coverage and confidence | a box around the image, same statement | read off | not offered | none, as it is computed from samples |
 
-For the sound set types, the last column is what [`n2v.check_support`](#n2v.check_support) reports for a ReLU layer. The [layer support table](../reference/layer-support.md) gives the same for every layer type.
+For the sound set types, [`n2v.check_support`](#n2v.check_support) names the rule of the last column for a ReLU layer, for example `relu_box_exact`. A run with the method `'exact'` takes stars only, so the exact rule of the box runs under `'approx'`. The [layer support table](../reference/layer-support.md) gives the same for every layer type.
 
 ## Where to go next
 
