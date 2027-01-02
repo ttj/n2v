@@ -17,7 +17,7 @@ import os
 import time
 from dataclasses import replace
 from functools import partial
-from typing import Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -322,12 +322,14 @@ def _as_graph(net: NeuralNetwork, size: int, device: Optional[torch.device]
     return graph if own.type == 'cpu' else copy.deepcopy(graph).cpu(), dims, device or own
 
 
-def _time_of_splits() -> Tuple[float, str]:
-    """The seconds that 'split' has, and what its note adds when it has used them without a time limit of the call."""
+def _time_of_splits() -> Tuple[float, Callable[[], str]]:
+    """The seconds that 'split' has, and a function that gives the end of its note after the search: these seconds
+    when the search has used them up and the call has no time limit, else nothing."""
     left = check_time()
     if left < float('inf'):
-        return left, ""
-    return OWN_SECONDS, f" in {OWN_SECONDS:g} s, {_OWN_TIME}"
+        return left, lambda: ""
+    over = time.monotonic() + OWN_SECONDS
+    return OWN_SECONDS, lambda: f" in {OWN_SECONDS:g} s, {_OWN_TIME}" if time.monotonic() >= over else ""
 
 
 class _Linear:
@@ -408,7 +410,7 @@ class _Linear:
         proved = {index: self.spec.regions[index].proved for index in self.open}
         boxes = {index: _proof_box(part.lb, part.ub, input_type, self.proof_box) for index, part in proved.items()}
         ways = self._searches(boxes)
-        left, note = _time_of_splits()
+        left, time_note = _time_of_splits()
         over = time.monotonic() + left
         for number, (search, share, most) in enumerate(ways, 1):
             now, last = time.monotonic(), number == len(ways)
@@ -420,7 +422,7 @@ class _Linear:
             if not self.open:
                 return 'UNSAT', f"every region proved ({total})", None
         check_time()
-        return 'UNKNOWN', f"{len(self.open)} of {total} regions not proved{note}", None
+        return 'UNKNOWN', f"{len(self.open)} of {total} regions not proved{time_note()}", None
 
     def _searches(self, boxes: dict) -> list:
         """The searches of 'split' in their order: (search, share of the time left, most seconds). A search takes
@@ -613,7 +615,7 @@ class _Nonlinear:
             if found is not None:
                 return 'SAT', note, Counterexample(*found)
             outcome, note = 'UNKNOWN', "a candidate that the network does not confirm"
-        return outcome, note + (time_note if outcome == 'UNKNOWN' else ""), None
+        return outcome, note + (time_note() if outcome == 'UNKNOWN' else ""), None
 
 
 class _Relational:
@@ -676,7 +678,7 @@ class _Relational:
         if outcome == 'UNSAT':
             return outcome, "the box of the shared inputs is proved", None
         if outcome == 'UNKNOWN':
-            return outcome, f"the box of the shared inputs is not proved{time_note}", None
+            return outcome, f"the box of the shared inputs is not proved{time_note()}", None
         if len({_input_type(net.model) for net in self.nets}) == 1:
             found = replayed_pair(*self.nets, self.spec, x, box=self.box)
             if found is not None:

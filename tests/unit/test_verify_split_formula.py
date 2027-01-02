@@ -137,7 +137,11 @@ def test_the_time_of_the_search(write, monkeypatch):
     _split(_net(), write(HOLDS), timeout=7.0)
     result = _split(_net(), write(HOLDS))
     assert 6.0 < seen[0] <= 7.0 and seen[1] == api.OWN_SECONDS
-    assert "in 20 s, the time of this method without a time limit" in result.stages[0].note
+    assert result.stages[0].note == "", "a search that ends at once has not used its time"
+    monkeypatch.setattr(api, "OWN_SECONDS", 0.05)
+    monkeypatch.setattr(decide, "split_formula", lambda *args, **more: time.sleep(0.06) or ("UNKNOWN", None, "open"))
+    result = _split(_net(), write(HOLDS))
+    assert result.stages[0].note == "open in 0.05 s, the time of this method without a time limit"
 
 
 @pytest.mark.parametrize("assertion, verdict", [(HOLDS, "UNSAT"), (VIOLATED, "SAT")])

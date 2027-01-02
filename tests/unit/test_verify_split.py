@@ -262,8 +262,17 @@ def test_the_limit_of_the_call_is_the_time_of_the_searches(monkeypatch, chain_on
 def test_without_a_limit_the_method_has_its_own(monkeypatch, chain_only):
     calls = _record(monkeypatch, "UNKNOWN")
     result = _split(_hat(), _regions(-1.0))
-    assert result.verdict == "UNKNOWN" and "in 20 s" in result.stages[0].note
+    assert result.verdict == "UNKNOWN" and result.stages[0].note == "1 of 1 regions not proved"
     assert 15.0 < calls[0][2] <= 16.0 and 18.0 < calls[1][2] <= 20.0
+
+
+def test_the_note_names_the_time_of_the_method_only_when_it_is_used_up():
+    """Regression: the note said "in 20 s" also when the search ended at once. Every point of this box is unsafe and
+    none is a 32-bit number, so there is no proof and no counterexample, and the search ends without more splits."""
+    low = float(np.float32(0.1)) + 1e-12
+    stage, = _split(_hat(torch.float32), Spec.from_box([low], [low + 1e-12], _at_least(0.1))).stages
+    assert stage.seconds < 15.0
+    assert (stage.outcome, stage.note) == ("UNKNOWN", "1 of 1 regions not proved")
 
 
 def test_both_engines_stop_when_the_time_of_the_method_is_over(monkeypatch, chain_only):
