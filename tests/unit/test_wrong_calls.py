@@ -61,6 +61,24 @@ def test_a_property_with_another_count_of_inputs(methods, given):
         n2v.verify(_net(), _spec(inputs=given), **({} if methods is None else {"methods": methods}))
 
 
+def test_a_network_of_images_without_an_input_size_is_told_how_to_give_it():
+    """The refusal of PyTorch names the shape that a convolution wants, and not where n2v takes it. A network whose
+    input size is known gets no such hint."""
+    spec, hint = _spec(inputs=16), r"n2v\.NeuralNetwork\(model, input_size=\(channels, height, width\)\)"
+    net = nn.Sequential(nn.Conv2d(1, 2, 3), nn.ReLU(), nn.Flatten(), nn.Linear(8, 1)).eval()
+    with pytest.raises(ValueError, match=rf"the network does not run on them: Expected 3D .*{hint}"):
+        n2v.verify(net, spec)
+    assert n2v.verify(n2v.NeuralNetwork(net, input_size=(1, 4, 4)), spec, methods="approx").verdict == "UNSAT"
+
+
+@pytest.mark.parametrize("methods", ["falsify", None])
+def test_a_property_with_another_count_than_the_input_size(methods):
+    message = r"the input_size \(2,\) of the network has 2 entries, and the given input has 3"
+    with pytest.raises(ValueError, match=message):
+        n2v.verify(n2v.NeuralNetwork(_net(), input_size=(2,)), _spec(inputs=3),
+                   **({} if methods is None else {"methods": methods}))
+
+
 @pytest.mark.parametrize("method", ["split", "backward", "approx", "exact"])
 @pytest.mark.parametrize("given", [1, 3])
 def test_a_proof_for_another_count_of_inputs_says_that_the_network_does_not_run(method, given):

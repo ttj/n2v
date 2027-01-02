@@ -102,8 +102,11 @@ def _wrong_count(backend) -> Optional[ValueError]:
         with torch.no_grad():
             y = net.model(x)
     except (RuntimeError, ValueError) as error:
+        flat = net.input_size is None and x.shape == (1, size)
         return ValueError(f"the property has {_counted(size, 'input')} and the network does not run on "
-                          f"{'it' if size == 1 else 'them'}: {error}")
+                          f"{'it' if size == 1 else 'them'}: {error}" + (
+                              ". A network that reads another shape, such as an image, needs n2v.NeuralNetwork(model, "
+                              "input_size=(channels, height, width))" if flat else ""))
     if isinstance(backend, _Linear) and isinstance(y, torch.Tensor):
         for half in (half for region in backend.spec.regions for group in region.unsafe for half in group):
             if half.G.shape[1] != y.numel():
