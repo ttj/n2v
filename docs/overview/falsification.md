@@ -72,6 +72,8 @@ So a `SAT` does not rest on a set or on an estimate. It is the output of the mod
 
 `n2v.verify` runs the search as its first stage by default, on each input region of the specification in turn, and stops at the first counterexample (see [From sets to a verdict](from-sets-to-a-verdict.md)). [`n2v.falsify`](#n2v.falsify) runs the search alone, and its answer is `SAT` with a counterexample or `UNKNOWN`. Both take a [`FalsifyConfig`](#n2v.FalsifyConfig) for the attack and its budget, and a `seed`.
 
+The attacks with gradients and `'square'` need a property in linear form of one network. For a property with products or over two networks, the search draws `n_samples` points and reads no other option of the `FalsifyConfig`.
+
 The search draws its points from the box of each input region.
 
 ## Where to go next

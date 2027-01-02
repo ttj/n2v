@@ -934,7 +934,10 @@ def falsify(model, spec, config: Optional[FalsifyConfig] = None, *,
     Args:
         model: As in `verify`.
         spec: As in `verify`.
-        config: The options of the search, None for the defaults.
+        config: The options of the search, None for the defaults. For a
+            property kept as expression trees and for a property over two
+            networks the search draws `n_samples` points and reads no other
+            option.
         counterexample_box: As in `verify`.
         seed: The seed of the search.
         timeout: As in `verify`.
