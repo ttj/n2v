@@ -29,7 +29,7 @@ print(n2v.reach(net, box.to_star(), "approx")[0].bounds())
 | any other layer, such as `ReLU` | refused, since the method needs smooth dynamics | |
 | a module with a `forward` of its own or a forward hook | refused, since the rules read the layers only | |
 
-The layer takes a vector. In a convolutional network, put an `nn.Flatten` in front of it.
+The layer has to stand inside a network, so put a single one into an `nn.Sequential`. It takes a vector. In a convolutional network, put an `nn.Flatten` in front of it.
 
 If you trained the network with another library, such as torchdiffeq, put the trained dynamics into a `NeuralODE` with the same time. The sets hold the exact solution of the equation. A network that is run with a coarse solver, such as ten Euler steps, computes something else, and the sets do not speak about it.
 
