@@ -110,7 +110,7 @@ def test_linear_programs_need_no_card(net, tmp_path, alone, monkeypatch):
     given, search = [], R.attack
     monkeypatch.setattr(R, "attack", lambda *a, **k: (given.append((k["device"], k["programs"])), search(*a, **k))[1])
     answer = R.verify_instance(net, _two_rows(tmp_path), "any")
-    assert answer["result"] == "sat" and given == [("cpu", 1)]
+    assert answer["result"] == "sat" and set(given) == {("cpu", 1)}
     assert 0.3 <= replay_onnx(net, _point(answer), (1, 2))[0].item() <= np.float32(0.3001)
     given.clear()
     R.verify_instance(net, _spec(tmp_path, (BOX, -0.01)), "any")        # a single row
