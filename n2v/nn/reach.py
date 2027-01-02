@@ -280,10 +280,10 @@ class ReachConfig:
             a product of two sets by MatMul and a Softmax return a box over
             new variables. 'band': the affine map around the middle of the
             input ranges plus a bound of the rest, for MatMul and Mul of two
-            sets, Softmax, LayerNorm, RMSNorm, Sigmoid, Tanh, GELU, SiLU, Erf
-            and Clip. It keeps what ties the outputs to the inputs, so it is much
-            tighter on attention blocks with a small input set, and it solves
-            no LP.
+            sets, Softmax, LayerNorm, RMSNorm, Clip and the smooth
+            activations such as GELU. It keeps what ties the outputs to the
+            inputs, so it is much tighter on attention blocks with a small
+            input set, and it solves no LP.
         solver: The range query with which the ReLU rule of a Hexatope or
             an Octatope decides the side of a neuron: None for the interval
             estimate, 'lp' for an LP per neuron.
@@ -1919,7 +1919,8 @@ def _propagate_shapes(graph_module: fx.GraphModule, input_sets: List,
             graph_module.parameters(), graph_module.buffers())
             if t.is_floating_point()), None)
         declared_dtype = getattr(graph_module, 'meta', {}).get('onnx_input_dtype')
-        declared_dtype = getattr(torch, declared_dtype) if declared_dtype in ('float32', 'float64') else None
+        declared_dtype = (getattr(torch, declared_dtype) if declared_dtype in ('float16', 'float32', 'float64')
+                          else None)
         # The type that the file declares, then that of the weights: they
         # differ after model.double(), where the first no longer runs.
         input_dtypes = [d for d in (declared_dtype, weight_dtype) if d is not None]
@@ -2366,7 +2367,8 @@ _SPATIAL_CONSUMERS = frozenset({
 # toward "keep flat" is soundness-safe (an actual conv reached with a flat set
 # raises loudly), so only well-understood layout-preserving ops are listed.
 _SPATIAL_PASSTHROUGH = frozenset({
-    'ReLU', 'ReLU6', 'LeakyReLU', 'Sigmoid', 'Tanh', 'GELU', 'ErfGELU', 'ELU',
+    'ReLU', 'ReLU6', 'LeakyReLU', 'Sigmoid', 'Tanh', 'GELU', 'ErfGELU', 'ELU', 'CELU', 'SELU',
+    'Softplus', 'LogSigmoid', 'Mish', 'Hardsigmoid', 'OnnxHardSigmoid', 'Hardswish', 'Softsign',
     'BatchNorm1d', 'BatchNorm2d', 'BatchNorm3d', 'Dropout', 'Dropout2d', 'Identity',
     'ZeroPad2d', 'ConstantPad2d',
     'OnnxBinaryMathOperation', 'OnnxClip', 'OnnxPadStatic', 'OnnxPadDynamic',

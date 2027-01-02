@@ -23,7 +23,8 @@ FIRST_OPSET, LAST_OPSET = map(int, CAPABILITIES["onnx-opset-versions"])
 
 # The layers with a rule that stand for no claimed operator.
 PYTORCH_ONLY = {"GCNConv", "SAGEConv", "GINEConv", "GlobalAddPool", "GlobalMeanPool",      # not from an ONNX file
-                "NeuralODE", "LinearNeuralODE", "KANLinear", "PiecewiseLinearKAN"}
+                "NeuralODE", "LinearNeuralODE", "KANLinear", "PiecewiseLinearKAN", "LogSigmoid"}
+LATER_OPSETS = {"Mish"}                                                                    # from opset 18 on
 ONE_ENTRY_ONLY = {"ReduceMax", "ReduceMin", "ReduceProd", "ReduceLogSumExp"}               # over axes of size 1
 
 FLAT, SEQUENCE, IMAGE = [1, 6], [1, 2, 3], [1, 2, 3, 4]       # several channels, and height is not width
@@ -70,11 +71,16 @@ def moved(operator, name, shape, since, constants, attributes, first=1, last=99,
 
 # Element by element
 for _name, _first in (("Relu", 1), ("LeakyRelu", 1), ("Sigmoid", 1), ("Tanh", 1), ("Sign", 9), ("Sin", 7), ("Cos", 7),
-                      ("Neg", 1), ("Round", 11), ("Floor", 1), ("Ceil", 1), ("Identity", 1), ("Dropout", 1)):
+                      ("Neg", 1), ("Round", 11), ("Floor", 1), ("Ceil", 1), ("Identity", 1), ("Dropout", 1),
+                      ("Exp", 1), ("Softplus", 1), ("Elu", 1), ("Celu", 12), ("Selu", 1), ("HardSigmoid", 1),
+                      ("HardSwish", 14), ("Softsign", 1)):
     plain(_name, "flat", FLAT, first=_first)
     plain(_name, "image", IMAGE, first=_first)
 plain("Erf", "flat", FLAT, first=9)
-for _name in ("Sqrt", "Reciprocal"):                          # of values above 0
+plain("Elu", "alpha of a half", FLAT, alpha=0.5)
+plain("Celu", "alpha of a half", FLAT, first=12, alpha=0.5)
+plain("HardSigmoid", "two settings", FLAT, alpha=0.25, beta=0.4)
+for _name in ("Sqrt", "Reciprocal", "Log"):                   # of values above 0
     form(_name, "of a sigmoid", IMAGE, lambda opset, name=_name: (
         [node("Sigmoid", ["X"], ["s"]), node(name, ["s"], ["Y"])], []))
 moved("Clip", "two ends", FLAT, 11, [floats("low", -0.25), floats("high", 0.5)], {"min": -0.25, "max": 0.5})
@@ -242,7 +248,7 @@ def test_every_layer_type_with_a_rule_is_claimed_or_excluded(tmp_path):
     for _, _, shape, graph, first, last in FORMS:
         path, _ = write(tmp_path, graph, shape, min(max(13, first), last))
         seen |= {word for _, word, _, _ in n2v.check_support(n2v.NeuralNetwork.from_onnx(path)).layers}
-    excluded = PYTORCH_ONLY | ONE_ENTRY_ONLY
+    excluded = PYTORCH_ONLY | ONE_ENTRY_ONLY | LATER_OPSETS
     new, stale = sorted(rules - seen - excluded), sorted(excluded - (rules - seen))
     assert not new, (f"{new} have a rule and no operator that `n2v supports` names. For a layer that an ONNX file can "
                      f"hold, add the operator to CAPABILITIES and a form to FORMS, else add it to PYTORCH_ONLY")

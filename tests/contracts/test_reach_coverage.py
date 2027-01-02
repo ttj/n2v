@@ -570,6 +570,17 @@ _SUPPORT = {
     "GELU":            "A  A  A  A  A  -  -  -  A",
     "SiLU":            "A  A  A  A  A  -  -  -  A",
     "Erf":             "A  A  A  A  A  -  -  -  A",
+    "Exp":             "A  A  A  A  A  -  -  -  A",
+    "Log":             "A  A  A  A  A  -  -  -  A",
+    "Softplus":        "A  A  A  A  A  -  -  -  A",
+    "LogSigmoid":      "A  A  A  A  A  -  -  -  A",
+    "ELU":             "A  A  A  A  A  -  -  -  A",
+    "CELU":            "A  A  A  A  A  -  -  -  A",
+    "SELU":            "A  A  A  A  A  -  -  -  A",
+    "Mish":            "A  A  A  A  A  -  -  -  A",
+    "HardSigmoid":     "A  A  A  A  A  -  -  -  A",
+    "HardSwish":       "A  A  A  A  A  -  -  -  A",
+    "Softsign":        "A  A  A  A  A  -  -  -  A",
     "Sqrt":            "A  A  A  A  E  -  -  -  -",
     "Reciprocal":      "A  A  A  A  E  -  -  -  -",
     "Clip":            "A  A  A  A  E  -  -  -  A",
@@ -641,11 +652,11 @@ _PATH_EDGES = np.vstack(np.nonzero(_PATH))
 def _table_set(set_class, word=None):
     """A set of the class over a box of 16 entries, 14 of them in
     [1/4, 3/4] and two in [-1/2, 3/4], so that a rule that splits makes few
-    pieces; for Sqrt and Reciprocal, which have no value at some of these,
+    pieces; for Sqrt, Reciprocal and Log, which have no value at some of these,
     all in [1/4, 3/4]. An image set is a 2 x 4 image of 2 channels, and a
     graph star 16 nodes of one feature."""
     lo, hi = np.full(_TN, 0.25), np.full(_TN, 0.75)
-    if word not in ("Sqrt", "Reciprocal"):
+    if word not in ("Sqrt", "Reciprocal", "Log"):
         lo[[3, 8]] = -0.5
     if set_class in _IMAGE_SETS:
         shape = (_TH, _TW, _TC)
@@ -701,7 +712,7 @@ def _table_layer(word, set_class):
             shapes=(shape,), constants={"indices": np.array([0, 1])})
     if word == "Split":
         return OnnxSplit13(2, last), tracked
-    if word in ("Sin", "Cos", "Sign"):
+    if word in ("Sin", "Cos", "Sign", "Exp", "Log"):
         return OnnxFunction(word), None
     if word == "LayerNorm":
         return nn.LayerNorm(shape[last]), tracked
@@ -742,6 +753,15 @@ def _table_layer(word, set_class):
         "GELU": nn.GELU,
         "SiLU": nn.SiLU,
         "Erf": OnnxErf,
+        "Softplus": nn.Softplus,
+        "LogSigmoid": nn.LogSigmoid,
+        "ELU": lambda: nn.ELU(0.5),
+        "CELU": lambda: nn.CELU(0.5),
+        "SELU": nn.SELU,
+        "Mish": nn.Mish,
+        "HardSigmoid": nn.Hardsigmoid,
+        "HardSwish": nn.Hardswish,
+        "Softsign": nn.Softsign,
         "Sqrt": OnnxSqrt,
         "Reciprocal": OnnxReciprocal,
         "Clip": lambda: OnnxClip(-0.25, 0.5),

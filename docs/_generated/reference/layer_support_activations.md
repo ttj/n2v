@@ -6,7 +6,18 @@
 | Tanh | flat or image | approx | approx | exact | – | – |
 | GELU | flat or image | approx | approx | approx | – | – |
 | SiLU | flat or image | approx | approx | approx | – | – |
+| Mish | flat or image | approx | approx | approx | – | – |
+| ELU | flat or image | approx | approx | approx | – | – |
+| CELU | flat or image | approx | approx | approx | – | – |
+| SELU | flat or image | approx | approx | approx | – | – |
+| Softplus | flat or image | approx | approx | approx | – | – |
+| LogSigmoid | flat or image | approx | approx | approx | – | – |
+| Softsign | flat or image | approx | approx | approx | – | – |
+| HardSigmoid | flat or image | approx | approx | approx | – | – |
+| HardSwish | flat or image | approx | approx | approx | – | – |
 | Erf | flat or image | approx | approx | approx | – | – |
+| Exp | flat or image | approx | approx | approx | – | – |
+| Log | flat or image | approx | approx | approx | – | – |
 | Clip | flat or image | approx | approx | exact | – | – |
 | Sign | flat or image | exact, approx | approx | approx | – | – |
 | Sin | flat or image | approx | approx | exact | – | – |

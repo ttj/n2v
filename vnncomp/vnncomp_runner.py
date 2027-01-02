@@ -459,7 +459,8 @@ def _resolve_workers(workers):
 _APPROX_ONLY_LAYERS = ("Add", "Sub", "Mul", "Div", "Concat", "MatMul", "Pow", "Softmax",
                        "Sigmoid", "Tanh", "GELU", "SiLU", "Erf", "Sin", "Cos", "Round", "Floor", "Ceil",
                        "Clip", "Sqrt", "Reciprocal", "LayerNorm", "RMSNorm", "Compare", "Where", "KANLinear",
-                       "NeuralODE")
+                       "NeuralODE", "Exp", "Log", "Softplus", "LogSigmoid", "ELU", "CELU", "SELU", "Mish",
+                       "HardSigmoid", "HardSwish", "Softsign")
 
 
 def _reach_options(method, kwargs):

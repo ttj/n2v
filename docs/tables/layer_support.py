@@ -49,9 +49,10 @@ HEADERS = {n2v.Star: "Star, ImageStar", n2v.Zono: "Zono, ImageZono", n2v.Box: "B
 GROUPS = (
     ("affine", ("Linear", "Conv1d", "Conv2d", "ConvTranspose2d", "BatchNorm", "AvgPool2d",
                        "GlobalAvgPool")),
-    ("activations", ("ReLU", "LeakyReLU", "Sigmoid", "Tanh", "GELU", "SiLU", "Erf", "Clip", "Sign", "Sin", "Cos",
-                     "Sqrt", "Reciprocal", "Softmax", "LinearNeuralODE", "NeuralODE", "PiecewiseLinearKAN",
-                     "KANLinear")),
+    ("activations", ("ReLU", "LeakyReLU", "Sigmoid", "Tanh", "GELU", "SiLU", "Mish", "ELU", "CELU", "SELU",
+                     "Softplus", "LogSigmoid", "Softsign", "HardSigmoid", "HardSwish", "Erf", "Exp", "Log", "Clip",
+                     "Sign", "Sin", "Cos", "Sqrt", "Reciprocal", "Softmax", "LinearNeuralODE", "NeuralODE",
+                     "PiecewiseLinearKAN", "KANLinear")),
     ("normalization", ("LayerNorm", "RMSNorm")),
     ("pooling_and_image_layout", ("MaxPool2d", "Pad", "Upsample")),
     ("shape_and_selection", ("Flatten", "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Slice", "Gather",
@@ -133,6 +134,15 @@ def pytorch_modules():
         ("n2v.nn.NeuralODE, linear", torch_probe(NeuralODE(nn.Linear(4, 4)), FLAT), "flat"),
         ("nn.GELU", torch_probe(nn.GELU(), FLAT), "flat"),
         ("nn.SiLU", torch_probe(nn.SiLU(), FLAT), "flat"),
+        ("nn.Mish", torch_probe(nn.Mish(), FLAT), "flat"),
+        ("nn.ELU", torch_probe(nn.ELU(), FLAT), "flat"),
+        ("nn.CELU", torch_probe(nn.CELU(), FLAT), "flat"),
+        ("nn.SELU", torch_probe(nn.SELU(), FLAT), "flat"),
+        ("nn.Softplus", torch_probe(nn.Softplus(), FLAT), "flat"),
+        ("nn.LogSigmoid", torch_probe(nn.LogSigmoid(), FLAT), "flat"),
+        ("nn.Softsign", torch_probe(nn.Softsign(), FLAT), "flat"),
+        ("nn.Hardsigmoid", torch_probe(nn.Hardsigmoid(), FLAT), "flat"),
+        ("nn.Hardswish", torch_probe(nn.Hardswish(), FLAT), "flat"),
         ("nn.ReLU6", torch_probe(nn.ReLU6(), FLAT), "flat"),
         ("nn.Hardtanh", torch_probe(nn.Hardtanh(), FLAT), "flat"),
         ("nn.LayerNorm", torch_probe(nn.LayerNorm(4), FLAT), "flat"),
@@ -164,7 +174,8 @@ def onnx_operators(folder):
 
     unary = [(op, node(op, ["X"], ["Y"])) for op in
              ("Relu", "Sigmoid", "Tanh", "Sign", "Sin", "Cos", "Neg", "Round", "Floor", "Ceil", "Identity",
-              "Dropout", "Erf", "Sqrt", "Reciprocal")]
+              "Dropout", "Erf", "Sqrt", "Reciprocal", "Exp", "Log", "Elu", "Celu", "Selu", "Softplus", "Softsign",
+              "HardSigmoid")]
     probes = [
         flat("Gemm", [node("Gemm", ["X", "W", "B"], ["Y"], transB=1)], (1, 3),
              [floats("W", rng.normal(size=(3, 4))), floats("B", rng.normal(size=3))]),
@@ -217,6 +228,7 @@ def onnx_operators(folder):
         probes.append(flat(op, [node(op, ["X", "K"], ["B"]), node("Cast", ["B"], ["Y"], to=TensorProto.FLOAT)],
                            (1, 4), [floats("K", [1, 2, 3, 4])]))
     probes += [flat(op, [unary_node], (1, 4)) for op, unary_node in unary]
+    probes += [flat(op, [node(op, ["X"], ["Y"])], (1, 4), opset=18) for op in ("HardSwish", "Mish")]
     probes += [
         flat("Clip", [node("Clip", ["X", "lo", "hi"], ["Y"])], (1, 4), [floats("lo", 0.0), floats("hi", 1.0)]),
         flat("LayerNormalization", [node("LayerNormalization", ["X", "s", "b"], ["Y"], axis=-1)], (1, 4),
@@ -239,7 +251,7 @@ def onnx_operators_without_rule(folder):
         return name, onnx_probe(folder, name, nodes, [1, 4], list(out_shape), constants, opset)
 
     probes = [flat(op, [node(op, ["X"], ["Y"])]) for op in
-              ("Abs", "Exp", "Log", "Elu", "Softplus", "HardSigmoid")]
+              ("Abs", "Tan", "Asin", "Acos", "Atan")]
     probes += [
         flat("LogSoftmax", [node("LogSoftmax", ["X"], ["Y"], axis=1)]),
         flat("Max", [node("Max", ["X", "K"], ["Y"])], constants=[floats("K", np.zeros(4))]),
@@ -296,6 +308,17 @@ ANSWERED_CALLS = (
     ("F.leaky_relu(x, 0.1)", lambda x: F.leaky_relu(x, 0.1)),
     ("F.gelu(x)", lambda x: F.gelu(x)),
     ("F.silu(x)", lambda x: F.silu(x)),
+    ("F.mish(x)", lambda x: F.mish(x)),
+    ("F.elu(x, 0.5)", lambda x: F.elu(x, 0.5)),
+    ("F.celu(x, 0.5)", lambda x: F.celu(x, 0.5)),
+    ("F.selu(x)", lambda x: F.selu(x)),
+    ("F.softplus(x)", lambda x: F.softplus(x)),
+    ("F.logsigmoid(x)", lambda x: F.logsigmoid(x)),
+    ("F.softsign(x)", lambda x: F.softsign(x)),
+    ("F.hardsigmoid(x)", lambda x: F.hardsigmoid(x)),
+    ("F.hardswish(x)", lambda x: F.hardswish(x)),
+    ("torch.exp(x)", lambda x: torch.exp(x)),
+    ("torch.log(x + 2)", lambda x: torch.log(x + 2)),
     ("F.sigmoid(x)", lambda x: F.sigmoid(x)),
     ("F.softmax(x, dim=1)", lambda x: F.softmax(x, dim=1)),
     ("torch.clamp(x, 0, 1)", lambda x: torch.clamp(x, 0, 1)),
@@ -332,10 +355,10 @@ ANSWERED_CALLS = (
 # Calls that a run refuses, as examples.
 REFUSED_CALLS = (
     ("x[:, [2, 0]]", lambda x: x[:, [2, 0]]),
-    ("torch.exp(x)", lambda x: torch.exp(x)),
+    ("torch.abs(x)", lambda x: torch.abs(x)),
     ("torch.maximum(x, -x)", lambda x: torch.maximum(x, -x)),
     ("torch.add(x, x, alpha=2)", lambda x: torch.add(x, x, alpha=2)),
-    ("F.softplus(x)", lambda x: F.softplus(x)),
+    ("F.hardshrink(x)", lambda x: F.hardshrink(x)),
     ("x.add_(1)", lambda x: x.add_(1)),
     ("F.linear(x, w)", lambda x: F.linear(x, torch.ones(2, 4))),
 )
@@ -432,7 +455,7 @@ def first_line(error):
 # ---------------------------------------------------------------------------
 
 # The range of the input where it is not [-1, 1]: these functions have no value at some of its points.
-RANGE = {"Sqrt": (1.0, 2.0), "Reciprocal": (1.0, 2.0)}
+RANGE = {"Sqrt": (1.0, 2.0), "Reciprocal": (1.0, 2.0), "Log": (1.0, 2.0)}
 
 
 def layer_cells(probes):

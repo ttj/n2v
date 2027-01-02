@@ -136,8 +136,12 @@ def _concat(tensors, dim=0) -> Optional[_Layer]:
     return OnnxConcat(axis=dim), list(tensors)
 
 
+def _is_number(value) -> bool:
+    return isinstance(value, Real) and not isinstance(value, bool)
+
+
 def _is_bound(value) -> bool:
-    return value is None or (isinstance(value, Real) and not isinstance(value, bool))
+    return value is None or _is_number(value)
 
 
 def _clamp(input, min=None, max=None) -> Optional[_Layer]:
@@ -154,6 +158,25 @@ def _leaky_relu(input, negative_slope=0.01, inplace=False) -> _Layer:
 
 def _silu(input, inplace=False) -> _Layer:
     return nn.SiLU(inplace=inplace), [input]
+
+
+def _activation(module: Callable[[], nn.Module]) -> Callable[..., _Layer]:
+    """An activation without settings, whose call may ask for the same memory."""
+    def build(input, inplace=False) -> _Layer:
+        layer = module()
+        layer.inplace = inplace
+        return layer, [input]
+    return build
+
+
+def _with_alpha(module: Callable[..., nn.Module]) -> Callable[..., Optional[_Layer]]:
+    def build(input, alpha=1.0, inplace=False) -> Optional[_Layer]:
+        return (module(alpha, inplace=inplace), [input]) if _is_number(alpha) else None
+    return build
+
+
+def _softplus(input, beta=1, threshold=20) -> Optional[_Layer]:
+    return (nn.Softplus(beta, threshold), [input]) if _is_number(beta) and _is_number(threshold) else None
 
 
 def _gelu(input, *, approximate='none') -> _Layer:
@@ -288,7 +311,11 @@ _LAYERS: Dict[object, Callable[..., Optional[_Layer]]] = {
     torch.clamp: _clamp, torch.clip: _clamp, 'clamp': _clamp, 'clip': _clamp,
     F.relu: _relu, torch.relu: _unary(nn.ReLU), 'relu': _unary(nn.ReLU),
     F.leaky_relu: _leaky_relu, F.hardtanh: _hardtanh, F.relu6: _relu6,
-    F.gelu: _gelu, F.silu: _silu,
+    F.gelu: _gelu, F.silu: _silu, F.mish: _activation(nn.Mish),
+    F.elu: _with_alpha(nn.ELU), F.celu: _with_alpha(nn.CELU), torch.celu: _with_alpha(nn.CELU),
+    F.selu: _activation(nn.SELU), torch.selu: _activation(nn.SELU),
+    F.softplus: _softplus, F.logsigmoid: _unary(nn.LogSigmoid), F.softsign: _unary(nn.Softsign),
+    F.hardsigmoid: _activation(nn.Hardsigmoid), F.hardswish: _activation(nn.Hardswish),
     torch.sigmoid: _unary(nn.Sigmoid), 'sigmoid': _unary(nn.Sigmoid),
     torch.tanh: _unary(nn.Tanh), 'tanh': _unary(nn.Tanh),
     torch.flatten: _flatten, 'flatten': _flatten,
@@ -298,6 +325,7 @@ _LAYERS: Dict[object, Callable[..., Optional[_Layer]]] = {
     torch.erf: _unary(OnnxErf), 'erf': _unary(OnnxErf),
     torch.sin: _function('Sin'), 'sin': _function('Sin'), torch.cos: _function('Cos'), 'cos': _function('Cos'),
     torch.sign: _function('Sign'), 'sign': _function('Sign'),
+    torch.exp: _function('Exp'), 'exp': _function('Exp'), torch.log: _function('Log'), 'log': _function('Log'),
     torch.mean: _mean, 'mean': _mean, torch.sum: _sum, 'sum': _sum,
     torch.permute: _permute, 'permute': _permute,
     torch.transpose: _transpose, 'transpose': _transpose, torch.swapaxes: _swapaxes, 'swapaxes': _swapaxes,
@@ -324,6 +352,7 @@ _IN_PLACE = {
 _NEW_MEMORY = {
     nn.Linear, nn.Conv1d, nn.Conv2d, nn.ConvTranspose2d, nn.BatchNorm1d, nn.BatchNorm2d, nn.LayerNorm,
     nn.MaxPool2d, nn.AvgPool2d, nn.ReLU, nn.LeakyReLU, nn.Sigmoid, nn.Tanh, nn.GELU, nn.SiLU, nn.Softmax,
+    nn.ELU, nn.CELU, nn.SELU, nn.Softplus, nn.LogSigmoid, nn.Mish, nn.Hardsigmoid, nn.Hardswish, nn.Softsign,
     OnnxBinaryMathOperation, OnnxMatMul, OnnxConcat, OnnxNeg, OnnxPow,
 }
 

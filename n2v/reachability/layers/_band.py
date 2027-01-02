@@ -244,7 +244,8 @@ def _middle_and_error(rest: Tuple[np.ndarray, np.ndarray], product: Tuple[np.nda
 def curve_band(star: AnyStar, f, lo: np.ndarray, hi: np.ndarray) -> AnyStar:
     """f of each entry of a star, for a _curve.SmoothFunction: the first line
     below the graph and the first one above it have the slope of the chord.
-    lo, hi are finite bounds of the exact entries."""
+    lo, hi are finite bounds of the exact entries. A range outside of the domain of f is refused."""
+    f.check_domain(lo, hi)
     lines = f.lines(lo, hi)
     (slope, below, _), (other, above, _) = lines.lower[0], lines.upper[0]
     if not np.array_equal(slope, other):

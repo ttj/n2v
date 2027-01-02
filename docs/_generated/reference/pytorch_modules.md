@@ -16,6 +16,15 @@
 | `n2v.nn.NeuralODE, linear` | LinearNeuralODE |
 | `nn.GELU` | GELU |
 | `nn.SiLU` | SiLU |
+| `nn.Mish` | Mish |
+| `nn.ELU` | ELU |
+| `nn.CELU` | CELU |
+| `nn.SELU` | SELU |
+| `nn.Softplus` | Softplus |
+| `nn.LogSigmoid` | LogSigmoid |
+| `nn.Softsign` | Softsign |
+| `nn.Hardsigmoid` | HardSigmoid |
+| `nn.Hardswish` | HardSwish |
 | `nn.ReLU6` | Clip |
 | `nn.Hardtanh` | Clip |
 | `nn.LayerNorm` | LayerNorm |

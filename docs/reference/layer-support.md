@@ -72,6 +72,8 @@ The method `'exact'` for a whole run takes a Star or an ImageStar. With any othe
 
 GELU is also the layer that `load_onnx` makes of the nodes Div, Erf, Add and Mul that spell it out in an ONNX file.
 
+torch returns x itself for a Softplus where beta * x is above its threshold (20 if not given). The function jumps down there, by 2e-9 for the default settings and by more for a small threshold. The sets hold both values next to that point.
+
 ### Normalization
 
 ```{include} ../_generated/reference/layer_support_normalization.md
@@ -130,6 +132,12 @@ check_support names the rule of a layer type. Some rules refuse a layer of their
 | GlobalAvgPool | `nn.AdaptiveAvgPool2d` whose output size divides the image into equal blocks (output 2 on a 4 x 4 image) | An output size that does not (output 3 on a 4 x 4 image) |
 | Pad | Pads of 0 or more | A negative pad (`nn.ZeroPad2d(-1)`) |
 | ReduceMax, ReduceMin, ReduceProd, ReduceLogSumExp | A reduction over axes of size 1, where it returns its input | A reduction over an axis of size 2 or more |
+| Exp | A set whose entries are all at most 709. In a network of float32 or bfloat16 numbers at most 88.7, and of float16 numbers at most 11.08. A model that states no type counts as float32 | An entry that can be above that, where exp is above every number of the type and the network returns inf |
+| Log | A set whose entries are all above 0, and not below the smallest positive number of the type of the network | An entry that can be 0, negative or smaller than that |
+| ELU | `alpha` of 0 or more | A negative `alpha` |
+| CELU | `alpha` above 0 | Another `alpha` |
+| HardSigmoid | `nn.Hardsigmoid`, and an ONNX HardSigmoid with `alpha` above 0 | Another `alpha`. In a network of 16-bit numbers also an `alpha` or `beta` that is no number of 16 bits, such as 0.2 |
+| Softplus | `beta` above 0 | Another `beta` |
 | Pow | See [Pow by its exponent](#pow-by-its-exponent) | |
 
 ## Pow by its exponent
