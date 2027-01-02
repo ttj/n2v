@@ -196,7 +196,7 @@ Going through the linear regions of a ReLU network to check invariant sets, barr
 
 ## Limits
 
-- An engine answers `UNSAT` or gives up. `verify_refine_input_crown` and `verify_refine_phases` can also return a counterexample, which they confirm on the network.
+- An engine answers `UNSAT` or gives up. Those that split the input box, and the phases in one program, can also find a counterexample, which n2v confirms on the network before it answers `SAT`.
 - An engine that does not know an operation of a network refuses the network. The star methods or the other engines then go on.
 - The tests in `tests/soundness` compare the bounds with exact arithmetic on small networks, and ask questions with a known unsafe output, which must stay unproved.
 
