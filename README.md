@@ -75,6 +75,7 @@ The script verifies two specifications of a small network. It ends with one that
 ## Quick start
 
 ```python
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -93,13 +94,13 @@ model.eval()
 net = n2v.NeuralNetwork(model)
 print(net)
 
-# Read the specification from a VNN-LIB file. It states the input box [-1, 1] x [-1, 1]
-# and the unsafe outputs, those whose first entry is 3.5 or more.
-spec = n2v.Spec.from_vnnlib(n2v.load_vnnlib("examples/tutorial/data/tiny_network/property_1.vnnlib"))
-region = spec.regions[0]
+# The specification: the input box [-1, 1] x [-1, 1], and the unsafe outputs, those
+# whose first entry is 3.5 or more, as the half-space -y0 <= -3.5
+lb, ub = np.array([-1.0, -1.0]), np.array([1.0, 1.0])
+spec = n2v.Spec.from_box(lb, ub, n2v.HalfSpace(np.array([[-1.0, 0.0]]), np.array([-3.5])))
 
 # Reachable set of the input box, as sets whose union holds every output
-result = n2v.reach(net, n2v.Star.from_bounds(region.lb, region.ub), "exact")
+result = n2v.reach(net, n2v.Star.from_bounds(lb, ub), "exact")
 print(result.record)                 # the rule that ran for each layer
 lower, upper = result.bounds()
 print(f"Output bounds: {lower} to {upper}")   # about [-1.5, -1.5] to [2.5, 2.0]
@@ -109,9 +110,9 @@ answer = n2v.verify(net, spec)
 print(answer.verdict)                # 'UNSAT': no input of the box has an unsafe output
 ```
 
-`n2v.verify` answers `SAT` with a counterexample, `UNSAT` when it proved that there is none, or `UNKNOWN`. It also takes the path of an ONNX file and the path of a VNN-LIB file, as in `n2v.verify("model.onnx", "specification.vnnlib")`. The snippet runs from the root of the repository. [examples/quickstart.py](examples/quickstart.py) runs the same network with a second specification that fails, and the tutorial in [docs/getting-started/tutorial/](docs/getting-started/tutorial/) continues from there.
+`n2v.verify` answers `SAT` with a counterexample, `UNSAT` when it proved that there is none, or `UNKNOWN`. It also takes the path of an ONNX file and the path of a VNN-LIB file, as in `n2v.verify("model.onnx", "specification.vnnlib")`. [examples/quickstart.py](examples/quickstart.py) reads the same specification from a VNN-LIB file and runs a second one that fails, and the tutorial in [docs/getting-started/tutorial/](docs/getting-started/tutorial/) continues from there.
 
-The `n2v` command follows the solver interface of the VNN-LIB standard, version 2.1. It decides queries over the element type `real`:
+The `n2v` command follows the solver interface of the VNN-LIB standard, version 2.1. It decides queries of VNN-LIB 2.0 and 2.1 over the element type `real`:
 
 ```bash
 n2v verify examples/tutorial/data/acasxu/prop_2_v2.vnnlib --network acasxu=examples/tutorial/data/acasxu/ACASXU_run2a_2_1_batch_2000.onnx --timeout 60
