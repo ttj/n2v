@@ -13,8 +13,10 @@ Membership of a point in a computed Star is decided by the LP of
 import numpy as np
 import pytest
 
-from n2v.sets import Hexatope, Octatope, Star, Zono
+from n2v.sets import Box, GraphStar, Hexatope, ImageZono, Octatope, ProbabilisticBox, Star, Zono
+from n2v.sets.base import ReachableSet
 from n2v.sets.image_star import ImageStar
+from n2v.sets.implicit_star import ImplicitStar
 from n2v.sets.volume import star_volume, union_volume
 from tests._oracles.membership import LP_TOL, distance
 
@@ -86,6 +88,44 @@ def test_image_star_from_bounds_accepts_its_own_layouts(shape):
                                  shape=(3, 5, 2))
     assert distance(star, lo.reshape(-1) + 0.5) <= LP_TOL
     assert distance(star, lo.reshape(-1) + 1.5) == pytest.approx(0.5)
+
+
+# --------------------------------------------------------------------------- #
+# The set of a box, for every set type                                          #
+# --------------------------------------------------------------------------- #
+_OF_A_BOX = {
+    Star: Star.from_bounds,
+    Zono: Zono.from_bounds,
+    Box: Box.from_bounds,
+    Hexatope: Hexatope.from_bounds,
+    Octatope: Octatope.from_bounds,
+    ImageStar: lambda lb, ub: ImageStar.from_bounds(lb, ub, shape=(2, 2, 1)),
+    ImageZono: lambda lb, ub: ImageZono.from_bounds(lb, ub, shape=(2, 2, 1)),
+    GraphStar: lambda lb, ub: GraphStar.from_bounds(lb.reshape(2, 2), ub.reshape(2, 2)),
+    ImplicitStar: ImplicitStar.from_box,
+    ProbabilisticBox: lambda lb, ub: ProbabilisticBox(lb, ub, m=100, ell=99, epsilon=0.05),
+}
+
+
+def test_the_table_of_box_constructors_holds_every_set_type():
+    """A new sound set type joins the test below."""
+    assert set(ReachableSet.__subclasses__()) <= set(_OF_A_BOX)
+
+
+@pytest.mark.parametrize("bad,message", [
+    (([2.0, -1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]), "Lower bounds must be less than or equal to upper bounds"),
+    (([0.0, np.nan, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]), "lb holds NaN"),
+    (([0.0, 0.0, 0.0, 0.0], [1.0, np.nan, 1.0, 1.0]), "ub holds NaN"),
+    (([0.0, 0.0, 0.0, np.inf], [1.0, 1.0, 1.0, np.inf]), "infinite entry|states no set"),
+], ids=["swapped", "lb-nan", "ub-nan", "infinite"])
+@pytest.mark.parametrize("cls", _OF_A_BOX, ids=lambda cls: cls.__name__)
+def test_bounds_that_state_no_box_are_refused_by_every_set_type(cls, bad, message):
+    """Regression: ImageStar.from_bounds answered a lower bound above its
+    upper bound with the set of the swapped bounds, and NaN with a message
+    about an infinite entry of V. A swapped pair is a mistake of the caller,
+    and the set of other bounds than the given ones hides it."""
+    with pytest.raises(ValueError, match=message):
+        _OF_A_BOX[cls](*(np.array(end) for end in bad))
 
 
 # --------------------------------------------------------------------------- #
