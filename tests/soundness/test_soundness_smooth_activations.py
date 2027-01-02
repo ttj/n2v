@@ -348,6 +348,28 @@ def test_ranges_of_every_scale_hold_their_samples():
             assert np.all(y >= low - room) and np.all(y <= high + room), (name, kind)
 
 
+def _with_radius(kind, lo, hi, radius):
+    """The set of _input, with a rounding radius as an earlier layer leaves it."""
+    given = _input(kind, lo, hi)
+    parts = ((given.V, given.C, given.d, given.predicate_lb, given.predicate_ub) if kind == "Star"
+             else (given.center, given.generators))
+    return type(given)._trusted(*parts, rounding_radius=np.array([radius]))
+
+
+@pytest.mark.parametrize("kind", ["Star", "Zono"])
+@pytest.mark.parametrize("name", list(LAYERS))
+def test_the_rounding_radius_of_the_input_is_held(name, kind):
+    """An exact input lies within the radius of a stored one, so its value is off by at most the radius times the
+    steepest slope. Catches a bound of the slope that is too small."""
+    layer = LAYERS[name][0]()
+    for middle in (0.2, 1.0, 2.9) + (() if name == "Log" else (-0.06, -1.5, -2.9)):
+        for half in (0.0, 0.03):
+            out, = reach_layer(layer, [_with_radius(kind, middle - half, middle + half, 0.05)], "approx")
+            low, high = (end.item() for end in out.bounds())
+            ends = layer(torch.linspace(middle - half - 0.05, middle + half + 0.05, 2001, dtype=torch.float64))
+            assert low <= ends.min().item() + 1e-15 and high >= ends.max().item() - 1e-15, (middle, half)
+
+
 # --------------------------------------------------------------------------- #
 # The switch of Softplus                                                        #
 # --------------------------------------------------------------------------- #
@@ -380,17 +402,11 @@ def test_a_rounding_radius_that_reaches_the_switch_gets_the_jump(kind):
     """The stored value is below the switch and the exact one, a radius away, is above. The image of the stored value
     plus the radius would leave out the other branch."""
     layer, x = nn.Softplus(1.0, 1.0), 0.98
-    given = _input(kind, x, x)
-    given = type(given)._trusted(*((given.V, given.C, given.d, given.predicate_lb, given.predicate_ub) if kind == "Star"
-                                   else (given.center, given.generators)), rounding_radius=np.array([0.05]))
-    out, = reach_layer(layer, [given], "approx")
+    out, = reach_layer(layer, [_with_radius(kind, x, x, 0.05)], "approx")
     low, high = (end.item() for end in out.bounds())
     assert low <= 1.0 and high >= math.log1p(math.exp(0.9999999))
     for lo, hi in ((0.5, 0.98), (1.02, 1.5)):
-        given = _input(kind, lo, hi)
-        given = type(given)._trusted(
-            *((given.V, given.C, given.d, given.predicate_lb, given.predicate_ub) if kind == "Star"
-              else (given.center, given.generators)), rounding_radius=np.array([0.05]))
+        given = _with_radius(kind, lo, hi, 0.05)
         low, high = (end.item() for end in reach_layer(layer, [given], "approx")[0].bounds())
         ends = [layer(torch.tensor(t, dtype=torch.float64)).item() for t in np.linspace(lo - 0.05, hi + 0.05, 1001)]
         assert low <= min(ends) and high >= max(ends)
@@ -470,13 +486,15 @@ def test_an_entry_without_finite_bounds_gets_the_range_of_the_function(name, low
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("layer,at,value", [
     (nn.ELU(0.3), -60.0, lambda r: -r(0.3)), (nn.CELU(0.3), -60.0, lambda r: -r(0.3)),
+    (nn.CELU(0.3), -0.25, lambda r: r(0.3) * math.expm1(-0.25 * r(1.0 / 0.3))),
     (nn.Softplus(0.3), 0.0, lambda r: math.log(2.0) / r(0.3)),
     (OnnxHardSigmoid(0.3, 0.1), 0.0, lambda r: r(0.1)),
     (nn.SELU(), -60.0, lambda r: -r(r(_ALPHA) * r(_SCALE)))],
-    ids=["ELU", "CELU", "Softplus", "HardSigmoid", "SELU"])
+    ids=["ELU", "CELU", "CELU, 1 / alpha", "Softplus", "HardSigmoid", "SELU"])
 def test_a_setting_is_rounded_to_the_type_of_the_network(layer, at, value, dtype):
-    """torch uses alpha = 0.3 as the float32 number next to it, also next to numbers of 16 bits. The entry is one value,
-    so the set is thinner than that rounding. The layer is run by itself, and in a network of torch's own layers."""
+    """torch uses alpha = 0.3 as the float32 number next to it, also next to numbers of 16 bits, and CELU multiplies
+    with the one next to 1 / 0.3. The entry is one value, so the set is thinner than that rounding. The layer is run by
+    itself, and in a network of torch's own layers."""
     if isinstance(layer, OnnxHardSigmoid) and dtype != torch.float32:
         pytest.skip("two operations with a number, see the next test")
     exact = value(lambda v: float(np.float32(v)))
