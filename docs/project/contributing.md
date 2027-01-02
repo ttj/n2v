@@ -61,8 +61,8 @@ An image set has rows of its own. Where the rule of the flat set also answers th
 
 ## Add a rule for a layer
 
-1. Find the word of the layer with `layer_word(module)` in `n2v/reachability/registry.py`. It returns `None` for a module that no rule knows. Add a branch for the new module class there.
-2. Write the rule in the file of its layer type, under `n2v/nn/layer_ops/` or `n2v/reachability/layers/`, with the signature above and a name of the form `<layer>_<set>_<method>`. A set that the rule cannot answer is refused with an `UnsupportedError` whose message names the fix.
+1. Find the word of the layer with `layer_word(module)` in `n2v/reachability/registry.py`. It returns `None` for a module that no rule knows. Add a branch for the new module class there. A module class of your own, outside `torch.nn`, also goes into `WHOLE_LAYERS` in the same file. Without that entry the trace of the network goes into its `forward`, and a rule for the whole layer is never asked.
+2. Write the rule in the file of its layer type, under `n2v/nn/layer_ops/` or `n2v/reachability/layers/`, with the signature above and a name of the form `<layer>_<set>_<method>`. A set that the rule cannot answer is refused with an `UnsupportedError` whose message names the fix. The set that the rule returns must hold in floating-point numbers too, see [Rounding in a rule](#rounding-in-a-rule).
 3. Add its row to `RULES`.
 4. Check that the walk finds it. `n2v.check_support(model, method=..., set_type=...)` prints the rule of every layer without a run.
 5. Add the cell to the support table written out in `tests/contracts/test_reach_coverage.py`. The test `test_the_support_table_is_the_recorded_one` fails when a rule is added, dropped or filed under another method without that table changing with it.
@@ -71,6 +71,16 @@ An image set has rows of its own. Where the rule of the flat set also answers th
 These steps change the source of n2v, and a running Python process sees the change only after a restart. n2v has no function yet that registers the rule of another package at run time. A row that a script adds to `RULES` is not enough for a new layer type: check_support names the rule, and `n2v.reach` refuses the layer, because `layer_word` does not know its class. So work in an editable installation (`pip install -e .`), and test a new rule with a run.
 
 A call of a torch function or of a tensor method becomes a layer when the model is traced. The table `_LAYERS` in `n2v/nn/function_calls.py` holds the layer of each function (`torch.add`, `F.relu`, `torch.cat`). A new function needs an entry there and a line in `tests/soundness/test_soundness_function_calls.py`.
+
+### Rounding in a rule
+
+A rule computes with 64-bit numbers, and each operation rounds. The set must contain the exact outputs all the same, so every rule pays for its rounding errors:
+
+- A bound is rounded outward, a lower one down and an upper one up. The functions are in `n2v/utils/ns_certificate.py`.
+- The center and the generators of a Star or a Zono carry a `rounding_radius`, one number for each entry of the set. A linear map takes it along and adds its own error (`n2v/sets/_rounding.py`).
+- A new constraint row of a Star gets a right side that is a little larger than the computed one.
+
+`n2v/reachability/layers/exp.py` is a short rule for a smooth function, and `elu.py` beside it one for a function with a kink. Both leave the lines and their rounding to `_curve.py`, which fits most functions of one variable: they state only the function, its slope, and where it bends. An import from another part of the library may fail `tests/contracts/test_import_layers.py`, whose message names the two parts.
 
 ## Tests
 

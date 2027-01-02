@@ -402,6 +402,10 @@ def settings_in_type(layer, dtype: Optional[str]):
     return copied
 
 
+# Module classes outside torch.nn with a rule for the whole module. The trace of a network stops at them.
+WHOLE_LAYERS = (KANLinear, NeuralODE)
+
+
 def layer_word(layer) -> Optional[str]:
     """The layer word of a module or of a layer spec of a graph network, or
     None when no rule knows the layer.

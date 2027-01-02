@@ -825,7 +825,7 @@ def test_the_support_table_is_the_recorded_one():
         return {f"{w} on {c.__name__}: {cells[w, c]}" for w, c in cells}
 
     assert found == recorded, (
-        f"only in support_table(): {sorted(lines(found) - lines(recorded))}; "
+        f"_SUPPORT above records the rules. Only in support_table(): {sorted(lines(found) - lines(recorded))}; "
         f"only in the recorded table: "
         f"{sorted(lines(recorded) - lines(found))}")
 

@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 
 import n2v
+from n2v.errors import UnsupportedError
+from n2v.nn import NeuralODE, reach
 from n2v.nn.reach import trace_model
 
 
@@ -33,3 +35,31 @@ def test_every_method_takes_it(method):
         layer.bias.fill_(0.5)
     safe = n2v.HalfSpace(np.array([[-1.0]]), np.array([-1.6]))              # y >= 1.6, and y is at most 1.5
     assert n2v.verify(layer, n2v.Spec.from_box([0, 0], [1, 1], safe), methods=method).verdict == "UNSAT"
+
+
+def test_a_neural_ode_alone_is_one_layer():
+    """Like a KAN layer, it is not traced inside, and its sets are those of the network around it."""
+    layer = NeuralODE(nn.Linear(2, 2).double(), time=1.0)
+    box = n2v.Box(np.array([-1., 0.]), np.array([1., .5]))
+    alone = n2v.reach(layer, box.to_star(), method='approx').bounds()
+    inside = n2v.reach(nn.Sequential(layer), box.to_star(), method='approx').bounds()
+    for a, b in zip(alone, inside):
+        assert np.array_equal(a, b)
+    points = np.random.default_rng(0).uniform([-1., 0.], [1., .5], (200, 2))
+    out = layer(torch.from_numpy(points)).detach().numpy()
+    low, high = (np.ravel(bound) for bound in alone)
+    assert (low - 1e-6 <= out).all() and (out <= high + 1e-6).all()
+
+
+def test_a_class_of_the_user_is_one_layer_once_it_is_listed(monkeypatch):
+    """The step of docs/project/contributing.md for a module class outside torch.nn."""
+    class Gate(nn.Module):
+        def forward(self, x):
+            return x if bool((x < 0).any()) else torch.relu(x)
+
+    net = nn.Sequential(nn.Linear(2, 2), Gate())
+    with pytest.raises(TypeError, match="torch.fx"):
+        trace_model(net, [(1, 2)])
+    monkeypatch.setattr(reach, 'WHOLE_LAYERS', reach.WHOLE_LAYERS + (Gate,))
+    with pytest.raises(UnsupportedError, match="Gate"):
+        n2v.reach(net, n2v.Star.from_bounds(-np.ones(2), np.ones(2)), method='approx')

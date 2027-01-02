@@ -97,8 +97,8 @@ The controller is a torch module, an [`n2v.NeuralNetwork`](#n2v.NeuralNetwork) o
 |---|---|
 | `LinearODE(A, B, C, D, controlPeriod, numReachSteps)` | `LinearODE(A, B, C=C, control_period=..., substeps=...)` |
 | `DLinearODE(A, B, C, D, Ts)` | `DLinearODE(A, B, C=C)` |
-| `NonLinearODE(dim, nI, @dynamics, reachTimeStep, controlPeriod, C)` | `NonlinearODE(dynamics, dim, nI, C, control_period=..., substeps=...)` |
-| `DNonLinearODE(dim, nI, @dynamics, Ts, C)` | `DNonlinearODE(dynamics, dim, nI, C)` |
+| `NonLinearODE(dim, nI, @dynamics, reachTimeStep, controlPeriod, C)` | `NonlinearODE(dynamics, num_states, num_inputs, C, control_period=..., substeps=...)` |
+| `DNonLinearODE(dim, nI, @dynamics, Ts, C)` | `DNonlinearODE(dynamics, num_states, num_inputs, C)` |
 | `LinearNNCS`, `DLinearNNCS`, `NNCS`, `DNonlinearNNCS` | `NNCS` for every plant |
 | `feedbackMap = [0; 1]` | `delays=(0, 1)` |
 | `reachPRM.init_set`, `.ref_input`, `.numSteps`, `.reachMethod` | the arguments of `reach` |

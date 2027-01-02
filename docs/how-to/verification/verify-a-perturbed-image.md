@@ -45,7 +45,7 @@ This is a proof for every angle between -10 and 10 degrees, not only for some of
 | [`Blend`](#n2v.perturbations.Blend) | strength | mixed with a second image of your own |
 | [`Occlusion`](#n2v.perturbations.Occlusion) | position | a patch of any color, at every position |
 
-The size of a patch is a pair, its height and its width in pixels: `Occlusion(image, (3, 3))`.
+The size of a patch is a pair, its height and its width in pixels: `Occlusion(image, (3, 3))`. `MotionBlur` takes the length of the line in pixels, an integer: `MotionBlur(image, 5)` holds every strength from 0 to 1, and `angle=` turns the line.
 
 `Blend` covers every change whose full strength you can compute: rain, a shadow, a watermark. Give it the changed image, and it verifies every strength from 0 to 1.
 

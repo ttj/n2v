@@ -34,8 +34,6 @@ from n2v.sets.image_star import ImageStar
 from n2v.sets.image_zono import ImageZono
 from n2v.sets.star import fresh_predicate_tag
 from n2v.nn.function_calls import InPlaceProxy, MemoryWatch, calls_as_layers, writes_in_place
-from n2v.nn.kan import KANLinear
-from n2v.nn.neural_ode import NeuralODE
 from n2v.nn.same_calls import require_same_calls
 from n2v.nn.layer_ops.dispatcher import (reach_layer, rule_name, with_finite_predicate_box,
                                          with_finite_predicate_boxes)
@@ -52,7 +50,7 @@ from n2v.probabilistic.flow.reach import FlowReachConfig, flow_reach
 from n2v.probabilistic.scenario import ScenarioReachConfig, scenario_reach
 from n2v.reachability.layers._layout import entry_count
 from n2v.reachability.layers.reshape import TensorReshape
-from n2v.reachability.registry import RULES, layer_word
+from n2v.reachability.registry import RULES, WHOLE_LAYERS, layer_word
 from n2v.reachability.rule import NodeInputs, RuleOptions, check_kan_options, check_relaxation, check_smooth_method
 from n2v.results import LayerRecord, ProvenEmpty, ReachResult, RunRecord
 from n2v.utils.predicate_cone import append_rows
@@ -625,14 +623,14 @@ class _Tracer(fx.Tracer):
     """Traces a network the way it is called here, with one input: every
     other parameter of its forward has its default. fx.symbolic_trace makes
     an input of each parameter, and a forward that tests ``mask is None``
-    then takes the branch with a mask. A NeuralODE and a KANLinear are one
-    layer of the graph each. ``a += b`` stays an in-place call."""
+    then takes the branch with a mask. A module of WHOLE_LAYERS is one
+    layer of the graph. ``a += b`` stays an in-place call."""
 
     def proxy(self, node: fx.Node) -> fx.Proxy:
         return InPlaceProxy(node, self)
 
     def is_leaf_module(self, module: nn.Module, name: str) -> bool:
-        return isinstance(module, (KANLinear, NeuralODE)) or super().is_leaf_module(module, name)
+        return isinstance(module, WHOLE_LAYERS) or super().is_leaf_module(module, name)
 
     def create_args_for_root(self, root_fn, is_module, concrete_args=None):
         fn, args = super().create_args_for_root(root_fn, is_module, concrete_args)
@@ -788,7 +786,7 @@ def trace_and_check(model: nn.Module) -> Tuple[fx.GraphModule, Callable[[Iterabl
         _refuse_changed_layers(model)
         return model, functools.partial(_require_same_calls, model, model)
     # torch traces through the outermost module, whatever its class. A network of one layer is that layer.
-    one = isinstance(model, KANLinear) or (fx.Tracer().is_leaf_module(model, "") and not any(model.children()))
+    one = isinstance(model, WHOLE_LAYERS) or (fx.Tracer().is_leaf_module(model, "") and not any(model.children()))
     root = nn.Sequential(model) if one else model
     # The trace runs the forward on the stored tensors themselves, and with the random numbers of torch.
     stored = {name: value.detach().clone() for name, value in _stored_tensors(root) if value.layout is torch.strided}

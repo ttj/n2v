@@ -29,6 +29,21 @@ Octatope(dim=2, num_generators=2, nConstraints=4) True
 
 Each of these sets holds the whole box. Zono, Hexatope and Octatope round their half-widths outward to make sure of it. `n2v.Box(lb, ub)` is the same as `n2v.Box.from_bounds(lb, ub)`. A set around a point $x_0$ with radius $\epsilon$ in each entry is `n2v.Star.from_bounds(x0 - eps, x0 + eps)`. Clip the bounds with `np.clip` where the inputs have a valid range.
 
+A set that is not a box starts from a box. This one is a square with one corner cut off, and the last line asks whether the network can reach an unsafe output from it:
+
+```python
+from n2v.utils.verify_specification import verify_specification
+
+corner_cut = n2v.Star.from_bounds(lb, ub).intersect_half_space(np.array([[1.0, 1.0]]), np.array([[1.0]]))
+
+net = torch.nn.Sequential(torch.nn.Linear(2, 3), torch.nn.ReLU(), torch.nn.Linear(3, 1)).eval()
+result = n2v.reach(net, corner_cut, method="exact")
+unsafe = n2v.HalfSpace(np.array([[-1.0]]), np.array([[-50.0]]))    # an output of 50 or more
+print(verify_specification(result, unsafe).verdict)
+```
+
+Here `x[0] + x[1]` is at most 1. `affine_map(W, b)` turns, stretches or moves a set. Both methods exist for Star, Hexatope and Octatope, and a Zono has the second.
+
 Which set type to pick, and with which method, is the subject of [How to choose a set type and a method](../reachability/choose-a-set-type-and-a-method.md).
 
 ## An image with a perturbation
