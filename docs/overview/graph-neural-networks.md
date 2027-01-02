@@ -71,7 +71,7 @@ A rule is a function of the library that maps a set through one layer, as in [Re
 
 The rule takes the edge features as a constant matrix or as a second graph star with predicate variables $\beta$ of its own. In the second case $S H$ and $E W_e$ vary independently, and their sum is the set of all sums of a point of each. This Minkowski sum is again a graph star, over the variables $\alpha$ and $\beta$ together, with the constraints of both sets.
 
-**Pooling.** The sum and the mean over the nodes are linear, so `global_add_pool_star_exact` and `global_mean_pool_star_exact` are exact. The result is a graph star of one row over the same predicate variables.
+**Pooling.** The sum and the mean over the nodes are linear, so `global_add_pool_star_exact` and `global_mean_pool_star_exact` are exact. The result is a graph star of one row over the same predicate variables. A `GraphNeuralNetwork` holds graph layers of one kind and no pooling, so the pooling is applied to the sets that its reach returns: `reach_layer(GlobalAddPoolSpec(), list(sets), "exact")`, with `reach_layer` from `n2v.nn.layer_ops.dispatcher` and the layer from `n2v.utils`.
 
 A network of GCN or GraphSAGE layers has an exact method, which computes the image of the input set as a union of graph stars. The number of sets can double at every unstable neuron, and a network with $K$ layers of $d$ features on $N$ nodes has $K N d$ ReLU neurons. The approximate method keeps one set. [`GraphNeuralNetwork.reach`](#n2v.nn.GraphNeuralNetwork.reach) runs either method and writes the record of the run, with one row per layer and per ReLU.
 
@@ -93,7 +93,7 @@ The property is a box on the outputs of selected nodes. In the power-flow study 
 
 [`GraphNeuralNetwork.verify`](#n2v.nn.GraphNeuralNetwork.verify) answers with the three verdicts of [From sets to a verdict](from-sets-to-a-verdict.md). It computes the reach set of the box and intersects it with every half-space of the unsafe region by a linear program. If every intersection is empty, the verdict is `UNSAT`. Otherwise it searches the box for a node feature matrix with an unsafe output and runs the network on each candidate. A candidate that the network confirms is a counterexample, and the verdict is `SAT`. When neither succeeds, the verdict is `UNKNOWN`. The chapter [What a result means](what-a-result-means.md) states what each verdict promises.
 
-A property of a graph-level output, such as the robustness of a classification after a pooling layer, is written as half-spaces over the pooled output and checked on the reach set in the same way.
+A property of a graph-level output, such as the robustness of a classification after a pooling layer, is written as half-spaces over the pooled output and checked on the pooled sets with `n2v.utils.verify_graph_output`, which answers `UNSAT` or `UNKNOWN`. `GraphNeuralNetwork.verify` takes properties of nodes only.
 
 ## Where to go next
 
