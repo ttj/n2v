@@ -109,7 +109,9 @@ Where n2v has no rule for what is asked, it raises an [`UnsupportedError`](#n2v.
 UnsupportedError: The exact method has no rule for 1 layer of this network on a Star: Sigmoid_2. The rule of each is an over-approximation. To accept it there, pass config=n2v.ReachConfig(method='exact', layer_methods={'Sigmoid_2': 'approx'}). With layer_methods={'Sigmoid': 'approx'} it is accepted at every Sigmoid layer
 ```
 
+- The `forward` of the model calls a function that has no rule, such as `torch.atan`. This refusal is a plain `NotImplementedError`, from which `UnsupportedError` derives, so `except NotImplementedError` catches both.
 - Inside `n2v.verify`, the call goes on after such a refusal. The stage is recorded as `'unsupported'` with this message, and the next stage runs.
+- torch.fx cannot trace the `forward`, for example because of an `if` on the values of the input. `n2v.reach` and `n2v.verify` raise a `TypeError`.
 - A probabilistic box is refused as a star or a zonotope.
 - The search refuses a model whose number type is not float64, float32 or float16.
 

@@ -101,6 +101,6 @@ A specification always has a box as its input region. Other input sets, for exam
 
 ## What n2v does not do
 
-- It does not verify a network with a layer it has no rule for, except by sampling. It says so and stops.
+- It proves nothing about a network with a layer that it has no rule for. `n2v.reach` refuses such a network with an error. `n2v.verify` still searches for a counterexample, so it can answer `SAT`. Otherwise it answers `UNKNOWN`, and its table marks the proofs as `unsupported`. The probabilistic methods need no rule.
 - It does not cover the rounding of the network's own floating-point evaluation in an `UNSAT`.
 - It covers the layers of a transformer by over-approximation only. Softmax, GELU, layer normalization and products of two computed operands have approximate rules and no exact ones, so the bounds widen with the depth of the network. The probabilistic methods apply to every transformer that can be called. [Write a transformer that n2v can read](../how-to/verification/verify-a-specification.md#write-a-transformer-that-n2v-can-read) shows an example, and which calls to avoid.
