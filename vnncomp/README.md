@@ -41,18 +41,18 @@ The runner tries several methods, one after the other, until one gives an answer
 | 1 | Forward passes | The category names them first (`forward`) | 0.6 |
 | 2 | Search with slopes for signs and rounding | The network has a `Sign` or 8-bit rounding | 0.5 |
 | 3 | Splits over the graph, all regions together | At least 10 input regions | 0.9, less with more than 8 changing inputs |
-| 4 | Search in batches | There is a graphics card | 0.1, at most 2 s |
+| 4 | Search in batches | There is a graphics card, or the category sets `search_seconds` and several rows of an unsafe set have to hold together. Then linear programs search on the processor | 0.1, at most 2 s |
 | 5 | A short engine proof, then a longer search in batches | The category sets `search_seconds` | 0.05 and 0.3 |
 | 6 | Splits over the graph, easy questions | Fewer than 10 regions | At most 2 s |
 | 7 | Signs of the ReLUs inside an ellipsoid | The property bounds a quadratic function | 0.4 |
-| 8 | Convolution engine, then the search in batches | There is a card and the category names the engine first (`split`) | 0.6, or 0.85 if it is the only method, and 0.3 |
+| 8 | Convolution engine, then the search in batches | Stage 4 is allowed and the category names the engine first (`split`) | 0.6, or 0.85 if it is the only method, and 0.3 |
 | 9 | Search in each region | Always | 0.3 after stage 3, else the number of samples limits it |
 | 10 | All cases of a whole-number input | The network rounds its changing inputs first | |
 | 11 | Forward passes | A network with convolutions, and at most 100 inputs change | 0.5 |
 | 12 | Splits over the graph, the rest | Fewer than 10 regions | As in stage 3 |
 | 13 | Splits of the input box and of ReLU phases | A chain of Linear and ReLU layers | 0.5 or 0.1 for the box, 0.25 for the phases, 0.8 with one hidden layer |
 | 14 | The reach methods of the benchmark's settings, in order | Always | The rest |
-| 15 | Search in batches | There is a card and stage 4 could run the network on a batch | 0.9 |
+| 15 | Search in batches | Stage 4 could run the network on a batch | 0.9 |
 
 Every answer passes the same checks, whatever stage it comes from:
 
@@ -78,6 +78,7 @@ Four kinds of instance take a route of their own:
 | `n_rand` | The number of samples of the search, shared among the regions of the property |
 | `falsify_method` | The method of the search, `'random+pgd'` when it is not named |
 | `falsify_kwargs` | Options of the search method |
+| `search_seconds` | The seconds of a longer search in batches before the long proofs. Without it there is only the short one |
 
 A benchmark without an entry gets `DEFAULT_CONFIG`.
 

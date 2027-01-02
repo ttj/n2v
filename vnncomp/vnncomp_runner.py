@@ -75,7 +75,7 @@ import n2v  # noqa: E402
 from n2v.errors import SpecError, UnsupportedError  # noqa: E402
 from n2v.nn import NeuralNetwork  # noqa: E402
 from n2v.utils import load_vnnlib, falsify  # noqa: E402
-from n2v.utils.attack import attack  # noqa: E402
+from n2v.utils.attack import attack, has_joint_rows  # noqa: E402
 from n2v.utils.falsify import FalsifyConfig  # noqa: E402
 from n2v.utils.verify_specification import verify_specification  # noqa: E402
 from n2v.utils.model_loader import load_onnx  # noqa: E402
@@ -483,7 +483,8 @@ _ENGINE_SHARE_ALONE = 0.85
 _ENGINE_SHARE_SHORT = 0.05
 # The search in batches on a graphics card (`n2v.utils.attack`): at first, up to these seconds and this share of the
 # time left, then the share after the engine, and at the end. `search_seconds` of a category adds a search of that many
-# seconds, up to the last share here.
+# seconds, up to the last share here. Such a category gets these searches without a card too, by linear programs, when
+# several rows of its unsafe set have to hold together.
 _ATTACK_SECONDS, _ATTACK_SHARE, _ATTACK_SHARE_AFTER, _ATTACK_SHARE_LAST = 2.0, 0.1, 0.3, 0.9
 _ATTACK_SHARE_LONG = 0.3
 # The parts of a box of two networks that are bounded at once, and the share of
@@ -1020,18 +1021,22 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None, runs_in_32_b
                              f"{len(open_pairs)} of {len(pairs)} regions not proved, {boxes} parts"))
         return None
 
+    def regions_to_search():
+        return [(pair["lb"], pair["ub"], unsafe_groups(pair["prop"])) for pair in open_pairs.values()]
+
     def attack_stage(seconds):
-        """Search in all open regions from many starts at once, on a graphics card. Returns whether the network runs
-        on a batch, and the answer if there is a counterexample."""
+        """Search in all open regions from many starts at once. Returns whether the network runs on a batch, and the
+        answer if there is a counterexample."""
         began, name, numbers = time.time(), "batched search", list(open_pairs)
-        boxes = [(pair["lb"], pair["ub"], unsafe_groups(pair["prop"])) for pair in open_pairs.values()]
+        boxes = regions_to_search()
         try:
             forward = make_onnx_forward(onnx_path)
             found, starts = attack(
                 model, boxes, input_shape, seconds,
                 lambda k, x: (checked := _replayed_witness(forward, prop, boxes[k][2], x, *boxes[k][:2]))
                 and (numbers[k], checked),
-                reference=lambda x: forward(np.asarray(x).reshape(1, -1))[0], device=card, seed=len(stages))
+                reference=lambda x: forward(np.asarray(x).reshape(1, -1))[0], device=place, seed=len(stages),
+                programs=0.5 if card else 1)
         except Exception as e:  # noqa: BLE001
             logger.warning("error in the %s: %s", name, e)
             stages.append(_stage(name, "error", began, f"{type(e).__name__}: {e}"))
@@ -1076,7 +1081,9 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None, runs_in_32_b
 
     in_batches, engine_came = False, False
     card = _card_for_the_search()
-    if open_pairs and card is not None:
+    place = card or ("cpu" if cfg.get("search_seconds") and any(
+        has_joint_rows(groups) for _, _, groups in regions_to_search()) else None)
+    if open_pairs and place is not None:
         in_batches, answer = attack_stage(min(_ATTACK_SECONDS, _share_of_time(_ATTACK_SHARE)))
         if answer is not None:
             return answer
@@ -1097,7 +1104,7 @@ def verify_instance(onnx_path, vnnlib_path, category, workers=None, runs_in_32_b
     if (open_pairs and not many and graphs[0] is not None and not runs_in_32_bits
             and (answer := signs_stage()) is not None):
         return answer
-    if open_pairs and card is not None:
+    if open_pairs and place is not None:
         methods = cfg["reach_methods"]
         if in_batches and methods and methods[0][0] == "split":
             # The search from single points below can take most of the time. The engine comes before it, then a

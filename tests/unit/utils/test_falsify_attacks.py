@@ -44,6 +44,8 @@ from n2v.utils import falsify
 fz = importlib.import_module("n2v.utils.falsify")
 
 ATTACKS = ["pgd", "apgd", "square"]
+# 'linear' has a file of its own (test_linear_search.py). Its first start is the middle of the box for every seed.
+EVERY_ATTACK = [*ATTACKS, "linear"]
 # Written out, not read from METHODS: a name dropped from METHODS must fail
 # its cases (falsify refuses it), not lose them.
 ALL_METHODS = ["random", "pgd", "apgd", "square", "strong", "random+pgd",
@@ -287,7 +289,7 @@ def test_an_unknown_method_name_is_refused(name):
 # --------------------------------------------------------------------------- #
 # Every attack                                                                  #
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("method", ATTACKS)
+@pytest.mark.parametrize("method", EVERY_ATTACK)
 def test_attack_evaluates_the_model_only_inside_the_box(method):
     """Projected search: every point an attack hands the model lies in the
     box. The unsafe set (y0 >= 100) lies beyond the box in the direction the
@@ -326,7 +328,7 @@ def _pixel_box():
     return lo, lo + rng.integers(1, 6, size=(2, 3, 5)) / 4.0
 
 
-@pytest.mark.parametrize("method", ATTACKS)
+@pytest.mark.parametrize("method", EVERY_ATTACK)
 def test_attack_reads_image_shaped_bounds(method):
     """Bounds of shape (C, H, W) = (2, 3, 5), different per pixel, for a
     convolution that needs its input as (N, C, H, W). Unsafe: output 5,
@@ -454,7 +456,7 @@ def test_attack_is_repeatable_for_its_seed_and_for_nothing_else(method):
         f"{method}: seeds 0 and 7 gave the same witness {witnesses[0]}")
 
 
-@pytest.mark.parametrize("method", ATTACKS)
+@pytest.mark.parametrize("method", EVERY_ATTACK)
 def test_attack_refuses_an_empty_or_misshapen_box(method):
     """lb > ub in one coordinate holds no point, so even a property that every
     output meets has no counterexample: refused with ValueError (numpy's
@@ -478,9 +480,9 @@ def test_attack_refuses_an_empty_or_misshapen_box(method):
 
 
 @pytest.mark.parametrize("method, x0_low", [
-    *[pytest.param(m, -np.inf, id=m) for m in ATTACKS],
+    *[pytest.param(m, -np.inf, id=m) for m in EVERY_ATTACK],
     *[pytest.param(m, -2.0 ** 20, id=f"{m}-wide-finite-bound")
-      for m in ATTACKS]])
+      for m in EVERY_ATTACK]])
 def test_attack_on_an_unbounded_box_is_refused_or_answered(method, x0_low):
     """x0 in [x0_low, 1], x1 in [0, 1] (a VNN-LIB 2.0 input without bounds is
     read as infinite); unsafe y1 >= 1/2 does not need x0. Either a refusal

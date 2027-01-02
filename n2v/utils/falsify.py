@@ -10,7 +10,10 @@ unsafe set of the property. A method names one attack or a cascade:
   (Croce and Hein 2020)
 - square: a gradient-free random search over blocks of coordinates
   (Andriushchenko et al. 2020), for models whose gradient vanishes
-- strong: random, then apgd, then square
+- linear: linear programs in the region where the network is linear, which
+  bring all rows of an unsafe set together (after Bastani et al. 2016)
+- strong: random, then apgd, then linear if several rows of the unsafe set
+  have to hold together, then square
 - attacks joined by `+`, such as random+pgd: those attacks in that order
 
 The two gradient attacks give a sign the slope of a smooth step, whose
@@ -31,6 +34,7 @@ Usage:
 """
 
 import dataclasses
+import math
 import weakref
 from typing import List, Optional, Tuple, Union
 
@@ -42,7 +46,8 @@ from n2v._budget import check_time
 from n2v.errors import UnsupportedError
 from n2v.sets.halfspace import HalfSpace
 from n2v.specs.types import in_unsafe_region, unsafe_groups
-from n2v.utils.model_preprocessing import model_device, model_number_type, refuse_training_mode
+from n2v.utils.attack import CHOICES, _batched, _linear, _Unsafe, has_joint_rows
+from n2v.utils.model_preprocessing import model_device, model_types, refuse_training_mode
 from n2v.utils.onnx_validate import check_witness
 from n2v.utils.slopes import SIGN_WIDTHS, SearchSlopes
 
@@ -51,10 +56,6 @@ FalsifyResult = Tuple[int, Optional[Tuple[np.ndarray, np.ndarray]]]
 
 # The forms of a property that `unsafe_groups` reads.
 Property = Union[dict, List[dict], HalfSpace, List[HalfSpace]]
-
-# The numpy type of each torch type a model can run in.
-_NUMPY_TYPES = {torch.float64: np.float64, torch.float32: np.float32,
-                torch.float16: np.float16}
 
 # The rows of one batched forward of the random attack.
 _CHUNK = 2048
@@ -80,16 +81,6 @@ class _LargestValue(TorchDispatchMode):
             if isinstance(value, torch.Tensor) and value.untyped_storage().data_ptr() not in given:
                 self.bytes = max(self.bytes, value.untyped_storage().nbytes())
         return out
-
-
-def model_types(model) -> Tuple[torch.dtype, type]:
-    """The model's number type as a torch type and as a numpy type. The
-    attacks draw their points and build their tensors in it."""
-    dtype = model_number_type(model)
-    if dtype not in _NUMPY_TYPES:
-        raise UnsupportedError(
-            f"n2v takes models of the types float64, float32 and float16, got {dtype}")
-    return dtype, _NUMPY_TYPES[dtype]
 
 
 def _checked_box(lb, ub) -> Tuple[np.ndarray, np.ndarray]:
@@ -148,6 +139,12 @@ class _Search:
         _LARGEST.setdefault(self.model, {})[self.shape] = largest.bytes
         return out
 
+    @property
+    def most(self) -> Optional[int]:
+        """The most inputs in one forward, None before the network has been measured."""
+        known = _LARGEST.get(self.model, {}).get(self.shape)
+        return None if known is None else max(1, _ROOM // (_COPIES * known))
+
     def rows(self, X: np.ndarray) -> np.ndarray:
         """The outputs of the flat rows `X`, without a gradient, in as many forwards as the memory asks for. A
         converted graph may refuse a batch of several inputs, and then they go in one by one."""
@@ -155,11 +152,10 @@ class _Search:
             most = 1
         elif X.nbytes * _WIDER <= _ROOM:
             most = len(X)
+        elif self.most is None:
+            return np.concatenate([self.measured(X[:1]), self.rows(X[1:])])
         else:
-            known = _LARGEST.get(self.model, {}).get(self.shape)
-            if known is None:
-                return np.concatenate([self.measured(X[:1]), self.rows(X[1:])])
-            most = max(1, _ROOM // (_COPIES * known))
+            most = self.most
         if 1 < most < len(X):
             return np.concatenate([self.rows(X[start:start + most]) for start in range(0, len(X), most)])
         with torch.no_grad():
@@ -550,12 +546,74 @@ def _falsify_square(
     return 2, None
 
 
-_ATTACKS = {'random': _falsify_random, 'pgd': _falsify_pgd,
-            'apgd': _falsify_apgd, 'square': _falsify_square}
+def _falsify_linear(
+    model: torch.nn.Module,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    property: Property,
+    n_restarts: int = 10,
+    n_steps: int = 50,
+    seed: Optional[int] = None,
+    box: str = 'as_written',
+    **kwargs,  # the options of the other attacks of a cascade
+) -> FalsifyResult:
+    """Search by linear programs (`n2v.utils.linear_search`), after the idea of Bastani et al. 2016.
+
+    Each restart moves a point by a few random changes of its coordinates, and
+    then by up to `n_steps` linear programs, each of which looks for the input
+    that brings all rows of a half-space together where the network is linear.
+
+    Args:
+        model: PyTorch neural network model
+        lb: Lower bounds of the box (any shape matching the model's input)
+        ub: Upper bounds of the box (same shape as lb)
+        property: Property specification (unsafe region)
+        n_restarts: Number of start points (default: 10)
+        n_steps: The most linear programs per restart (default: 50)
+        seed: Seed of the start points and of the random changes
+        box: The box rule, see `falsify`
+
+    Returns:
+        Tuple of (result, counterexample)
+
+    Raises:
+        ValueError: More than `CHOICES` ways to choose one half-space of each group
+    """
+    search = _search(model, lb, ub, property, box)
+    if search is None:
+        return 2, None
+    low, high = search.tensor(search.lb).reshape(1, -1), search.tensor(search.ub).reshape(1, -1)
+    unsafe = _Unsafe([(search.lb, search.ub, search.groups)], torch.float64, search.device)
+    of_set = torch.as_tensor(unsafe.region, device=search.device)
+    generator = torch.Generator(search.device)
+    generator.manual_seed(generator.seed() if seed is None else seed)
+
+    def alone(x):
+        return search.measured(np.reshape(x, (1, -1)))[0]
+
+    def confirm(_, x):
+        y = alone(x)
+        return (x, y) if in_unsafe_region(y, search.groups) else None
+
+    def one_by_one(x):
+        return torch.cat([search.output(row.reshape(1, *search.shape)) for row in x])
+
+    call = _batched(search.model, search.shape, torch.cat([low, high]), alone) or one_by_one
+    for start in range(n_restarts):
+        found = _linear(call, unsafe, of_set, low, high, min(search.most, _CHUNK), start, start, generator,
+                        float('inf'), confirm, search.shape, points=1, steps=n_steps)
+        if found is not None:
+            return 0, found
+    return 2, None
+
+
+_ATTACKS = {'random': _falsify_random, 'pgd': _falsify_pgd, 'apgd': _falsify_apgd,
+            'square': _falsify_square, 'linear': _falsify_linear}
 
 # Available falsification methods: one attack, 'strong' (random, then apgd,
+# then linear for an unsafe set of several rows that have to hold together,
 # then square), or attacks joined by '+', which run in that order.
-METHODS = ['random', 'pgd', 'apgd', 'square', 'strong',
+METHODS = ['random', 'pgd', 'apgd', 'square', 'linear', 'strong',
            'random+pgd', 'random+pgd+apgd', 'random+square', 'random+apgd']
 
 
@@ -565,12 +623,13 @@ class FalsifyConfig:
 
     Attributes:
         method: One of `METHODS`: an attack ('random', 'pgd', 'apgd',
-            'square'), 'strong', or attacks joined by '+', which run in
-            that order.
+            'square', 'linear'), 'strong', or attacks joined by '+', which
+            run in that order.
         n_samples: The draws of 'random'. With 0 the attack draws nothing,
             which leaves a cascade to its other attacks.
-        n_restarts: The starting points of 'pgd' and of 'apgd'.
-        n_steps: The steps from each starting point.
+        n_restarts: The starting points of 'pgd', of 'apgd' and of 'linear'.
+        n_steps: The steps from each starting point. For 'linear' these are
+            the most linear programs.
         step_size: The step of 'pgd' and the first step of 'apgd', one
             number for every coordinate. None is 1 percent ('pgd') or 5
             percent ('apgd') of each side of the box.
@@ -630,7 +689,11 @@ def _falsify_impl(
     options out of `kwargs`."""
     if method not in METHODS:
         raise ValueError(f"Unknown method '{method}'. Available: {METHODS}")
-    names = ('random', 'apgd', 'square') if method == 'strong' else method.split('+')
+    names = method.split('+')
+    if method == 'strong':
+        groups = unsafe_groups(property)
+        joint = has_joint_rows(groups) and math.prod(len(group) for group in groups) <= CHOICES
+        names = ['random', 'apgd', *['linear'] * joint, 'square']
     for name in names:
         result, cex = _ATTACKS[name](model, lb, ub, property, seed=seed, **kwargs)
         if result == 0:
@@ -711,7 +774,7 @@ def falsify(
                   - HalfSpace object
                   - list of HalfSpace objects
         method: One of `METHODS`: an attack ('random', the default, 'pgd',
-            'apgd', 'square'), 'strong', or attacks joined by '+'
+            'apgd', 'square', 'linear'), 'strong', or attacks joined by '+'
         seed: Random seed for reproducibility (default: None)
         assertions: The reader's result with its `assertions`, where the
             rows of the property can accept a point that the text rejects.
@@ -731,6 +794,10 @@ def falsify(
                 - step_size (float): One step for every coordinate
                   (default: 1 % of each side of the box for 'pgd', 5 % as
                   the first step for 'apgd')
+            'linear':
+                - n_restarts (int): Number of start points (default: 10)
+                - n_steps (int): The most linear programs per restart
+                  (default: 50)
             'square':
                 - n_iters (int): Model evaluations (default: 8000)
                 - batch (int): Candidates per forward (default: 256)

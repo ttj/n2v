@@ -75,7 +75,8 @@ The rules of every layer for every set type are listed in the [layer support ref
 | `random+apgd` | Random first, `apgd` if no counterexample found |
 | `random+pgd` | Random first, PGD if no counterexample found |
 | `square` | Gradient-free random search over blocks of coordinates |
-| `strong` | The default: random, then `apgd`, then `square` |
+| `linear` | Linear programs in the linear region around a point, for unsafe sets of several rows that have to hold together |
+| `strong` | The default: random, then `apgd`, then `linear` for unsafe sets of several rows that have to hold together, then `square` |
 
 ### Performance Optimizations
 

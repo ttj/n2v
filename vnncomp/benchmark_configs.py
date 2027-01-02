@@ -19,8 +19,10 @@ Each config has:
     n_rand: Number of random falsification samples.
     falsify_method: Falsification method ('random', 'pgd', 'random+pgd').
         Defaults to 'random+pgd' if not specified.
-    search_seconds: The seconds of a second search in batches on a graphics
-        card, before the long proofs. Without it only a short look comes first.
+    search_seconds: The seconds of a second search in batches, before the long
+        proofs. Without it only a short look comes first. The searches in
+        batches run on a graphics card. With this key they also run on a
+        processor, for unsafe sets of several rows that have to hold together.
 
 For benchmarks with model/property-specific strategies, use get_config()
 which resolves the correct method list based on file names.
@@ -217,31 +219,28 @@ BENCHMARK_CONFIGS = {
     },
 
     'soundnessbench': {
-        # SAT instances — planted/binarized counterexamples. Square (gradient-free)
-        # is what actually cracks the planted CEs (gradients are flat on binarized
-        # nets, so APGD is useless here — same reason sat_relu uses random+square).
-        # The old 'strong' cascade ran random->APGD->Square, and APGD's default
-        # budget consumed the clock on these heavy (~137ms/forward) nets BEFORE
-        # Square ran, so the whole pipeline timed out. Drop APGD (random+square):
-        # A/B-verified this keeps every SAT 'strong' found (0 regressions) at
-        # ~2.5x the speed, so Square runs within budget. n_rand held at 5000 (no
-        # coverage cut); n_iters=20000 mirrors sat_relu.
+        # Most counterexamples here were planted, and twelve rows of the unsafe
+        # set have to hold at one of them together. The networks are ReLU
+        # networks whose slopes are not flat: at random inputs no row has the
+        # slope zero. A gradient step still fails, because it follows one row
+        # or one sum of rows and undoes what it did for the others. Linear
+        # programs weigh all rows against each other (n2v.utils.linear_search).
+        # They run in the searches in batches, for which search_seconds sets
+        # time aside before the long proofs, and once more in the search of
+        # each region. Thousands of samples and of steps without slopes would
+        # take the time of the proofs on these networks.
         'reach_methods': [('split', {}), ('approx', {}), ('exact', {})],
         'search_seconds': 25.0,
-        'n_rand': 5000,
-        'falsify_method': 'random+square',
-        'falsify_kwargs': {'n_iters': 20000},
+        'n_rand': 100,
+        'falsify_method': 'linear',
     },
 
     'soundnessbench_2026': {
-        # 2026 variant. Same fix as soundnessbench: random+square (drop the
-        # budget-eating, gradient-useless APGD) so Square runs on the planted CEs.
-        # A/B-verified 0 regressions vs 'strong', ~2.5x faster.
+        # The same kind of questions with new networks.
         'reach_methods': [('split', {}), ('approx', {}), ('exact', {})],
         'search_seconds': 25.0,
-        'n_rand': 5000,
-        'falsify_method': 'random+square',
-        'falsify_kwargs': {'n_iters': 20000},
+        'n_rand': 100,
+        'falsify_method': 'linear',
     },
 
     'tinyimagenet_2024': {

@@ -242,7 +242,8 @@ The `method` of a `FalsifyConfig` names an attack, or a fixed sequence of attack
 | `'pgd'` | Projected gradient descent. From each of `n_restarts` random starting points (10 by default), it takes `n_steps` steps (50 by default) that move each pixel by a fixed step in the direction that lowers a margin. The margin is at most 0 in the unsafe region, and each step is projected back onto the box. |
 | `'apgd'` | The same descent with a step that starts larger and halves when the margin stops improving. |
 | `'square'` | A search without gradients, for up to `n_iters` model evaluations (8000 by default). Each candidate moves a random share of the pixels to an end of the box or to a random value inside it, and the best candidate so far is kept. The share starts at `p_init` (30 percent by default) and shrinks during the search. |
-| `'strong'` (the default) | `'random'`, then `'apgd'`, then `'square'`. |
+| `'linear'` | Linear programs, up to `n_steps` from each of `n_restarts` starting points. Each one looks for the step that brings all conditions of the unsafe region together, where the network is linear around the present point. It is made for unsafe regions of several conditions that have to hold at the same time. |
+| `'strong'` (the default) | `'random'`, then `'apgd'`, then `'linear'` if several conditions of the unsafe region have to hold at the same time, then `'square'`. |
 | `'random+apgd'`, `'random+pgd'`, `'random+pgd+apgd'`, `'random+square'` | The named attacks in this order. |
 
 A sequence stops at the first attack that finds a counterexample. Other combinations are refused, with the list of the accepted names. The step of `'pgd'` is 1 percent of each side of the box unless `step_size` sets it, so its 50 default steps move a pixel by at most half of its side. With `n_steps=200` the descent found a counterexample. `'apgd'` starts at 5 percent of each side.
