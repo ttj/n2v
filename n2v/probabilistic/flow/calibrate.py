@@ -32,7 +32,7 @@ def compute_guarantee(m: int, ell: int, epsilon: float) -> Tuple[float, float]:
     """
     Compute the double-step probabilistic guarantee.
 
-    Pr[Pr[R_unseen <= threshold] > 1-epsilon] > 1 - betacdf(1-eps, ell, m+1-ell)
+    Pr[Pr[R_unseen <= threshold] >= 1-epsilon] >= 1 - betacdf(1-eps, ell, m+1-ell)
 
     Args:
         m: Calibration set size.

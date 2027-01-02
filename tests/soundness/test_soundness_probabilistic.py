@@ -18,7 +18,9 @@ on, each against an oracle computed here and never by n2v:
   for a correct implementation is at most 1e-6);
 - training and calibration inputs are fresh uniform draws of the input box
   (``TestSampling``);
-- the stated confidence is the binomial tail summed in rationals.
+- the stated confidence is the binomial tail summed in rationals;
+- an answer about several sets carries the share and the confidence of all its
+  probabilistic boxes together (``TestSeveralBoxesAtOnce``).
 
 These properties do not depend on the per-output scale tau. That the coverage
 also holds with many outputs, where it rests on scales that do not read the
@@ -33,8 +35,10 @@ import pytest
 import numpy as np
 from scipy.stats import beta
 
-from n2v.probabilistic import ConformalReachConfig, conformal_reach
-from n2v.sets import Box
+from n2v.probabilistic import (
+    ConformalReachConfig, audited_violation_bound, conformal_reach, nested_violation_bounds)
+from n2v.sets import Box, HalfSpace, ProbabilisticBox
+from n2v.utils.verify_specification import verify_specification
 
 
 # --------------------------------------------------------------------------- #
@@ -359,3 +363,47 @@ class TestSampling:
         train, calib = {tuple(r) for r in x[:t]}, [tuple(r) for r in x[t:]]
         repeated = sum(r in train for r in calib)
         assert repeated == 0, f"{repeated} calibration draws repeat training draws"
+
+
+class TestSeveralBoxesAtOnce:
+    """One answer about several sets says no more than its probabilistic boxes do together."""
+
+    UNSAFE = HalfSpace(np.array([[-1.]]), np.array([-.8]))
+    FIRST = ProbabilisticBox(np.zeros(1), np.full(1, .7), m=200, ell=199, epsilon=.05)
+    SECOND = ProbabilisticBox(np.zeros(1), np.full(1, .6), m=400, ell=399, epsilon=.02)
+
+    def test_largest_share_and_joint_confidence(self):
+        result = verify_specification([self.FIRST, self.SECOND], self.UNSAFE)
+        joint = 1 - (1 - Fraction(self.FIRST.confidence)) - (1 - Fraction(self.SECOND.confidence))
+        assert result.verdict == 'UNSAT' and result.epsilon_total == .05
+        assert joint - Fraction(1, 2**50) < Fraction(result.delta_total) <= joint
+
+    def test_sound_set_next_to_a_box(self):
+        sound = Box(np.zeros(1), np.full(1, .5))
+        result = verify_specification([sound, self.FIRST], self.UNSAFE)
+        assert (result.verdict, result.epsilon_total) == ('UNSAT', .05)
+        assert result.delta_total == self.FIRST.confidence
+
+    def test_no_joint_confidence_is_no_answer(self):
+        weak = ProbabilisticBox(np.zeros(1), np.full(1, .7), m=20, ell=19, epsilon=.08)
+        assert 0 < weak.confidence < .5
+        assert verify_specification([weak, weak], self.UNSAFE).verdict == 'UNKNOWN'
+
+
+class TestTwoCountsTogether:
+    """The limits of two counts from one sample are rounded to the safe side."""
+
+    def test_confidence_lies_between_zero_and_the_exact_value(self):
+        for failure in (.6, .5, .1, 1e-3, 1e-17):
+            confidence = nested_violation_bounds(10, 5, 20, beta=failure).confidence
+            assert 0 <= confidence <= max(0, 1 - 2 * Fraction(failure))
+
+    def test_audited_bound_is_rounded_up(self):
+        rng = np.random.default_rng(0)
+        for _ in range(300):
+            n = int(rng.integers(5, 400))
+            loose, strict = sorted(int(k) for k in rng.integers(0, n + 1, 2))
+            share = float(rng.random())
+            bounds = nested_violation_bounds(strict, loose, n, .01)
+            exact = Fraction(bounds.loose) + Fraction(share) * Fraction(bounds.gap)
+            assert Fraction(audited_violation_bound(strict, loose, n, .01, rho_fp=share)) >= min(1, exact)

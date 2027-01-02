@@ -89,11 +89,15 @@ class VerificationResult:
             known. From
             a direct sampling method, the bound on the probability that a
             random input violates the property, for every verdict. An
-            'UNSAT' on one ProbabilisticBox has the ``epsilon`` of the box.
+            'UNSAT' on a list with a ProbabilisticBox has the largest
+            ``epsilon`` of its boxes: of all outputs that the sets stand
+            for, in any mixture, at most this share lies outside.
         delta_total: Probabilistic dispatch only. Joint confidence:
             ``delta_total = delta_1 * delta_2``. From
-            a direct sampling method, ``1 - beta``. An 'UNSAT' on one
-            ProbabilisticBox has the ``confidence`` of the box.
+            a direct sampling method, ``1 - beta``. An 'UNSAT' on a list
+            with a ProbabilisticBox has the ``confidence`` of the box, and
+            with several boxes one minus the sum of their failure
+            probabilities. Where nothing is left the answer is 'UNKNOWN'.
         n_samples_used: Probabilistic dispatch only. The sample count of
             the largest scenario test that ran (the escalated count where
             a test escalated). For AMLS, the population size times the
@@ -425,13 +429,17 @@ def verify_specification(
     sets = _reach_sets(reach_set)
     groups = unsafe_groups(spec)
     verdict = 'UNSAT' if _unsafe_set_is_missed(groups, sets) else 'UNKNOWN'
+    share = confidence = None
+    boxes = [s for s in sets if isinstance(s, ProbabilisticBox)]
+    if verdict == 'UNSAT' and boxes:
+        # A box holds all but a share of its outputs, so the verdict says as much.
+        share, confidence = ProbabilisticBox.joint_statement(boxes)
+        if confidence <= 0:
+            verdict, share, confidence = 'UNKNOWN', None, None
     if verbose:
         print(f"spec:    {spec_summary(spec)}")
         print(f"verdict: {verdict}")
-    if verdict == 'UNSAT' and len(sets) == 1 and isinstance(sets[0], ProbabilisticBox):
-        # The box holds all but a share of the outputs, so the verdict says as much.
-        return VerificationResult(verdict, epsilon_total=sets[0].epsilon, delta_total=sets[0].confidence)
-    return VerificationResult(verdict=verdict)
+    return VerificationResult(verdict, epsilon_total=share, delta_total=confidence)
 
 
 def _reach_sets(reach_set) -> list:

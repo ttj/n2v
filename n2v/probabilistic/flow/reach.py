@@ -56,7 +56,7 @@ class FlowReachConfig:
     Attributes:
         epsilon: Conformal-layer miscoverage level (a.k.a. α). The
             returned :class:`ProbabilisticSet` carries the guarantee
-            ``Pr[f(x) in set] > 1 - epsilon`` with confidence determined
+            ``Pr[f(x) in set] >= 1 - epsilon`` with confidence determined
             by ``(m, ell)``. Must be in ``(0, 1)``. Default ``0.001``.
 
             *Not* the same as

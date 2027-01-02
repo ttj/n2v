@@ -14,7 +14,7 @@ $$
 
 Read it from the inside out:
 
-- $x \sim \mathcal{U}(X)$ is an input drawn uniformly at random from the input box $X = [l, u]$. The inner probability is the share of such inputs whose output lies in $B$.
+- $x \sim \mathcal{U}(X)$ is an input drawn uniformly at random from the input box $X = [l, u]$. The inner probability is the share of such inputs whose output lies in $B$. The computer draws numbers of the model's own type, so for a 16-bit model the statement is about its 16-bit inputs, spread evenly over $X$.
 - The statement asks that this share be at least $\delta_1 = 1 - \varepsilon$, the coverage of the box. In this chapter $\varepsilon$ is the miscoverage level, not a perturbation radius.
 - The box is built from random samples, so the share is itself random. The outer probability is over the draw of these samples. The share reaches the coverage with probability at least $\delta_2$, the confidence.
 

@@ -8,7 +8,7 @@ Trains a surrogate (``'naive'`` or ``'clipping_block'``) on outputs sampled
 from the input box, then inflates the surrogate's bounding box using the
 conformal rank-``ell`` nonconformity threshold to obtain a probabilistic
 reach set with the guarantee
-``Pr[ Pr[f(x) in box] > 1 - epsilon ] > delta``.
+``Pr[ Pr[f(x) in box] >= 1 - epsilon ] >= delta``.
 
 Works with any model that can be called as ``y = model(x)`` on numpy
 arrays — PyTorch ``nn.Module`` (auto-wrapped), TensorFlow, JAX, ONNX
@@ -213,7 +213,7 @@ def conformal_reach(
     """Probabilistic reachability via surrogate + conformal calibration.
 
     Computes a probabilistic reach set with the guarantee
-    ``Pr[ Pr[f(x) in box] > 1 - epsilon ] > delta``, where ``delta`` is
+    ``Pr[ Pr[f(x) in box] >= 1 - epsilon ] >= delta``, where ``delta`` is
     determined by the rank parameter ``ell`` and the calibration set
     size ``m`` via Beta-binomial conformal inference.
 

@@ -31,7 +31,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from n2v.probabilistic._binomial import binomial_limit, confidence_of
+from n2v.probabilistic._binomial import binomial_limit, confidence_of, float_up
 from n2v.probabilistic._draws import check_dtype, draw_type, draw_uniform, question
 from n2v.probabilistic.conformal_reach import _batched_inference
 from n2v.sets.box import Box
@@ -241,13 +241,15 @@ def nested_violation_bounds(k_strict: int, k_loose: int, n: int, beta: float) ->
     When every violation of the loose specification also violates the strict one,
     the difference of the counts is itself binomial. ``loose`` bounds the loose
     violation probability, ``gap`` the probability of violating only the strict
-    specification, and both hold together with confidence ``1 - 2 * beta``.
+    specification, and both hold together with confidence ``1 - 2 * beta``, which
+    is 0 from ``beta = 0.5`` on.
     """
     if k_loose > k_strict:
         raise ValueError(
             f"the specifications are not nested: k_loose={k_loose} > k_strict={k_strict}")
     return NestedBounds(clopper_pearson_upper(k_loose, n, beta),
-                        clopper_pearson_upper(k_strict - k_loose, n, beta), 1.0 - 2.0 * beta)
+                        clopper_pearson_upper(k_strict - k_loose, n, beta),
+                        max(0.0, -float_up(2 * Fraction(beta) - 1)))
 
 
 def audited_violation_bound(k_strict: int, k_loose: int, n: int, beta: float,
@@ -267,7 +269,7 @@ def audited_violation_bound(k_strict: int, k_loose: int, n: int, beta: float,
     if not 0.0 <= rho_fp <= 1.0:
         raise ValueError(f"rho_fp must be in [0, 1], got {rho_fp}")
     b = nested_violation_bounds(k_strict, k_loose, n, beta)
-    return min(1.0, b.loose + rho_fp * b.gap)
+    return min(1.0, float_up(Fraction(b.loose) + Fraction(rho_fp) * Fraction(b.gap)))
 
 
 # ==================================================================== configs
@@ -631,6 +633,7 @@ def clopper_pearson_reach(
     k = int(outside.sum())
     if k == n:
         raise ValueError("every certification output lies outside the candidate box, so there "
-                         "is nothing to certify; use more training_samples or a larger margin")
+                         "is nothing to certify; use more training_samples or a larger margin. A new "
+                         "seed alone is a further attempt: use beta / R for up to R of them")
     return ProbabilisticBox(lb, ub, m=n, ell=n - k,
                             epsilon=clopper_pearson_upper(k, n, config.beta))

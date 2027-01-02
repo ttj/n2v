@@ -143,7 +143,7 @@ class ProbabilisticSet:
     of hyperrectangular, ellipsoidal, ball, and flow-based reach sets.
 
     Coverage guarantee (conformal inference):
-        ``Pr[ Pr[f(x) in this set] > 1 - epsilon ] > confidence``
+        ``Pr[ Pr[f(x) in this set] >= 1 - epsilon ] >= confidence``
 
     Coordinate-frame contract:
         The set is defined in the coordinates ``score_fn`` operates in.
@@ -164,7 +164,7 @@ class ProbabilisticSet:
         m: Calibration set size.
         ell: Rank parameter (``ell``-th smallest score is used as ``q``).
         epsilon: Miscoverage level — the guarantee is
-            ``Pr[f(x) in set] > 1 - epsilon`` with confidence below.
+            ``Pr[f(x) in set] >= 1 - epsilon`` with confidence below.
         dim: Output dimensionality.
         affine_transform: Optional :class:`AffineTransform` describing
             the per-dim shift+scale relating raw network outputs to the

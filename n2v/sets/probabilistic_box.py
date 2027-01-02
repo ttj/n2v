@@ -29,7 +29,7 @@ class ProbabilisticBox:
     offers the two operations under which its statement still holds, the
     affine map and the sum, and the queries of its bounds. It has none of the
     other operations of a Box, because their result would read as a sound
-    set. verify_specification takes a probabilistic box as it is.
+    set. verify_specification takes a list with a probabilistic box as it is.
 
     Attributes:
         lb: Lower bounds, a column (n, 1)
@@ -243,6 +243,20 @@ class ProbabilisticBox:
         )
 
     @staticmethod
+    def joint_statement(boxes) -> tuple:
+        """The share ``epsilon`` and the confidence with which several boxes hold together.
+
+        All boxes keep their shares at once unless one of them fails, so the
+        confidence is one minus the sum of the failure probabilities, rounded
+        down. In every mixture of their outputs the share outside is then at most
+        the largest one. A confidence of 0 or less says nothing.
+        """
+        exact = 1 - sum(1 - Fraction(box.confidence) for box in boxes)
+        confidence = float(exact)
+        return (max(box.epsilon for box in boxes),
+                float(np.nextafter(confidence, -np.inf)) if confidence > exact else confidence)
+
+    @staticmethod
     def compute_parameters(
         target_coverage: float,
         target_confidence: float,
@@ -296,7 +310,7 @@ def _no_sound_form(operation: str) -> UnsupportedError:
     return UnsupportedError(
         f"ProbabilisticBox has no {operation}: the result would be a sound set, and a "
         f"probabilistic box may miss a fraction epsilon of the outputs. To check a specification, "
-        f"give the box itself to verify_specification.")
+        f"give the box itself to verify_specification, as [box].")
 
 
 def _as_printed(value: float) -> Decimal:
