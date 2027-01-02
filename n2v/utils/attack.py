@@ -4,13 +4,16 @@ A graphics card runs a batch of hundreds of inputs in about the time of one.
 So the gradient descents of `n2v.utils.falsify`, one after the other, become
 one descent of a batch, over all regions of a question together. The rounds
 of descents take turns with rounds of patches, which move random groups of
-inputs to the ends of the box and need no gradients.
+inputs to the ends of the box and need no gradients. Where several rows have
+to hold together, rounds of linear programs (`n2v.utils.linear_search`) join
+them. They need few points, and are of use on a processor as well.
 
 A point that is found only suggests a counterexample. The caller confirms it
 on the original network.
 """
 
 import copy
+import dataclasses
 import logging
 import time
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -18,8 +21,10 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+from n2v._budget import TimeIsUp, check_time, time_limit
 from n2v.sets.halfspace import HalfSpace
-from n2v.utils.falsify import model_types
+from n2v.utils.falsify import CHOICES, has_joint_rows, model_types
+from n2v.utils.linear_search import descend
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +34,6 @@ AttackRegion = Tuple[np.ndarray, np.ndarray, List[List[HalfSpace]]]
 _STEPS = 60                             # of one descent
 _FIRST_BATCH, _LARGEST_BATCH = 32, 4096
 _ROUND = 2.0                            # seconds: a round that takes less may become larger
-_CHOICES = 4096                         # the most choices of one half-space per group, over all regions
 # A descent starts with steps of this share of the box. The rounds take turns.
 _FIRST_STEPS = (0.1, 0.3, 0.03)
 _LAST_STEP = 1e-3
@@ -38,6 +42,9 @@ _CANDIDATES, _SHARE, _SHARE_FALLS = 64, 0.3, 0.97
 _PATCH_STEPS, _PATIENCE = 160, 20       # of one round of patches, and the most without an improvement
 _POINTS, _NEAR = 8, 1e-3                # the descents after it: so many points for each chain, so close to its best
 _FINE = 1e-1                            # and with steps of this size compared with other descents
+_PROGRAMS = 40                          # the most linear programs from one start
+# The linear programs start where a chain of so many steps with fewer candidates ends. The starts take turns.
+_BEFORE, _FEWER = (0, 10, 10, 40), 16
 # How far inside the unsafe set the sum of the violated rows aims. The set can be thinner than the first value.
 _INSIDE = (1e-4, 1e-6)
 
@@ -51,7 +58,7 @@ class _Unsafe:
             choices = [[]]
             for group in groups:
                 choices = [chosen + [h] for chosen in choices for h in group]
-                if len(choices) > _CHOICES:
+                if len(choices) > CHOICES:
                     raise ValueError("too many choices of one half-space per group")
             for chosen in choices:
                 rows.append((np.vstack([h.G for h in chosen]), np.concatenate([np.ravel(h.g) for h in chosen])))
@@ -67,6 +74,7 @@ class _Unsafe:
     def excess(self, y: torch.Tensor, aim: torch.Tensor) -> torch.Tensor:
         """G y - g for each output and each of its sets, (B, sets, rows), at most 0 inside. These are all sets for a
         single region, and else the set that the start aims at."""
+        y = y.to(self.g.dtype)
         if self.one_region:
             return (y @ self.G.flatten(0, 1).T).reshape(len(y), *self.g.shape) - self.g
         return (torch.einsum("bro,bo->br", self.G[aim], y) - self.g[aim])[:, None]
@@ -99,7 +107,8 @@ def _batched(model, shape, points: torch.Tensor, reference: Callable) -> Optiona
 
 
 def attack(model, regions: Sequence[AttackRegion], shape, seconds: float, confirm: Callable, *, reference: Callable,
-           device="cuda", seed: int = 0, patches: int = 3) -> Tuple[Optional[Tuple[int, np.ndarray]], int]:
+           device="cuda", seed: int = 0, patches: int = 3,
+           programs: float = 0.5) -> Tuple[Optional[Tuple[int, np.ndarray]], int]:
     """Move from many points of the regions towards their unsafe sets.
 
     Args:
@@ -115,6 +124,10 @@ def attack(model, regions: Sequence[AttackRegion], shape, seconds: float, confir
         seed: The seed of the starting points.
         patches: Every so many rounds one is a round of patches, the last one
             of them. 1 for patches in every round, 0 for none.
+        programs: The share of the time for rounds of linear programs, which
+            come between the others. 1 for linear programs alone, 0 for none.
+            They are left out when no unsafe set has two rows that have to
+            hold together.
 
     Returns:
         (what `confirm` returned, the number of starts), with None when
@@ -135,30 +148,53 @@ def attack(model, regions: Sequence[AttackRegion], shape, seconds: float, confir
     if call is None:
         logger.info("no search in a batch: the network does not run on one")
         return None, 0
-    batch, starts, round_ = _FIRST_BATCH, 0, 0
+    if not any(has_joint_rows(groups) for _, _, groups in regions):
+        programs = 0
+    exact = _Unsafe(regions, torch.float64, device) if programs else unsafe
+    others = _Rounds(_FIRST_BATCH, _LARGEST_BATCH)
+    linear = _Rounds(_FEWER, _LARGEST_BATCH if torch.device(device).type == "cuda" else _FEWER)
+    starts = 0
     while time.monotonic() < end:
         began = time.monotonic()
+        behind = linear.seconds < programs * (linear.seconds + others.seconds)
+        kind = linear if programs == 1 or behind else others
+        batch, rows, new = kind.batch, unsafe, kind.batch
+        # Each kind of round counts for itself, so that all go through all their step sizes.
+        patched = others.done // patches if patches else 0
+        if kind is linear:
+            search, number, rows, new = _linear, linear.done, exact, max(1, batch // _FEWER)
+        elif patches and others.done % patches == patches - 1:
+            search, number = _patch, patched
+        else:
+            search, number = _descend, others.done - patched
         try:
-            # Each kind of round counts for itself, so that both go through all their step sizes.
-            patched = round_ // patches if patches else 0
-            if patches and round_ % patches == patches - 1:
-                search, number = _patch, patched
-            else:
-                search, number = _descend, round_ - patched
-            found = search(call, unsafe, of_set, lo, hi, batch, starts, number, generator, end, confirm, tuple(shape))
+            found = search(call, rows, of_set, lo, hi, batch, starts, number, generator, end, confirm, tuple(shape))
         except torch.OutOfMemoryError:
             torch.cuda.empty_cache()
             if batch == 1:
                 raise
-            batch = max(1, batch // 2)
-            logger.debug("the batch becomes %d", batch)
+            kind.batch = max(1, batch // 2)
+            logger.debug("the batch becomes %d", kind.batch)
             continue
-        starts, round_ = starts + batch, round_ + 1
+        starts, kind.done = starts + new, kind.done + 1
         if found is not None:
             return found, starts
-        if time.monotonic() - began < _ROUND:
-            batch = min(2 * batch, _LARGEST_BATCH)
+        took = time.monotonic() - began
+        kind.seconds += took
+        if took < _ROUND:
+            kind.batch = min(2 * batch, kind.largest)
     return None, starts
+
+
+@dataclasses.dataclass
+class _Rounds:
+    """The rounds of one kind: the inputs of one forward pass now and at most, and the number and the seconds of the
+    rounds that are over. Linear programs take longer than the other rounds, and a processor is no faster with more of
+    their points at once."""
+    batch: int
+    largest: int
+    done: int = 0
+    seconds: float = 0.0
 
 
 class _Confirm:
@@ -182,36 +218,56 @@ class _Confirm:
         return None
 
 
-def _starts(low, high, round_, on):
-    """Points of the boxes, every second one a corner. In the first round every fourth one is the middle."""
+def _starts(low, high, round_, on, starts=0):
+    """Points of the boxes, every second one a corner. In the first round every fourth one is the middle. `starts`
+    is the number of the first point."""
     where = torch.rand(low.shape, **on)
-    where[1::2] = where[1::2].round()
+    corners = (1 - starts) % 2
+    where[corners::2] = where[corners::2].round()
     if round_ == 0:
-        where[::4] = 0.5
+        where[-starts % 4::4] = 0.5
     return torch.clamp(low + where * (high - low), low, high)
 
 
 def _patch(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end, confirm, shape):
-    """One round of patches (Andriushchenko et al., Square Attack, 2020), and a short descent from where it ends.
+    """One round of patches, and a short descent from where it ends."""
+    on = dict(device=lo.device, dtype=lo.dtype, generator=generator)
+    each = min(_CANDIDATES, batch)
+    answer, x, aim = _chains(call, unsafe, of_set, lo, hi, batch // each, each, _PATCH_STEPS, starts, round_, generator,
+                             end, confirm, shape)
+    if answer is not None:
+        return answer
+    points = min(_POINTS, each)
+    near = torch.arange(len(x), device=lo.device).repeat_interleave(points)
+    away = _NEAR * torch.randn((len(near), x.shape[1]), **on)
+    away[::points] = 0.0
+    low, high = lo[of_set[aim[near]]], hi[of_set[aim[near]]]
+    x = torch.clamp(x[near] + away * (high - low), low, high)
+    return _descend(call, unsafe, of_set, lo, hi, len(x), starts, round_, generator, end, confirm, shape,
+                    (x, aim[near]))
 
-    A chain keeps the best of its candidates. A candidate has new values in a
+
+def _chains(call, unsafe, of_set, lo, hi, chains, each, steps, starts, round_, generator, end, confirm, shape):
+    """Chains of patches (Andriushchenko et al., Square Attack, 2020). Returns (what `confirm` found or None, where
+    the chains end, the set that each aims at).
+
+    A chain keeps the best of its `each` candidates. A candidate has new values in a
     random share of the inputs, mostly ends of the box, and for images half
     of the candidates have them in a square."""
     on = dict(device=lo.device, dtype=lo.dtype, generator=generator)
-    each = min(_CANDIDATES, batch)
-    chains = batch // each
-    aim = torch.arange(starts, starts + chains, device=lo.device) % len(of_set)
+    start = torch.arange(starts, starts + chains, device=lo.device)
+    aim = start % len(of_set)
     low, high = lo[of_set[aim]], hi[of_set[aim]]
     width, changes = high - low, high > low
-    x = _starts(low, high, round_, on)
+    x = _starts(low, high, round_, on, starts)
     # Half of the chains go for the worst row, the others for the sum of the violated ones.
-    total = torch.arange(chains, device=lo.device) % 2 == 1
+    total = start % 2 == 1
     offer = _Confirm(confirm, len(lo), x)
     chain = torch.arange(chains, device=lo.device).repeat_interleave(each)
     kind = torch.arange(len(chain), device=lo.device) % 4
-    best, last = torch.full((chains,), torch.inf, dtype=x.dtype, device=x.device), 0
+    best, last = torch.full((chains,), torch.inf, dtype=unsafe.g.dtype, device=x.device), 0
     with torch.no_grad():
-        for step in range(_PATCH_STEPS):
+        for step in range(steps):
             if time.monotonic() > end or step - last > _PATIENCE:
                 break
             tried, allowed = x[chain], changes[chain]
@@ -229,7 +285,7 @@ def _patch(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end, 
             margin = excess.amax(2).amin(1)
             answer = offer(tried, margin, of_set[aim[chain]])
             if answer is not None:
-                return answer
+                return answer, x, aim
             goal = torch.where(total[chain], excess.clamp_min(0).sum(2).amin(1), margin)
             least, number = torch.nan_to_num(goal, nan=torch.inf).reshape(chains, each).min(1)
             better = least < best
@@ -237,13 +293,32 @@ def _patch(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end, 
                 last = step
                 pick = torch.arange(chains, device=lo.device) * each + number
                 x, best = torch.where(better[:, None], tried[pick], x), torch.where(better, least, best)
-    points = min(_POINTS, each)
-    near = torch.arange(chains, device=lo.device).repeat_interleave(points)
-    away = _NEAR * torch.randn((len(near), x.shape[1]), **on)
-    away[::points] = 0.0
-    x = torch.clamp(x[near] + away * width[near], low[near], high[near])
-    return _descend(call, unsafe, of_set, lo, hi, len(x), starts, round_, generator, end, confirm, shape,
-                    (x, aim[near]))
+    return None, x, aim
+
+
+def _linear(call, unsafe, of_set, lo, hi, batch, starts, round_, generator, end, confirm, shape, points=None,
+            steps=_PROGRAMS):
+    """One round of linear programs (`n2v.utils.linear_search`) from where short chains of patches end. At most
+    `batch` inputs or rows go through the network at once."""
+    each = min(_FEWER, batch)
+    answer, x, aim = _chains(call, unsafe, of_set, lo, hi, points or batch // each, each,
+                             _BEFORE[round_ % len(_BEFORE)], starts, round_, generator, end, confirm, shape)
+    left = end - time.monotonic()
+    if answer is not None or left <= 0:
+        return answer
+    region, offer = of_set[aim], _Confirm(confirm, len(lo), x)
+    if unsafe.one_region:       # every second start goes to the set that is nearest
+        with torch.no_grad():
+            nearest = unsafe.excess(call(x), aim).amax(2).argmin(1)
+        aim = torch.where(torch.arange(starts, starts + len(x), device=lo.device) % 2 == 0, nearest, aim)
+    try:
+        with time_limit(None if left == float('inf') else left):
+            return descend(call, unsafe.G[aim], unsafe.g[aim], x, lo[region], hi[region],
+                           lambda points, margin, number: offer(points, margin, region[number]),
+                           steps=steps, most=batch)[0]
+    except TimeIsUp:
+        check_time()        # the limit around this search
+        return None
 
 
 def _squares(here, new, square, share, shape, on):

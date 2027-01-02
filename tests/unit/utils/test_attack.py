@@ -1,10 +1,15 @@
 """The search for counterexamples from many starts at once (`n2v.utils.attack`), on the processor."""
 
+import time
+import types
+
 import numpy as np
 import pytest
 import torch
 
+from n2v._budget import TimeIsUp, time_limit
 from n2v.sets.halfspace import HalfSpace
+from n2v.utils import linear_search
 from n2v.utils import attack as module
 from n2v.utils.attack import _batched, _squares, _Unsafe, attack
 
@@ -255,6 +260,72 @@ def test_both_kinds_of_rounds_use_all_their_step_sizes(monkeypatch):
     for name, seen in numbers.items():
         assert seen[:20] == list(range(20)), name
     assert abs(len(numbers["_descend"]) - 2 * len(numbers["_patch"])) <= 2
+
+
+# ---------------------------------------------------------------------------
+# The rounds of linear programs
+# ---------------------------------------------------------------------------
+
+
+def _close(model, inputs, width, seed=0):
+    """A region in which every output has to come within `width` of the outputs of one hidden input."""
+    lb, ub = -np.ones(inputs), np.ones(inputs)
+    hidden = _reference(model, (inputs,))(np.random.default_rng(seed).uniform(lb, ub))
+    rows = np.vstack([np.eye(len(hidden)), -np.eye(len(hidden))])
+    return lb, ub, [[HalfSpace(rows, (rows @ hidden + width).reshape(-1, 1))]]
+
+
+@pytest.mark.parametrize("programs", [1, 0.5])
+def test_linear_programs_find_a_thin_solution(programs):
+    """In the second of two regions. The descents alone do not come this close."""
+    model = _network(1, inputs=20, outputs=6)
+    lb, ub, groups = _close(model, 20, 1e-9)
+    regions = [(lb, ub, [[HalfSpace(h.G, h.g - 50.0) for h in groups[0]]]), (lb, ub, groups)]
+    found, starts = _run(model, regions, (20,), programs=programs)
+    assert found is not None and found[0] == 1 and starts > 0
+    assert _run(model, regions, (20,), programs=0, seconds=0.5)[0] is None
+
+
+def _rounds(monkeypatch, regions, seconds, costs, **options):
+    """The names of the rounds that a search would take, each of them with the seconds `costs` of a clock of its own."""
+    clock, ran = [0.0], []
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    for name, cost in costs.items():
+        def one(*a, name=name, cost=cost, **k):
+            ran.append(name)
+            clock[0] += cost
+        monkeypatch.setattr(module, name, one)
+    _run(_network(), regions, seconds=seconds, **options)
+    return ran
+
+
+def test_the_share_of_the_time_for_linear_programs(monkeypatch):
+    """Half of it by default, whatever a round takes, after the first round of descents."""
+    two = [(-np.ones(3), np.ones(3), [[_half([1, 0], [0])], [_half([0, 1], [0])]])]
+    one = [(-np.ones(3), np.ones(3), [[_half([1, 0], [0]), _half([0, 1], [0])]])]
+    costs = {"_descend": 1.0, "_patch": 1.0, "_linear": 4.0}
+    ran = _rounds(monkeypatch, two, 800.0, costs)
+    assert ran[:2] == ["_descend", "_linear"] and abs(ran.count("_linear") - 100) <= 2
+    assert set(_rounds(monkeypatch, two, 20.0, costs, programs=1)) == {"_linear"}
+    assert "_linear" not in _rounds(monkeypatch, two, 20.0, costs, programs=0)
+    assert "_linear" not in _rounds(monkeypatch, one, 20.0, costs)      # one of two rows is enough
+
+
+def test_the_limit_holds_inside_a_linear_program(monkeypatch):
+    """The limit of the search ends it without an answer, and the limit of a caller goes up to the caller."""
+    model, solve = _network(1, inputs=20, outputs=6), linear_search.solve_lp
+    lb, ub, groups = _close(model, 20, 0.0)
+    regions = [(lb, ub, [[HalfSpace(h.G, h.g - 1.0) for h in groups[0]]])]
+
+    def slow(*args, **options):
+        time.sleep(0.2)
+        return solve(*args, **options)
+    monkeypatch.setattr(linear_search, "solve_lp", slow)
+    began = time.monotonic()
+    assert _run(model, regions, (20,), seconds=0.5, programs=1)[0] is None
+    with pytest.raises(TimeIsUp), time_limit(0.5):
+        _run(model, regions, (20,), seconds=60.0, programs=1)
+    assert time.monotonic() - began < 4.0
 
 
 def test_a_square_is_one_square_in_every_channel():

@@ -80,8 +80,8 @@ REACH = {
 FALSIFY = {
     "method": ("a name of the method table", "The attacks of the search, run in order up to the first counterexample."),
     "n_samples": ("an integer of at least 0", "The uniform draws of the attack 'random'. With 0 it draws nothing."),
-    "n_restarts": ("an integer of at least 0", "The starting points of 'pgd' and of 'apgd'."),
-    "n_steps": ("an integer of at least 0", "The steps of 'pgd' and of 'apgd' from each starting point."),
+    "n_restarts": ("an integer of at least 0", "The starting points of 'pgd', of 'apgd' and of 'linear'."),
+    "n_steps": ("an integer of at least 0", "The steps of 'pgd' and of 'apgd' from each starting point, and the most linear programs of 'linear'."),
     "step_size": ("`None`, or a positive number",
                   "The step of 'pgd' and the first step of 'apgd', one number for every input. `None` is 1 percent ('pgd') or 5 percent ('apgd') of each side of the box."),
     "n_iters": ("an integer of at least 0", "The most model evaluations of 'square'."),
@@ -94,6 +94,7 @@ ATTACKS = {
     "pgd": "projected gradient descent on the margin of the unsafe region, from `n_restarts` uniform starting points, `n_steps` steps each",
     "apgd": "projected gradient descent whose step halves when the margin stops improving (Auto-PGD)",
     "square": "a random search without gradients: each candidate sets a random share of the inputs to the ends of the box or to uniform values inside it, and each improvement is kept (adapted from the Square Attack)",
+    "linear": "linear programs that bring all rows of the unsafe region together, each in the region around a point where a ReLU network is linear, from `n_restarts` starting points, at most `n_steps` programs each",
 }
 
 CONFORMAL = {
@@ -202,9 +203,12 @@ def check_relations():
     raise SystemExit("n2v.reach accepted a ReachConfig of another method")
 
 
-def cascade(method):
-    """The attacks that `method` names, in the order the page states."""
-    return ["random", "apgd", "square"] if method == "strong" else method.split("+")
+def cascade(method, joint=True):
+    """The attacks that `method` names, in the order the page states. `joint` is whether several rows of the unsafe
+    region have to hold together."""
+    if method == "strong":
+        return ["random", "apgd", "linear", "square"] if joint else ["random", "apgd", "square"]
+    return method.split("+")
 
 
 def check_cascades():
@@ -216,10 +220,12 @@ def check_cascades():
     falsify_module._ATTACKS.update(stand_ins)
     try:
         for method in FALSIFY_METHODS:
-            ran.clear()
-            falsify_module._falsify_impl(None, np.zeros(1), np.ones(1), None, method=method)
-            if ran != cascade(method):
-                raise SystemExit(f"method {method!r} ran {ran}")
+            for rows in (1, 2):
+                ran.clear()
+                unsafe = n2v.HalfSpace(np.ones((rows, 1)), np.zeros(rows))
+                falsify_module._falsify_impl(None, np.zeros(1), np.ones(1), unsafe, method=method)
+                if ran != cascade(method, rows > 1):
+                    raise SystemExit(f"method {method!r} ran {ran}")
     finally:
         falsify_module._ATTACKS.update(saved)
 
@@ -269,6 +275,8 @@ def main():
             text = ATTACKS[parts[0]]
         else:
             text = ", then ".join(f"'{part}'" for part in parts)
+        if method == "strong":
+            text = text.replace("'linear'", "'linear' if several rows of the unsafe region have to hold together")
         rows.append(f"| `'{method}'` | {text} |")
     write(out_dir, "settings_falsify_methods.md", "\n".join(rows) + "\n")
 
