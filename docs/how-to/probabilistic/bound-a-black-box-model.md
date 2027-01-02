@@ -33,7 +33,7 @@ print(pbox.get_guarantee_string())
 ```text
 ProbabilisticBox(dim=2, coverage=0.9990, confidence=0.9969, m=8000, ℓ=7999, ε=0.001)
 lower [-1.77  -1.572] upper [2.439 1.968]
-With 99.69% confidence, at least 99.90% of outputs are contained in this set
+With 99.69% confidence, at least 99.90% of outputs are contained in this set, for inputs drawn like the samples
 ```
 
 The result is an [`n2v.ProbabilisticBox`](#n2v.ProbabilisticBox): a box of outputs with a coverage and a confidence.

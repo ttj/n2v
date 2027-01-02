@@ -231,13 +231,15 @@ class ProbabilisticBox:
         """
         The statement of the box as a sentence.
 
-        The two percentages are cut off after two decimals and never rounded
-        up, so the sentence states no more than the box does.
+        It is about random inputs with the distribution of the samples from
+        which the box was built. The methods of n2v draw them uniformly from
+        the input box. The two percentages are cut off after two decimals and
+        never rounded up, so the sentence states no more than the box does.
         """
         return (
             f"With {_cut_off(100 * _as_printed(self.confidence), 2)}% confidence, "
             f"at least {_cut_off(100 * _as_printed(self.coverage), 2)}% of outputs are "
-            f"contained in this set"
+            f"contained in this set, for inputs drawn like the samples"
         )
 
     @staticmethod
