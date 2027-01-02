@@ -39,7 +39,7 @@ The verdict is `SAT`, and the counterexample is the corner, whose output 1 is 2.
 
 ## Why it works
 
-Without a config the search runs the attacks `'strong'`: 500 inputs drawn uniformly from the box, then projected gradient descent from 10 random starting points with 50 steps each, whose length halves when the search stops improving, then a search without gradients with at most 8000 runs of the model. Gradient descent lowers a margin of the output that is at most 0 exactly inside the unsafe region, which leads it to the corner that the samples miss.
+Without a config the search runs the attacks `'strong'`: 500 inputs drawn uniformly from the box, then projected gradient descent from 10 random starting points with 50 steps each, whose length halves when the search stops improving, then a search without gradients with at most 8000 runs of the model. When several rows of the unsafe region have to hold together, linear programs come before the last one. Gradient descent lowers a margin of the output that is at most 0 exactly inside the unsafe region, which leads it to the corner that the samples miss.
 
 A point that an attack finds is run through the model again alone, at batch size 1 and in the model's own number type. It is returned only when that output lies in the unsafe region, with no tolerance. So a `SAT` is a real counterexample of the model. The search only looks for counterexamples. When it finds nothing the verdict is `UNKNOWN`, and `n2v.falsify` never answers `UNSAT`. The result is the same [`n2v.VerifyResult`](#n2v.VerifyResult) that [`n2v.verify`](#n2v.verify) returns, with one stage.
 
@@ -65,10 +65,11 @@ square  SAT
 | `'pgd'` | Projected gradient descent, with signed gradient steps down the margin of the unsafe region, each step projected back onto the box |
 | `'apgd'` | The same descent with a step that halves when the margin has not improved for a while |
 | `'square'` | A search without gradients, where each candidate sets a random share of the inputs to the ends of the box or to uniform values inside it, and what improves the margin is kept. It suits models whose gradient vanishes. |
-| `'strong'` (the default) | `'random'`, then `'apgd'`, then `'square'`, up to the first counterexample |
+| `'linear'` | Linear programs that bring all rows of the unsafe region together, each in the region around a point where a ReLU network is linear. It suits unsafe regions of several rows that have to hold at the same time. |
+| `'strong'` (the default) | `'random'`, then `'apgd'`, then `'linear'` if several rows of the unsafe region have to hold together, then `'square'`, up to the first counterexample |
 | `'random+apgd'`, `'random+pgd'`, `'random+pgd+apgd'`, `'random+square'` | These attacks in this order, up to the first counterexample |
 
-These nine names are the only ones accepted. Another name, such as `'pgd+square'`, is refused with the list.
+These ten names are the only ones accepted. Another name, such as `'pgd+square'`, is refused with the list.
 
 ## Set the budget
 
@@ -77,8 +78,8 @@ Each attack reads its own fields of the `FalsifyConfig`:
 | Field | Default | Read by | Meaning |
 |---|---|---|---|
 | `n_samples` | 500 | `'random'` | The number of inputs drawn. 0 draws none. |
-| `n_restarts` | 10 | `'pgd'`, `'apgd'` | The number of starting points |
-| `n_steps` | 50 | `'pgd'`, `'apgd'` | The steps from each starting point |
+| `n_restarts` | 10 | `'pgd'`, `'apgd'`, `'linear'` | The number of starting points |
+| `n_steps` | 50 | `'pgd'`, `'apgd'`, `'linear'` | The steps from each starting point. A step of `'linear'` is one linear program, and it takes fewer when they stop helping. |
 | `step_size` | `None` | `'pgd'`, `'apgd'` | One step for every coordinate. `None` is 1 percent of each side of the box for `'pgd'`, and 5 percent as the first step of `'apgd'`. |
 | `n_iters` | 8000 | `'square'` | The most model evaluations |
 | `batch` | 256 | `'square'` | The candidates of one forward pass |
@@ -98,6 +99,23 @@ step_size=0.5: SAT
 ```
 
 ## Variations
+
+**Several rows at once.** An unsafe region can ask for a narrow range of every output. The signed steps of gradient descent jump between its rows, and `'linear'` handles them together:
+
+```python
+target = np.array([1.0, 0.5])
+rows = np.vstack([np.eye(2), -np.eye(2)])
+close = n2v.Spec.from_box(lb, ub, n2v.HalfSpace(rows, rows @ target + 1e-4))
+for method in ("random", "pgd", "square", "linear"):
+    print(f"{method:7s}", n2v.falsify(model, close, n2v.FalsifyConfig(method=method)).verdict)
+```
+
+```text
+random  UNKNOWN
+pgd     UNKNOWN
+square  UNKNOWN
+linear  SAT
+```
 
 **Inside `n2v.verify`.** A `FalsifyConfig` in the stages of [`n2v.verify`](#n2v.verify) runs the search with these options as one stage: `n2v.verify(model, spec, methods=(n2v.FalsifyConfig(n_restarts=30), "approx"))`. [How to verify a specification](verify-a-specification.md) shows the stages.
 

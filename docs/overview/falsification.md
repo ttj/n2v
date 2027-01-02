@@ -38,11 +38,19 @@ where the step $\eta$ is 1 percent of each side of the box unless `step_size` gi
 
 **A search without gradients** (`'square'`) starts from a uniform point of the box. In each round it builds `batch` candidates (256 by default) from the best point so far. Each candidate changes its own block of coordinates, chosen at random, with probability one half to ends of the box (each coordinate to its lower or its upper end) and otherwise to uniform values inside the box. The block holds a share `p_init` of the coordinates at first (0.3 by default), and the share falls in proportion to the budget spent, to no less than 2 percent. The candidate with the smallest margin replaces the best point when its margin is smaller. The search stops after `n_iters` runs of the model (8000 by default). It needs no gradient, so it also works on networks whose gradient is zero almost everywhere or points the wrong way.
 
+**Linear programs** (`'linear'`) are for unsafe regions of several rows that have to hold together, such as "every output lies within 0.01 of its target". A descent follows one row, the worst one, and its next step can undo what this step gained. And a step by signs moves every input towards an end of its range, while the inputs that meet many rows often lie partly inside. Around almost every input a ReLU network is linear, so there one linear program weighs all rows against each other. With the excess $e = G f(x) - g$ and the slopes $J = G \, \nabla f(x)$ at the present point, it is
+
+$$
+\min_{t,\, d} \ t \qquad \text{subject to} \qquad e + J d \le t, \quad l \le x + d \le u, \quad |d| \le r\,(u - l),
+$$
+
+with every comparison taken entry by entry. The network is then run at eleven points along the step $d$, and the best one is the start of the next program. Where a ReLU changes its sign before the end of the step, the slopes beyond that point join the next program. The size $r$ grows after a good step and shrinks after a bad one. The search takes `n_restarts` starting points (10 by default), moves most of them by a few random changes first, and solves up to `n_steps` programs from each (50 by default). It ends a descent earlier when the steps stop helping. On a network with smooth layers a program describes the network only near the present point, and the steps get shorter. The idea of a search by linear programs in the linear region around an input is from Bastani et al. (2016).
+
 ## How the attacks combine
 
-The method is `'strong'` (the default), which runs `'random'`, then `'apgd'`, then `'square'`, or one of these attacks or `'pgd'` alone, or one of the combinations `'random+apgd'`, `'random+pgd'`, `'random+pgd+apgd'` and `'random+square'`. The attacks of a combination run in the order written and stop at the first counterexample. Each one is started with the same seed, so a search is repeatable.
+The method is `'strong'` (the default), which runs `'random'`, then `'apgd'`, then `'linear'` if the unsafe region has several rows that have to hold together, then `'square'`, or one of these attacks or `'pgd'` alone, or one of the combinations `'random+apgd'`, `'random+pgd'`, `'random+pgd+apgd'` and `'random+square'`. The attacks of a combination run in the order written and stop at the first counterexample. Each one is started with the same seed, so a search is repeatable.
 
-The order puts the cheap, broad attack first. Sampling settles a specification whose unsafe inputs fill a visible share of the box. A descent then walks into unsafe inputs that are too few to be hit by chance. The search without gradients comes last. It can need the most runs of the model, and it finds counterexamples where the gradient vanishes or leads the descent into a dead end. On the tiny network, with seeds 0, 1 and 2 and the default budgets, the attacks found a counterexample this many times:
+The order puts the cheap, broad attack first. Sampling settles a specification whose unsafe inputs fill a visible share of the box. A descent then walks into unsafe inputs that are too few to be hit by chance. Linear programs bring several rows together that the descent keeps jumping between. The search without gradients comes last. It can need the most runs of the model, and it finds counterexamples where the gradient vanishes or leads the descent into a dead end. On the tiny network, with seeds 0, 1 and 2 and the default budgets, the attacks found a counterexample this many times:
 
 | Attack | $c = 2.0$ | $c = 2.49$ | $c = 2.75$ |
 |---|---|---|---|
@@ -50,6 +58,7 @@ The order puts the cheap, broad attack first. Sampling settles a specification w
 | `'pgd'` | 3 of 3 | 3 of 3 | 0 of 3 |
 | `'apgd'` | 3 of 3 | 3 of 3 | 0 of 3 |
 | `'square'` | 3 of 3 | 3 of 3 | 0 of 3 |
+| `'linear'` | 3 of 3 | 3 of 3 | 0 of 3 |
 | `'random+apgd'` | 3 of 3 | 3 of 3 | 0 of 3 |
 | `'strong'` | 3 of 3 | 3 of 3 | 0 of 3 |
 
@@ -81,3 +90,7 @@ The search draws its points from the box of each input region.
 - [How to search for a counterexample](../how-to/verification/search-for-a-counterexample.md): the attacks and their settings in code.
 - [Settings](../reference/settings.md): every field of `FalsifyConfig` with its default.
 - [Glossary](../reference/glossary.md#counterexample): counterexample, falsification and the other terms of this chapter.
+
+## References
+
+- Bastani, O., Ioannou, Y., Lampropoulos, L., Vytiniotis, D., Nori, A., Criminisi, A. "Measuring Neural Net Robustness with Constraints." *NeurIPS 2016*. [arXiv:1605.07262](https://arxiv.org/abs/1605.07262).
