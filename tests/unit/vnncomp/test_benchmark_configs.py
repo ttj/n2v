@@ -237,21 +237,21 @@ def _resolved():
 
 
 # The keyword arguments each attack of ``n2v.utils.falsify`` reads, from the
-# signatures of ``_falsify_pgd``, ``_falsify_apgd`` and ``_falsify_square``
+# signatures of ``_falsify_pgd``, ``_falsify_apgd``, ``_falsify_square`` and ``_falsify_linear``
 # (``random`` reads only ``n_samples``, which the runner passes itself).
 _KNOBS_READ = {"random": set(),
                "pgd": {"n_restarts", "n_steps", "step_size"},
                "apgd": {"n_restarts", "n_steps", "step_size"},
-               "square": {"n_iters", "batch", "p_init"}}
-_LEGS = {"strong": ["random", "apgd", "square"]}
+               "square": {"n_iters", "batch", "p_init"},
+               "linear": {"n_restarts", "n_steps"}}
+_LEGS = {"strong": ["random", "apgd", "linear", "square"]}
 
 
 def test_every_configured_falsifier_knob_reaches_an_attack_that_reads_it():
     """For every resolved configuration, the runner's whitelist passes each
     configured falsifier knob on unchanged, and some attack of the
     configured method reads it. Catches a knob the runner drops (sat_relu's
-    and soundnessbench's Square budget ``n_iters`` then never reaches the
-    attack) and a knob configured for a method that ignores it."""
+    Square budget ``n_iters`` then never reaches the attack) and a knob configured for a method that ignores it."""
     for name, cfg in _resolved():
         knobs = cfg['falsify_kwargs']
         assert R._whitelist_falsify_kwargs(knobs) == knobs, name

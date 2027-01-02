@@ -93,6 +93,30 @@ def test_without_a_card_the_stage_does_not_run(net, tmp_path, alone, monkeypatch
     assert "batched search" not in [s["method"] for s in answer["stages"]]
 
 
+def _two_rows(tmp_path):
+    """Unsafe is 0.3 <= y <= 0.3001: two rows that have to hold together."""
+    path = tmp_path / "two.vnnlib"
+    path.write_text("(declare-const X_0 Real)\n(declare-const X_1 Real)\n(declare-const Y_0 Real)\n"
+                    + "".join(f"(assert (>= X_{i} -1.0))\n(assert (<= X_{i} 1.0))\n" for i in (0, 1))
+                    + "(assert (>= Y_0 0.3))\n(assert (<= Y_0 0.3001))\n")
+    return str(path)
+
+
+def test_linear_programs_need_no_card(net, tmp_path, alone, monkeypatch):
+    """A category that sets time aside for the search gets it on the processor as well, for rows that have to hold
+    together."""
+    monkeypatch.setattr(R, "_card_for_the_search", lambda: None)
+    monkeypatch.setattr(R, "get_config", lambda *a, **k: {"reach_methods": [], "n_rand": 1, "search_seconds": 5.0})
+    given, search = [], R.attack
+    monkeypatch.setattr(R, "attack", lambda *a, **k: (given.append((k["device"], k["programs"])), search(*a, **k))[1])
+    answer = R.verify_instance(net, _two_rows(tmp_path), "any")
+    assert answer["result"] == "sat" and given == [("cpu", 1)]
+    assert 0.3 <= replay_onnx(net, _point(answer), (1, 2))[0].item() <= np.float32(0.3001)
+    given.clear()
+    R.verify_instance(net, _spec(tmp_path, (BOX, -0.01)), "any")        # a single row
+    assert not given
+
+
 @pytest.mark.parametrize("threshold,result", [(-0.01, "unsat"), (0.01, "sat")])
 def test_the_engine_comes_before_the_search_from_single_points(net, tmp_path, alone, monkeypatch, threshold, result):
     config = {"reach_methods": [("split", {}), ("approx", {})], "n_rand": 1}
