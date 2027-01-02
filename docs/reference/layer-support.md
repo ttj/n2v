@@ -132,7 +132,7 @@ check_support names the rule of a layer type. Some rules refuse a layer of their
 | GlobalAvgPool | `nn.AdaptiveAvgPool2d` whose output size divides the image into equal blocks (output 2 on a 4 x 4 image) | An output size that does not (output 3 on a 4 x 4 image) |
 | Pad | Pads of 0 or more | A negative pad (`nn.ZeroPad2d(-1)`) |
 | ReduceMax, ReduceMin, ReduceProd, ReduceLogSumExp | A reduction over axes of size 1, where it returns its input | A reduction over an axis of size 2 or more |
-| Exp | A set whose entries are all at most 709 | An entry that can be above 709, where exp is above every float64 number |
+| Exp | A set whose entries are all at most 709. In a network of float32 or bfloat16 numbers at most 88.7, and of float16 numbers at most 11.08 | An entry that can be above that, where exp is above every number of the type and the network returns inf |
 | Log | A set whose entries are all above 0 | An entry that can be 0 or negative |
 | ELU | `alpha` of 0 or more | A negative `alpha` |
 | CELU | `alpha` above 0 | Another `alpha` |

@@ -36,7 +36,7 @@ from n2v.reachability.layers.mish import MISH
 from n2v.reachability.layers.silu import SILU
 from n2v.reachability.layers.softplus import LOG_SIGMOID, _softplus
 from n2v.reachability.layers.softsign import SOFTSIGN
-from n2v.reachability.rule import NodeInputs
+from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets import Box, ImplicitStar, Star, Zono
 from tests._oracles import interval_proof as proof
 from tests.contracts.test_smooth_rounding import _input, _with_its_input
@@ -285,6 +285,20 @@ def test_the_library_is_as_accurate_as_assumed(name, bounds, exact, points):
     assert np.all(high - low <= 2.0 ** -47 * np.abs(high) + 4e-323)
 
 
+@pytest.mark.parametrize("bounds,library,allowed", [
+    (exp_bounds, np.exp, 2.0 ** -50), (expm1_bounds, np.expm1, 2.0 ** -49), (log_bounds, np.log, 2.0 ** -49),
+    (log1p_bounds, np.log1p, 2.0 ** -49), (MISH.enclosure, MISH.value, 2.0 ** -48)],
+    ids=["exp", "expm1", "log", "log1p", "Mish"])
+def test_the_allowance_is_in_the_bounds(bounds, library, allowed):
+    """The library of this machine is closer than what is assumed, so no value shows a missing allowance. Another
+    library may be off by all of it, to both sides."""
+    x = np.random.default_rng(4).uniform(0.01, 3.0, 500) * (-1.0 if library is np.expm1 else 1.0)
+    (low, high), value = bounds(x), library(x)
+    for a, v, b in zip(low, value, high):
+        room = Fraction(allowed) * abs(Fraction(float(v)))
+        assert Fraction(float(a)) <= Fraction(float(v)) - room and Fraction(float(v)) + room <= Fraction(float(b))
+
+
 @pytest.mark.parametrize("name", list(LAYERS))
 def test_the_bounds_and_the_band_are_close(name):
     """Not a soundness test. The bounds of a Box are those of f on a grid up to 1 %. The band of a Zono around the
@@ -385,21 +399,48 @@ def test_a_rounding_radius_that_reaches_the_switch_gets_the_jump(kind):
 # --------------------------------------------------------------------------- #
 # Ranges and settings without an answer                                         #
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("kind", KINDS)
+def _reached(layer, kind, lo, hi, **node):
+    """The set that the rule gives for [lo, hi], also for an ImplicitStar and with the band of a Star."""
+    given = ImplicitStar.from_box([lo], [hi]) if kind == "ImplicitStar" else _input("Star" if kind == "band" else kind,
+                                                                                   lo, hi)
+    options = RuleOptions(smooth_method="band" if kind in ("band", "ImplicitStar") else "standard")
+    return reach_layer(layer, [given], "approx", node=NodeInputs(**node), options=options)[0]
+
+
+@pytest.mark.parametrize("kind", KINDS + ("ImplicitStar", "band"))
 @pytest.mark.parametrize("lo,hi", [(-0.1, 1.0), (0.0, 1.0), (-2.0, -1.0), (0.0, 0.0)])
 def test_log_refuses_a_range_that_is_not_positive(lo, hi, kind):
     """The network returns nan or -inf there."""
     with pytest.raises(UnsupportedError, match="Log of a set whose entry 0 reaches down to .*positive"):
-        reach_layer(OnnxFunction("Log"), [_input(kind, lo, hi)], "approx")
+        _reached(OnnxFunction("Log"), kind, lo, hi)
 
 
-@pytest.mark.parametrize("kind", KINDS)
-def test_exp_refuses_a_value_above_every_float64_number(kind):
+@pytest.mark.parametrize("kind", KINDS + ("ImplicitStar", "band"))
+@pytest.mark.parametrize("dtype,limit", [(None, 709.0), ("float64", 709.0), ("float32", 88.7), ("bfloat16", 88.7),
+                                         ("float16", 11.08)])
+def test_exp_refuses_a_value_above_every_number_of_the_type(dtype, limit, kind):
+    """A network of this type returns inf for such a value, and no set holds that."""
+    if dtype is not None:
+        assert torch.exp(torch.tensor([limit, 1.01 * limit], dtype=getattr(torch, dtype))).isinf().tolist() == [
+            False, True]
     with pytest.raises(UnsupportedError, match="Exp of a set whose entry 0 reaches up to"):
-        reach_layer(OnnxFunction("Exp"), [_input(kind, 0.0, 710.0)], "approx")
-    out, = reach_layer(OnnxFunction("Exp"), [_input(kind, 708.0, 709.0)], "approx")
-    low, high = (out.lb, out.ub) if kind == "Box" else out.bounds()
-    assert low.item() <= math.exp(708.0) and math.exp(709.0) <= high.item() < np.inf
+        _reached(OnnxFunction("Exp"), kind, 0.0, limit + 0.01, dtype=dtype)
+    out = _reached(OnnxFunction("Exp"), kind, limit - 1.0, limit, dtype=dtype)
+    low, high = (np.ravel(end)[0] for end in ((out.lb, out.ub) if kind == "Box" else out.bounds()))
+    assert low <= math.exp(limit - 1.0) and math.exp(limit) <= high < np.inf
+
+
+@pytest.mark.parametrize("method", ["approx", "backward"])
+def test_a_network_whose_values_leave_the_domain_is_not_proved(method):
+    """log of a number that can be 0, and exp of 89 in float32, where the network returns inf: the exact values of exp
+    lie below the limit, and the values of the network do not."""
+    for call, lo, hi, limit in ((torch.log, -0.5, 1.0, 1.0), (torch.exp, 88.0, 89.0, 1e39)):
+        net = _Net(call, False)
+        net.one, net.two = nn.Linear(1, 1, bias=False), nn.Identity()
+        nn.init.ones_(net.one.weight)
+        spec = n2v.Spec.from_box([lo], [hi], n2v.HalfSpace(np.array([[-1.0]]), np.array([-limit])))
+        result = n2v.verify(net.eval(), spec, methods=method)
+        assert result.verdict == "UNKNOWN", (call, result)
 
 
 @pytest.mark.parametrize("layer,message", [
