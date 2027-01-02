@@ -172,7 +172,7 @@ The site is <https://sammsaski.github.io/n2v/>. Its sources are in [docs/](docs/
 |---|---|---|
 | [`n2v.verify`](https://sammsaski.github.io/n2v/overview/from-sets-to-a-verdict.html) | Runs the stages in order until one decides | [n2v/_api/verify.py](https://github.com/sammsaski/n2v/blob/main/n2v/_api/verify.py) |
 | [`n2v.falsify`](https://sammsaski.github.io/n2v/overview/falsification.html) | Runs the search alone. A counterexample is checked once more on the network | [n2v/_api/verify.py](https://github.com/sammsaski/n2v/blob/main/n2v/_api/verify.py) |
-| [`n2v.FalsifyConfig`](https://sammsaski.github.io/n2v/how-to/verification/search-for-a-counterexample.html) | The attacks (random, PGD, APGD, Square), their budget and their order | [n2v/utils/falsify.py](https://github.com/sammsaski/n2v/blob/main/n2v/utils/falsify.py) |
+| [`n2v.FalsifyConfig`](https://sammsaski.github.io/n2v/how-to/verification/search-for-a-counterexample.html) | The attacks (random, PGD, APGD, linear programs, Square), their budget and their order | [n2v/utils/falsify.py](https://github.com/sammsaski/n2v/blob/main/n2v/utils/falsify.py) |
 
 **Compute a set that holds every output**
 

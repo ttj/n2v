@@ -37,7 +37,7 @@ PARTS = {
     "Search for a counterexample": {
         "verify": ("n2v.verify", "n2v.verify", "n2v/_api/verify.py", "overview/from-sets-to-a-verdict", "Runs the stages in order until one decides"),
         "falsify": ("n2v.falsify", "n2v.falsify", "n2v/_api/verify.py", "overview/falsification", "Runs the search alone. A counterexample is checked once more on the network"),
-        "falsifyconfig": ("FalsifyConfig", "n2v.FalsifyConfig", "n2v/utils/falsify.py", "how-to/verification/search-for-a-counterexample", "The attacks (random, PGD, APGD, Square), their budget and their order"),
+        "falsifyconfig": ("FalsifyConfig", "n2v.FalsifyConfig", "n2v/utils/falsify.py", "how-to/verification/search-for-a-counterexample", "The attacks (random, PGD, APGD, linear programs, Square), their budget and their order"),
     },
     "Compute a set that holds every output": {
         "reach": ("n2v.reach", "n2v.reach", "n2v/nn/reach.py", "overview/reachability", "Maps the input set through the network, one rule per layer, exact or approximate"),
