@@ -161,7 +161,7 @@ The exact method on a star has a rule for every layer of this network.
 :end-before: "== The rules of the exact method on a zonotope =="
 ```
 
-Each row gives the layer reference, the method asked for and the name of the rule. `report.supported` is `True` when every layer has a rule.
+Each row gives the layer reference, the method asked for and the name of the rule. `report.supported` is `True` when every layer has a rule and the method takes the set type.
 
 The exact method on a zonotope lacks a rule for the ReLU layer.
 
@@ -179,7 +179,7 @@ The exact method on a zonotope lacks a rule for the ReLU layer.
 :end-before: "== The rules of the approximate method on a zonotope =="
 ```
 
-The report names the layer without a rule by its layer reference, and its last line gives the way around it. The approximate method has a rule for every layer on a zonotope.
+The report names the layer without a rule by its layer reference. Its last line says that the exact method takes stars only, and gives the way around it. The approximate method has a rule for every layer on a zonotope.
 
 ```{literalinclude} ../../../examples/tutorial/step_1_load_a_network.py
 :language: python

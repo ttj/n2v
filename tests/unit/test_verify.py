@@ -22,7 +22,7 @@ from onnx import helper
 import n2v
 import n2v._api.verify as verify_module
 from n2v.errors import UnsupportedError
-from n2v.sets import HalfSpace, Star
+from n2v.sets import Box, HalfSpace, Hexatope, ImplicitStar, Octatope, Star, Zono
 from n2v.specs import InputRegion, Spec
 from tests.cell_support import save_onnx
 
@@ -322,6 +322,31 @@ def test_check_support_lists_the_layer_that_reach_refuses():
     assert n2v.check_support(net, method="exact", layer_methods=accepted).supported
     config = n2v.ReachConfig(method="exact", layer_methods=accepted)
     assert len(n2v.reach(net, box, "exact", config=config).sets) == 1
+
+
+@pytest.mark.parametrize("method", ["exact", "approx"])
+@pytest.mark.parametrize("set_type", [Star, Zono, Box, Hexatope, Octatope, ImplicitStar])
+@pytest.mark.parametrize("layer", [nn.Linear(2, 2), nn.ReLU()], ids=["Linear", "ReLU"])
+def test_check_support_answers_as_a_run_does(layer, set_type, method):
+    """The exact method takes a Star or an ImageStar only, whatever rules the layers have."""
+    net = nn.Sequential(layer).eval()
+    report = n2v.check_support(net, method=method, set_type=set_type)
+    box = -np.ones(2), np.ones(2)
+    given = ImplicitStar.from_box(*box) if set_type is ImplicitStar else set_type.from_bounds(*box)
+    try:
+        n2v.reach(net, given, method)
+    except n2v.UnsupportedError as refusal:
+        assert not report.supported and report.gaps[-1] == str(refusal)
+        assert "every layer has a rule\n" not in str(report) and "layer_methods" not in str(report)
+    else:
+        assert report.supported and report.gaps == ()
+
+
+def test_check_support_names_an_exact_rule_also_where_the_exact_method_is_refused():
+    """A run with the method approx uses it."""
+    report = n2v.check_support(nn.Sequential(nn.ReLU()), method="exact", set_type=Box)
+    assert report.layers == (("ReLU_1", "ReLU", "exact", "relu_box_exact"),)
+    assert str(report).splitlines()[0] == "every layer has a rule, but the run is refused"
 
 
 def _difference_onnx(tmp_path):

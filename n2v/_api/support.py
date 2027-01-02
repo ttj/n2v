@@ -3,7 +3,8 @@
 from typing import Mapping, Optional
 
 from n2v.nn.neural_network import NeuralNetwork
-from n2v.nn.reach import ReachConfig, calls_without_rule, layer_methods_and_gaps, layer_references, set_family
+from n2v.nn.reach import (ReachConfig, calls_without_rule, exact_refusal, layer_methods_and_gaps, layer_references,
+                          set_family)
 from n2v.reachability.registry import RULES, layer_word
 from n2v.results import SupportReport
 from n2v.sets import Star
@@ -19,7 +20,9 @@ def check_support(model, *, method: str = 'approx', set_type: type = Star,
     asked for it and the rule of the table for that method. A layer is a
     gap where the table has no rule for it, and where its method is exact
     while its rule is an over-approximation. Every gap is listed at once,
-    where a run stops at the first.
+    where a run stops at the first. A run with the method 'exact' takes a Star
+    or an ImageStar only. For another set type the last gap says so, and the
+    rows still name the exact rules, which a run with 'approx' can use.
 
     The rule is looked up for `set_type` and for its image form, since a
     set changes between the two on its way. A function or a method call
@@ -30,8 +33,8 @@ def check_support(model, *, method: str = 'approx', set_type: type = Star,
     Args:
         model: A torch module or a NeuralNetwork.
         method: 'approx' or 'exact', the method of every layer.
-        set_type: The class of the input set: Star, Zono, Box, Hexatope or
-            Octatope.
+        set_type: The class of the input set: Star, ImageStar, ImplicitStar,
+            Zono, ImageZono, Box, Hexatope or Octatope.
         layer_methods: The method of single layers, as in `ReachConfig`.
 
     Returns:
@@ -64,6 +67,7 @@ def check_support(model, *, method: str = 'approx', set_type: type = Star,
     unknown = {node.name for node in graph.graph.nodes
                if node.op == 'call_module' and layer_word(graph.get_submodule(node.target)) is None}
     refused = calls_without_rule(graph)
+    refusal = exact_refusal(set_type) if method == 'exact' else None
     layers, gaps = [], []
     for name, (reference, word) in references.items():
         asked = methods[name]
@@ -73,13 +77,14 @@ def check_support(model, *, method: str = 'approx', set_type: type = Star,
                                                   if (word, cls, m) in RULES), None)
         if (reference, word) in exact_gaps:
             rule = None
-            gaps.append(
-                f"{reference}: the rule of {word} on a {set_type.__name__} is an "
-                f"over-approximation. To accept it there, pass "
-                f"layer_methods={{'{reference}': 'approx'}}")
+            accept = f". To accept it there, pass layer_methods={{'{reference}': 'approx'}}"
+            gaps.append(f"{reference}: the rule of {word} on a {set_type.__name__} is an over-approximation"
+                        + ("" if refusal else accept))
         elif rule is None and name in modules:
             gaps.append(f"{reference}: no rule for {word} on a {set_type.__name__}")
         elif name in refused:
             gaps.append(f"{reference}: no rule for the call of {word}{refused[name]}")
         layers.append((reference, word, asked, None if rule is None else rule.__name__))
+    if refusal:
+        gaps.append(refusal)
     return SupportReport(not gaps, tuple(layers), tuple(gaps))

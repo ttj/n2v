@@ -17,7 +17,7 @@ n2v.errors.UnsupportedError: The exact method has no rule for 1 layer of this ne
 ### The exact method is refused for a set type
 
 ```text
-n2v.errors.UnsupportedError: method='exact' has no rules for a Box; use method='approx'
+n2v.errors.UnsupportedError: method='exact' takes a Star or an ImageStar, not the set type Box; use method='approx'
 ```
 
 **Cause.** A run with the method `'exact'` takes a `Star` or an `ImageStar` as input set. For a `Box`, `Zono`, `ImageZono`, `Hexatope` or `Octatope` the method `'exact'` is refused as a whole, before the first layer. The exact rules that these set types have run under the method `'approx'`.
