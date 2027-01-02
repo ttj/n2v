@@ -167,6 +167,7 @@ Soundness test coverage exists for: Linear, ReLU, LeakyReLU, Sigmoid, Tanh, Conv
 #### High Priority
 - [x] **LayerNorm** (`nn.LayerNorm`) and RMSNorm — Used in transformers. One rule for the whole quotient.
 - [x] **GELU** (`nn.GELU`), SiLU — Common in transformers. Lines above and below the curve.
+- [x] **Exp, Log, Softplus, LogSigmoid, ELU, CELU, SELU, Mish, Softsign**: lines above and below the curve, by the same rule as GELU.
 
 #### Medium Priority
 - [ ] **Conv3D** (`nn.Conv3d`) — 3D convolutions for volumetric data.
@@ -176,7 +177,7 @@ Soundness test coverage exists for: Linear, ReLU, LeakyReLU, Sigmoid, Tanh, Conv
 
 #### Low Priority
 - [ ] **LSTM / GRU / RNN** — Recurrent layers. Would require unrolling or custom handling.
-- [ ] **HardSigmoid / HardSwish** — Piecewise linear approximations to sigmoid/swish.
+- [x] **HardSigmoid / HardSwish** — Piecewise linear approximations to sigmoid/swish. Approximate rules.
 - [ ] **`nn.MultiheadAttention` and `nn.TransformerEncoderLayer` as one module** — Attention written with matrix products and Softmax is supported (`MatMul`, `Softmax`), these two PyTorch modules are not.
 
 ### Missing Set Type Coverage

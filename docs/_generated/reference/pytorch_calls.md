@@ -7,6 +7,17 @@
 | `F.leaky_relu(x, 0.1)` | LeakyReLU | `leakyrelu_star_approx` |
 | `F.gelu(x)` | GELU | `gelu_star_approx` |
 | `F.silu(x)` | SiLU | `silu_star_approx` |
+| `F.mish(x)` | Mish | `mish_star_approx` |
+| `F.elu(x, 0.5)` | ELU | `elu_star_approx` |
+| `F.celu(x, 0.5)` | CELU | `celu_star_approx` |
+| `F.selu(x)` | SELU | `selu_star_approx` |
+| `F.softplus(x)` | Softplus | `softplus_star_approx` |
+| `F.logsigmoid(x)` | LogSigmoid | `log_sigmoid_star_approx` |
+| `F.softsign(x)` | Softsign | `softsign_star_approx` |
+| `F.hardsigmoid(x)` | HardSigmoid | `hard_sigmoid_star_approx` |
+| `F.hardswish(x)` | HardSwish | `hard_swish_star_approx` |
+| `torch.exp(x)` | Exp | `exp_star_approx` |
+| `torch.log(x + 2)` | Log | `log_star_approx` |
 | `F.sigmoid(x)` | Sigmoid | `sigmoid_star_approx` |
 | `F.softmax(x, dim=1)` | Softmax | `softmax_star_approx` |
 | `torch.clamp(x, 0, 1)` | Clip | `clip_star_approx` |

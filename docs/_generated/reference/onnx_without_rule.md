@@ -1,11 +1,10 @@
 | ONNX operator | Layer type that n2v prints |
 |---|---|
 | `Abs` | Function |
-| `Exp` | Function |
-| `Log` | Function |
-| `Elu` | ELU |
-| `Softplus` | Softplus |
-| `HardSigmoid` | HardSigmoid |
+| `Tan` | Function |
+| `Asin` | Function |
+| `Acos` | Function |
+| `Atan` | Function |
 | `LogSoftmax` | LogSoftmax |
 | `Max` | MinMax |
 | `Min` | MinMax |

@@ -237,7 +237,7 @@ The site is <https://sammsaski.github.io/n2v/>. Its sources are in [docs/](docs/
 
 - **Affine and shape layers** (exact rules on a star): Linear, Conv1d, Conv2d, ConvTranspose2d, BatchNorm, AvgPool2d, GlobalAvgPool, Flatten, Pad, Upsample, Reshape, Transpose, Squeeze, Unsqueeze, Slice, Gather, Split, Neg, Cast, Identity, Dropout, ReduceSum, ReduceMean, and ReduceMax, ReduceMin, ReduceProd and ReduceLogSumExp over axes of size 1
 - **Piecewise-linear layers** (exact and approximate rules on a star): ReLU, LeakyReLU, Sign, and MaxPool2d on an image star
-- **Smooth and rounding layers** (approximate rules on a star): Sigmoid, Tanh, Sin, Cos, Softmax, Round, Floor, Ceil
+- **Smooth and rounding layers** (approximate rules on a star): Sigmoid, Tanh, GELU, SiLU, Mish, ELU, CELU, SELU, Softplus, LogSigmoid, Softsign, HardSigmoid, HardSwish, Erf, Exp, Log, Sin, Cos, Softmax, Round, Floor, Ceil
 - **Neural ODEs** (`n2v.nn.NeuralODE`): exact for linear dynamics, approximate for dynamics with Tanh or Sigmoid layers
 - **Operations of two operands in ONNX graphs**: Add, Sub, Mul, Div, MatMul, Pow, Concat
 - **Comparison and choice in ONNX graphs** (approximate rules on a flat star, zonotope or box): Equal, Less, LessOrEqual, Greater, GreaterOrEqual, Where, and Cast to bool

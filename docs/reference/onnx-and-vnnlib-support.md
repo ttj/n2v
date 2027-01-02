@@ -47,9 +47,11 @@ The layer type that n2v reads for each ONNX operator. The set types and methods 
 
 A Resize or Upsample node has a rule in nearest-neighbor mode only. The run refuses another mode.
 
+ONNX has the operator Mish from opset 18 on. An exporter that writes an older opset spells Mish out with Softplus, Tanh and Mul, which have rules too. The set of the three nodes is larger than the set of the one layer.
+
 ## Operators that load without a rule
 
-These operators load, check_support lists them as layers without a rule, and a run refuses them. The list holds the operators that the table script loads. Others load without a rule too (Celu, Selu and Softsign among them), so ask check_support about your own network.
+These operators load, check_support lists them as layers without a rule, and a run refuses them. The list holds the operators that the table script loads. Others load without a rule too, so ask check_support about your own network.
 
 ```{include} ../_generated/reference/onnx_without_rule.md
 ```

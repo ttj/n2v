@@ -27,7 +27,7 @@ n2v.errors.UnsupportedError: method='exact' takes a Star or an ImageStar, not th
 ### A layer has no rule for the set type
 
 ```text
-n2v.errors.UnsupportedError: Star reachability not implemented for layer type: Softplus
+n2v.errors.UnsupportedError: Star reachability not implemented for layer type: Hardshrink
 ```
 
 ```text

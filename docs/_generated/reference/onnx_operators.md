@@ -12,7 +12,17 @@
 | `Sigmoid` | Sigmoid |
 | `Tanh` | Tanh |
 | `Div, Erf, Add, Mul, Mul of a GELU` | GELU |
+| `Mish` | Mish |
+| `Elu` | ELU |
+| `Celu` | CELU |
+| `Selu` | SELU |
+| `Softplus` | Softplus |
+| `Softsign` | Softsign |
+| `HardSigmoid` | HardSigmoid |
+| `HardSwish` | HardSwish |
 | `Erf` | Erf |
+| `Exp` | Exp |
+| `Log` | Log |
 | `Clip` | Clip |
 | `Sign` | Sign |
 | `Sin` | Sin |
