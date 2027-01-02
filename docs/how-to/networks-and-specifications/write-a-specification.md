@@ -43,6 +43,8 @@ Unsafe sets combine in three ways:
 - A list of `HalfSpace` objects is a choice, so the output is unsafe when it lies in at least one of them.
 - A list of groups `{'Hg': HalfSpace}` or `{'Hg': [HalfSpace, ...]}` holds together over the groups, so the output is unsafe when it lies in every group, and it lies in a group when it lies in one of the group's half-spaces. This is the form that a VNN-LIB file gives.
 
+A property is often stated for the safe outputs, and its negation turns "and" and "or" around. When an output is safe if A or B holds, it is unsafe if both fail: one `HalfSpace` with a row for "not A" and a row for "not B". When an output is safe only if A and B hold, it is unsafe if one of them fails: a list of two `HalfSpace` objects.
+
 ```python
 # Unsafe when output 1 >= 2 and output 2 >= 0.5: two rows of one HalfSpace
 both = n2v.HalfSpace(np.array([[-1.0, 0.0], [0.0, -1.0]]), np.array([-2.0, -0.5]))

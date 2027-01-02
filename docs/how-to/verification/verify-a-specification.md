@@ -202,6 +202,10 @@ UNKNOWN: the time limit of 2 s was over. falsify: no counterexample in 1 of 1 re
 
 The stages share the time. The last one gets what the stages before it left, and every other one gets at most half of that. A stage that used up its share has the outcome `'timeout'`, and the next stage runs. If the last one is stopped too, the verdict is `UNKNOWN`. n2v checks the time before each linear program, each set that it builds and each batch of the search. A single large step can therefore end a little after the limit.
 
+With the default methods, `'split'` gets at most half of the time, and only a quarter when the search uses up its half. To give it more, name fewer methods, as in `methods=("falsify", "split")`. When `'split'` is stopped and the last stage ends in time, the call ends before its limit with the reason `no method decided`, and the row of `'split'` shows `timeout`.
+
+`n2v.reach` has no time limit. The command [`n2v reach`](../reachability/bound-the-outputs-from-the-command-line.md) has the option `--timeout`.
+
 ## Use a graphics card
 
 Splits of a network for images move millions of numbers per part of the box. A graphics card does this much faster than a processor. Name it with `device`:

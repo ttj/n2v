@@ -233,7 +233,7 @@ Both methods give one lower and one upper bound per output dimension, over all t
 :end-before: "figures:"
 ```
 
-[`contains`](#n2v.Star.contains) tests whether points lie in a star. It answers no only with a proof that a point is outside, and its tolerance is 0 unless you pass one. Every sampled output lies in one of the six stars, as it must.
+[`contains`](#n2v.Star.contains) tests whether points lie in a star. It answers no only with a proof that a point is outside, and its tolerance is 0 unless you pass one. Every sampled output lies in one of the six stars, as it must. The test can take one linear program per point and star, about a millisecond each, so it suits hundreds or thousands of points, not hundreds of thousands.
 
 ```{figure} ../../_generated/tutorial/step_2_reachable_sets/step_2_samples.svg
 :alt: The blue polygons and lines of the reachable set with 500 gray dots scattered inside them. The dots leave gaps, most of all near the corners of the polygons, and none lies on the open circle at the right corner (2.5, -1.5).
