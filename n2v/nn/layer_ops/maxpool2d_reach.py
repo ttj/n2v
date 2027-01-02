@@ -19,8 +19,10 @@ from typing import Dict, List, Tuple
 from n2v.sets import ImageStar, ImageZono, Hexatope, Octatope
 from n2v.config import resolve_lp_solver
 from n2v.errors import ModelError, UnsupportedError
+from n2v.reachability.layers._phases import _certified_empty
 from n2v.reachability.rule import NodeInputs, RuleOptions
 from n2v.sets._rounding import abs_times, sum_rounding_error, widened
+from n2v.utils.lpsolver import _bound_lp_solver
 from n2v.utils.ns_certificate import _add_dir, outward_center_radius
 
 # Profiler hooks (no-op when profiling is disabled)
@@ -46,7 +48,8 @@ def maxpool2d_star_exact(
     other window each star is split into one star per entry that can be the
     largest, with rows that say it is at least each of the others. The rule
     needs no finite range: a window whose bounds are infinite splits on all
-    its entries. No piece is dropped.
+    its entries. A piece is dropped only when the LP layer proves it empty,
+    which costs one LP for each piece of a split.
 
     Args:
         layer: The nn.MaxPool2d layer; the rule reads its kernel size,
@@ -54,13 +57,13 @@ def maxpool2d_star_exact(
         sets: The input ImageStars.
         node: Not read.
         options: The rule reads verbose, to log its splits at debug level,
-            and lp_solver, which it resolves against the settings (None
-            stands for the solver of the settings), so a name that is no
-            solver is refused; no step of the rule passes it to an LP. It
-            ignores the other fields.
+            and lp_solver (None stands for the solver of the settings) for
+            the LPs that prove a piece empty; they use HiGHS, see
+            `_bound_lp_solver`. It ignores the other fields.
 
     Returns:
-        The pieces of each input star, in the order of the input.
+        The pieces of each input star, in the order of the input; none for
+        a star that is proven empty at a split.
 
     Raises:
         UnsupportedError: a set is not an ImageStar.
@@ -78,16 +81,19 @@ def maxpool2d_star_exact(
     is within the largest radius of its candidates of the stored one: an
     output entry is a stored entry with that radius. A row whose rounding
     cannot be bounded (a variable without a finite bound) is left out,
-    which only makes its piece larger.
+    which only makes its piece larger. A piece whose predicate system is
+    proven empty stands for no stored point, and so for no exact one
+    whatever the radius: the other pieces cover the predicate set without
+    it.
     """
     _check_set_classes(layer, sets, ImageStar)
-    resolve_lp_solver(options.lp_solver)
+    solver = _bound_lp_solver(options.lp_solver)
     for star in sets:
         _check_geometry(layer, star.height, star.width)
         _check_supported(layer, star.height, star.width)
     out = []
     for star in sets:
-        out.extend(_star_exact(layer, star, options.verbose))
+        out.extend(_star_exact(layer, star, options.verbose, solver))
     _count_windows(out)
     return out
 
@@ -160,9 +166,10 @@ def _count_windows(out: List[ImageStar]) -> None:
         count("n_pool_windows", o.height * o.width * o.num_channels)
 
 
-def _star_exact(layer: nn.MaxPool2d, input_star: ImageStar, verbose: bool) -> List[ImageStar]:
+def _star_exact(layer: nn.MaxPool2d, input_star: ImageStar, verbose: bool, lp_solver: str) -> List[ImageStar]:
     """The exact rule on one ImageStar: its pieces, one per choice of the
-    largest entry in each contested window."""
+    largest entry in each contested window, without the pieces that are
+    proven empty."""
     V = input_star.V
     c_in, n_cols = V.shape[2], V.shape[3]
     windows = _windows(layer, *V.shape[:2])
@@ -202,9 +209,13 @@ def _star_exact(layer: nn.MaxPool2d, input_star: ImageStar, verbose: bool) -> Li
     for pos in split_positions:
         new_stars = []
         for star in output_stars:
-            split_stars = _step_split_4d(star, input_star, pos, candidates[pos], box_size)
+            # The candidates come from the bounds of each entry alone, so
+            # the rows of a piece can contradict each other or the rows of
+            # an earlier split.
+            split_stars = [piece for piece in _step_split_4d(star, input_star, pos, candidates[pos], box_size)
+                           if not _certified_empty(piece, lp_solver)]
             # n_split = branch operations = population growth (no-op when off)
-            count("n_split", len(split_stars) - 1)
+            count("n_split", max(len(split_stars) - 1, 0))
             new_stars.extend(split_stars)
 
         if verbose:

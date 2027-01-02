@@ -1,4 +1,5 @@
-"""The phase decisions that the rules of ReLU, LeakyReLU and Sign share.
+"""The phase decisions that the rules of ReLU, LeakyReLU and Sign share, and
+the emptiness check of a piece, which the rule of MaxPool2d uses as well.
 
 A neuron is below zero, above zero or crossing zero over a star. These helpers
 give the range of a neuron that decides it, intersect the given bounds of a

@@ -164,6 +164,12 @@ class ReachResult(Sequence):
         Bounds of every output entry over all the sets: the lowest lower
         and the highest upper end of the sets' own bounds().
 
+        Every set counts, and any interval bounds a set that has no point,
+        so such a set can widen the result. The exact rules drop a piece
+        that is proven empty. Where a set may still be empty,
+        `[s for s in result if not s.is_empty()]` leaves it out, for the
+        price of one LP per set.
+
         Args:
             lp_solver: The LP solver for the sets that solve an LP; None
                 for the solver of the settings.

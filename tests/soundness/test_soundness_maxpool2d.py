@@ -1762,3 +1762,31 @@ def test_maxpool_after_an_exact_relu_split_in_a_model(kind, method):
         pytest.fail(f"test setup: the exact ReLU gave {len(out)} set(s)")
     assert_covered(out, replay_torch(model, samples(lo, hi), (1,) + chw),
                    what)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_maxpool_exact_on_coupled_windows_drops_empty_pieces_and_no_output(seed):
+    """ConvTranspose2d > ReLU > MaxPool2d(2) > Flatten > Linear on two input
+    pixels, exact: sixteen entries of two variables, so most choices of a
+    largest entry per window contradict each other. Every torch output of a
+    sample point is in a returned set (LP on the rows), no returned set is
+    proven empty, and the bounds over the sets lie within those of the
+    approximate method, up to the margin of an LP bound. Catches a piece that
+    is dropped although it holds a point, and the empty pieces of issue 174,
+    whose bounds reached outside those of the approximate method."""
+    rng = np.random.default_rng(seed)
+    model = nn.Sequential(nn.ConvTranspose2d(2, 1, 4), nn.ReLU(), nn.MaxPool2d(2), nn.Flatten(),
+                          nn.Linear(4, 2)).double().eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.from_numpy(rng.normal(size=tuple(p.shape))))
+    center = rng.normal(size=(2, 1, 1))
+    lo, hi = center - 0.125, center + np.array([0.25, 0.125]).reshape(2, 1, 1)
+    what = f"ConvTranspose2d > ReLU > MaxPool2d(2) > Flatten > Linear, exact, seed {seed}"
+    box = image_set("ImageStar", lo, hi)
+    out = reach_model(model, box, "exact", what)
+    assert_covered(out, replay_torch(model, samples(lo, hi), (1, 2, 1, 1)), what)
+    assert not any(s.is_empty() for s in out), what
+    lb, ub = (pick([s.bounds()[end] for s in out], axis=0) for end, pick in enumerate((np.min, np.max)))
+    wide_lb, wide_ub = reach_model(model, box, "approx", what)[0].bounds()
+    assert np.all(lb >= wide_lb - 1e-6) and np.all(ub <= wide_ub + 1e-6), what

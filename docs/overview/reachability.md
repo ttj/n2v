@@ -163,7 +163,7 @@ A box has exact rules for both functions, because an increasing function maps $[
 
 **Max pooling** takes the largest entry of each window, which is not linear. The rules of an image star first bound every entry of the window. The entry with the largest lower bound can be the largest, and so can every entry whose upper bound exceeds that lower bound. No other entry can. A window with one such candidate takes that entry. At a window with several candidates:
 
-- the exact rule `maxpool2d_star_exact` splits the star into one star per candidate, each with the constraints that its candidate is at least every other entry of the window.
+- the exact rule `maxpool2d_star_exact` splits the star into one star per candidate, each with the constraints that its candidate is at least every other candidate of the window. The candidates come from the bounds of each entry alone, so the constraints of a piece can contradict each other. One linear program per piece checks this, and a piece that is proven empty is dropped.
 - the approximate rule `maxpool2d_star_approx` adds one new variable $y$ for the window instead, with the constraints $x_p \le y$ for every entry $x_p$ of the window, between the largest lower bound and the largest upper bound of the entries.
 
 The rule of an image zonotope puts the box of the window's bounds in place of a window with several candidates.
