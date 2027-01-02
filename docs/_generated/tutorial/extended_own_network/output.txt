@@ -31,10 +31,10 @@ UNSAT: split: every region proved (1) (0.61 s)
 
 === a layer without a rule ===
 1 layer without a rule
-  Linear_1    approx  linear_star_exact
-  Softplus_2  approx  no rule
-  Linear_3    approx  linear_star_exact
-Softplus_2: no rule for Softplus on a Star
+  Linear_1      approx  linear_star_exact
+  Hardshrink_2  approx  no rule
+  Linear_3      approx  linear_star_exact
+Hardshrink_2: no rule for Hardshrink on a Star
 
 === a controller that n2v can only call ===
 acceleration from -5.79 to -4.18, coverage 0.999, confidence 0.9970

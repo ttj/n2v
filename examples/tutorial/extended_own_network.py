@@ -119,7 +119,7 @@ def main():
 
     heading("a layer without a rule")
     # [refused]
-    smooth = nn.Sequential(nn.Linear(3, 8), nn.Softplus(), nn.Linear(8, 1)).eval()
+    smooth = nn.Sequential(nn.Linear(3, 8), nn.Hardshrink(), nn.Linear(8, 1)).eval()
     print(n2v.check_support(smooth, method="approx"))
     # [refused-end]
 
