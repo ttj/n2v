@@ -172,7 +172,10 @@ class _Shift:
     def eval(self):
         return self
 
-    def to(self, *_args, **_kwargs):
+    def to(self, *args, **kwargs):
+        for name, value in vars(self).items():
+            if isinstance(value, torch.Tensor):
+                setattr(self, name, value.to(*args, **kwargs))
         return self
 
 
