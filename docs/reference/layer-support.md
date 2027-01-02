@@ -133,7 +133,7 @@ check_support names the rule of a layer type. Some rules refuse a layer of their
 | Pad | Pads of 0 or more | A negative pad (`nn.ZeroPad2d(-1)`) |
 | ReduceMax, ReduceMin, ReduceProd, ReduceLogSumExp | A reduction over axes of size 1, where it returns its input | A reduction over an axis of size 2 or more |
 | Exp | A set whose entries are all at most 709. In a network of float32 or bfloat16 numbers at most 88.7, and of float16 numbers at most 11.08. A model that states no type counts as float32 | An entry that can be above that, where exp is above every number of the type and the network returns inf |
-| Log | A set whose entries are all above 0 | An entry that can be 0 or negative |
+| Log | A set whose entries are all above 0, and not below the smallest positive number of the type of the network | An entry that can be 0, negative or smaller than that |
 | ELU | `alpha` of 0 or more | A negative `alpha` |
 | CELU | `alpha` above 0 | Another `alpha` |
 | HardSigmoid | `nn.Hardsigmoid`, and an ONNX HardSigmoid with `alpha` above 0 | Another `alpha`. In a network of 16-bit numbers also an `alpha` or `beta` that is no number of 16 bits, such as 0.2 |

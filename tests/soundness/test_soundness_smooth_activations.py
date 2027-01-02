@@ -457,6 +457,22 @@ def test_exp_refuses_a_value_above_every_number_of_the_type(dtype, limit, kind):
     assert low <= math.exp(limit - 1.0) and math.exp(limit) <= high < np.inf
 
 
+@pytest.mark.parametrize("kind", KINDS + ("ImplicitStar", "band"))
+@pytest.mark.parametrize("dtype,least", [("float32", 1.5e-45), (None, 1.5e-45), ("bfloat16", 1e-40), ("float16", 6e-8)])
+def test_log_refuses_a_number_below_every_positive_number_of_the_type(dtype, least, kind):
+    """A network of this type stores such a number as 0 and returns -inf for it, and no set holds that. float64 has
+    numbers there."""
+    if dtype is not None:
+        stored = torch.log(torch.tensor([least, 0.4 * least], dtype=getattr(torch, dtype)))
+        assert stored.isinf().tolist() == [False, True]
+    with pytest.raises(UnsupportedError, match="Log of a set whose entry 0 reaches down to .*can return -inf"):
+        _reached(OnnxFunction("Log"), kind, 0.4 * least, least, dtype=dtype)
+    for lo, hi, given in ((1.01 * least, 3.0 * least, dtype), (0.4 * least, least, "float64")):
+        out = _reached(OnnxFunction("Log"), kind, lo, hi, dtype=given)
+        low, high = (np.ravel(end)[0] for end in ((out.lb, out.ub) if kind == "Box" else out.bounds()))
+        assert -np.inf < low <= math.log(lo) and math.log(hi) <= high < np.inf
+
+
 @pytest.mark.parametrize("method", ["approx", "backward"])
 def test_a_network_whose_values_leave_the_domain_is_not_proved(method):
     """log of a number that can be 0, and exp of 89 in float32, where the network returns inf: the exact values of exp
