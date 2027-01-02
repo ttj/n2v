@@ -173,14 +173,19 @@ def _convert_reduce_18(node: OnnxNode, graph: OnnxGraph) -> OperationConverterRe
         onnx_mapping=OnnxMapping(inputs=(node.input_values[0],), outputs=node.output_values))
 
 
+def _convert_mish(node: OnnxNode, graph: OnnxGraph) -> OperationConverterResult:  # noqa: ARG001
+    return OperationConverterResult(torch_module=nn.Mish(), onnx_mapping=onnx_mapping_from_node(node))
+
+
 # The versions of Flatten, Slice and Reshape are the ones the vendored
-# converters are registered for; the reductions and the Split of opset 18 have
-# none there.
+# converters are registered for; the reductions, the Split of opset 18 and Mish
+# have none there.
 _REPLACEMENTS = (
     ('Flatten', (1, 9, 11, 13), _convert_flatten),
     ('Slice', (10, 11, 13), _convert_slice),
     ('Reshape', (5, 13, 14), _convert_reshape),
     ('Split', (18,), _convert_split_18),
+    ('Mish', (18, 22), _convert_mish),
     ('ReduceMax', (18, 20), _convert_reduce_18),
     ('ReduceMin', (18, 20), _convert_reduce_18),
 ) + tuple((word, (18,), _convert_reduce_18) for word in (

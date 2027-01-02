@@ -18,6 +18,10 @@ rounding. The slopes are those of the convex hull of the graph at l and at
 u, and the slope of the chord. Where f is convex these are the tangents at
 the ends and the tangent parallel to the chord; where it is concave all
 three are the chord.
+
+The argument takes f piece by piece. So f may bend sharply at a kink, and it may
+jump there, when every kink is a knot and the bounds of f at a kink hold the
+limits of f from both sides.
 """
 
 from dataclasses import dataclass
@@ -103,27 +107,40 @@ class SmoothFunction:
         curvature: An upper bound of |f''| on [p, q], entry by entry, for
             float64 arrays p <= q with no kink strictly between them. A
             relative error of 2^-20 is allowed for.
-        steepness: An upper bound of |f'|.
-        kinks: The points where f has no second derivative.
-        increasing: Whether f is nowhere decreasing; its bounds on [l, u] are
-            then f(l) and f(u).
+        steepness: An upper bound of |f'|, or a function of l and u that
+            gives one on each range [l, u].
+        kinks: The points where f has no second derivative. `enclosure` has to
+            hold the limits of f from both sides there.
+        increasing: Whether f is nowhere decreasing between its kinks; its
+            bounds on [l, u] are then taken at l, at u and at the kinks.
+        knots: A function of l and u that gives more points for each range,
+            one range per column. They make the lines tighter where f bends
+            outside of the fixed knots, and any points are valid.
+        jump: A function of l and u that gives, for each range, an upper bound of
+            how far f jumps on it. None for a continuous f.
     """
 
     value: Callable[[np.ndarray], np.ndarray]
     enclosure: Callable[[np.ndarray], Bounds]
     curvature: Callable[[np.ndarray, np.ndarray], np.ndarray]
-    steepness: float
+    steepness: Union[float, Callable[[np.ndarray, np.ndarray], np.ndarray]]
     low: float
     high: float
     kinks: Tuple[float, ...] = ()
     increasing: bool = False
+    knots: Optional[Callable[[np.ndarray, np.ndarray], np.ndarray]] = None
+    jump: Optional[Callable[[np.ndarray, np.ndarray], np.ndarray]] = None
 
     def check_domain(self, l: np.ndarray, u: np.ndarray) -> None:
         """Every number is in the domain."""
 
     def spread(self, l: np.ndarray, u: np.ndarray, radius: np.ndarray) -> np.ndarray:
         """See Function."""
-        return _mul_dir(self.steepness, radius, 1.0)
+        moved = _mul_dir(self._steepest(l, u), radius, 1.0)
+        return moved if self.jump is None else np.where(radius > 0.0, _add_dir(moved, self.jump(l, u), 1.0), moved)
+
+    def _steepest(self, l: np.ndarray, u: np.ndarray) -> Union[float, np.ndarray]:
+        return self.steepness(l, u) if callable(self.steepness) else self.steepness
 
     def lines(self, l: np.ndarray, u: np.ndarray) -> Lines:
         """See Function."""
@@ -145,8 +162,9 @@ class SmoothFunction:
         fixed = np.concatenate([_FOCUS, np.asarray(self.kinks, dtype=np.float64)])[:, None]
         with np.errstate(over='ignore', invalid='ignore'):
             spaced = (1.0 - steps) * l + steps * u
+        own = [] if self.knots is None else [np.clip(self.knots(l, u), l, u)]
         x = np.sort(np.concatenate([np.clip(spaced, l, u), np.clip(fixed, l, u),
-                                    l[None], u[None]]), axis=0)
+                                    l[None], u[None]] + own), axis=0)
         f_lo, f_hi = self.enclosure(x)
         gap = _add_dir(x[1:], -x[:-1], 1.0)
         bend = self.curvature(x[:-1], x[1:]) * _ROUND_UP
@@ -178,10 +196,23 @@ class SmoothFunction:
         chord = _finite(from_l[-1])
         first = [np.fmin.reduce(from_l), np.fmax.reduce(from_l)]
         last = [np.fmax.reduce(to_u), np.fmin.reduce(to_u)]
-        lower = _distinct([chord, _finite(first[0]), _finite(last[0])], self.steepness, least)
-        upper = _distinct([chord, _finite(first[1]), _finite(last[1])], self.steepness, largest)
-        low, high = (f_lo[0], f_hi[-1]) if self.increasing else (least(flat), largest(flat))
-        return Lines(lower, upper, np.maximum(low, self.low), np.minimum(high, self.high))
+        steepest = self._steepest(l, u)
+        lower = _distinct([chord, _finite(first[0]), _finite(last[0])], steepest, least)
+        upper = _distinct([chord, _finite(first[1]), _finite(last[1])], steepest, largest)
+        low, high = (np.min(f_lo, axis=0), np.max(f_hi, axis=0)) if self.increasing else (least(flat), largest(flat))
+        low, high = np.maximum(low, self.low), np.minimum(high, self.high)
+        # Where a curvature or a slope is no float64 number, the two lines of the chord are flat.
+        lost = ~(np.isfinite(lower[0][1]) & np.isfinite(upper[0][1]))
+        if np.any(lost):
+            slope = np.where(lost, 0.0, chord)
+            lower[0] = slope, np.where(lost, low, lower[0][1]), lower[0][2]
+            upper[0] = slope, np.where(lost, high, upper[0][1]), upper[0][2]
+        return Lines(lower, upper, low, high)
+
+
+def scaled_focus(rate: float) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
+    """SmoothFunction.knots for a function of rate x that bends where rate x is near 0."""
+    return lambda l, u: np.broadcast_to(_FOCUS[:, None] / rate, (_FOCUS.size, l.size))
 
 
 class Support:
@@ -216,7 +247,7 @@ def _finite(slope: np.ndarray) -> np.ndarray:
     return np.where(np.isfinite(slope), slope, 0.0)
 
 
-def _distinct(slopes: List[np.ndarray], steepness: float, intercept) -> List[Line]:
+def _distinct(slopes: List[np.ndarray], steepness: Union[float, np.ndarray], intercept) -> List[Line]:
     """The lines of the slopes; a slope that repeats an earlier one is not used."""
     lines = []
     for k, slope in enumerate(slopes):

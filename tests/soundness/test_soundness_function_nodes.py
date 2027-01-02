@@ -78,7 +78,7 @@ from tests.cell_support import (FLAT_KINDS, IMAGE_KINDS, assert_covered,
                                 samples, save_onnx, split_cover)
 
 ROUTED = ("Sign", "Tanh", "Sin", "Cos", "Sigmoid")
-UNKNOWN = ("Abs", "Acos", "Asin", "Atan", "Exp", "Log", "Tan")
+UNKNOWN = ("Abs", "Acos", "Asin", "Atan", "Tan")
 KINDS = FLAT_KINDS + IMAGE_KINDS
 # The Hexatope and Octatope lanes have no branch for any function node.
 NO_RULE = ("Hexatope", "Octatope")

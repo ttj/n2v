@@ -280,10 +280,10 @@ class ReachConfig:
             a product of two sets by MatMul and a Softmax return a box over
             new variables. 'band': the affine map around the middle of the
             input ranges plus a bound of the rest, for MatMul and Mul of two
-            sets, Softmax, LayerNorm, RMSNorm, Sigmoid, Tanh, GELU, SiLU, Erf
-            and Clip. It keeps what ties the outputs to the inputs, so it is much
-            tighter on attention blocks with a small input set, and it solves
-            no LP.
+            sets, Softmax, LayerNorm, RMSNorm, Clip and the smooth
+            activations such as GELU. It keeps what ties the outputs to the
+            inputs, so it is much tighter on attention blocks with a small
+            input set, and it solves no LP.
         solver: The range query with which the ReLU rule of a Hexatope or
             an Octatope decides the side of a neuron: None for the interval
             estimate, 'lp' for an LP per neuron.
@@ -2366,7 +2366,8 @@ _SPATIAL_CONSUMERS = frozenset({
 # toward "keep flat" is soundness-safe (an actual conv reached with a flat set
 # raises loudly), so only well-understood layout-preserving ops are listed.
 _SPATIAL_PASSTHROUGH = frozenset({
-    'ReLU', 'ReLU6', 'LeakyReLU', 'Sigmoid', 'Tanh', 'GELU', 'ErfGELU', 'ELU',
+    'ReLU', 'ReLU6', 'LeakyReLU', 'Sigmoid', 'Tanh', 'GELU', 'ErfGELU', 'ELU', 'CELU', 'SELU',
+    'Softplus', 'LogSigmoid', 'Mish', 'Hardsigmoid', 'OnnxHardSigmoid', 'Hardswish', 'Softsign',
     'BatchNorm1d', 'BatchNorm2d', 'BatchNorm3d', 'Dropout', 'Dropout2d', 'Identity',
     'ZeroPad2d', 'ConstantPad2d',
     'OnnxBinaryMathOperation', 'OnnxClip', 'OnnxPadStatic', 'OnnxPadDynamic',

@@ -294,12 +294,12 @@ def test_a_file_the_first_conversion_refuses_is_loaded_by_the_opset_retry(
 
 
 def test_a_file_the_opset_retry_cannot_convert_is_refused(tmp_path):
-    """Mish (new in opset 18) has no converter, and the version conversion
+    """CenterCropPad (new in opset 18) has no converter, and the version conversion
     to opset 13 fails: the load must raise ``NotImplementedError`` (the type
     of the first error, with both messages), not answer and not crash with
     another type."""
-    nodes = [helper.make_node("Mish", ["X"], ["Y"])]
-    path = _save(tmp_path, nodes, [("X", [1, 5])], [("Y", [1, 5])], opset=18)
+    nodes = [helper.make_node("CenterCropPad", ["X", "S"], ["Y"])]
+    path = _save(tmp_path, nodes, [("X", [1, 5])], [("Y", [1, 3])], {"S": np.array([1, 3])}, opset=18)
     with pytest.raises(NotImplementedError, match="opset upgrade"):
         load_onnx(path)
 

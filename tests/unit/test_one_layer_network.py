@@ -21,8 +21,8 @@ def test_it_stays_one_layer(layer, shape):
 
 def test_a_layer_without_a_rule_is_refused_by_its_name():
     spec = n2v.Spec.from_box([0, 0], [1, 1], n2v.HalfSpace(np.array([[1.0, 0.0]]), np.array([0.0])))
-    result = n2v.verify(n2v.NeuralNetwork(nn.CELU().eval()), spec, methods=("split", "approx"))
-    assert result.verdict == "UNKNOWN" and "CELU" in result.reason
+    result = n2v.verify(n2v.NeuralNetwork(nn.Hardshrink().eval()), spec, methods=("split", "approx"))
+    assert result.verdict == "UNKNOWN" and "Hardshrink" in result.reason
 
 
 @pytest.mark.parametrize("method", ["split", "backward", "approx", "exact"])

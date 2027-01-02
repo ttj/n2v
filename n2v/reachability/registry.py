@@ -13,11 +13,12 @@ of a module, and of a layer of a graph network, which is a layer spec of
 n2v.utils.gnn_loader and no torch module.
 """
 
+import copy
 from typing import Callable, Dict, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
-from onnx2torch.node_converters.activations import OnnxErf, OnnxSoftmaxV1V11
+from onnx2torch.node_converters.activations import OnnxErf, OnnxHardSigmoid, OnnxSoftmaxV1V11
 from onnx2torch.node_converters.binary_math_operations import OnnxBinaryMathOperation
 from onnx2torch.node_converters.cast import OnnxCast
 from onnx2torch.node_converters.clip import OnnxClip
@@ -179,10 +180,20 @@ from n2v.reachability.layers.dropout import (
     dropout_star_exact,
     dropout_zono_exact,
 )
+from n2v.reachability.layers.elu import (
+    SELU_ALPHA, SELU_SCALE, elu_box_approx, elu_star_approx, elu_zono_approx,
+    celu_box_approx, celu_star_approx, celu_zono_approx,
+    selu_box_approx, selu_star_approx, selu_zono_approx,
+)
 from n2v.reachability.layers.erf import erf_box_approx, erf_star_approx, erf_zono_approx
+from n2v.reachability.layers.exp import exp_box_approx, exp_star_approx, exp_zono_approx
 from n2v.reachability.layers.floor import floor_box_approx, floor_star_approx, floor_zono_approx
 from n2v.reachability.layers.gather import gather_box_exact, gather_star_exact, gather_zono_exact
 from n2v.reachability.layers.gelu import gelu_box_approx, gelu_star_approx, gelu_zono_approx
+from n2v.reachability.layers.hard_sigmoid import (
+    hard_sigmoid_box_approx, hard_sigmoid_star_approx, hard_sigmoid_zono_approx,
+    hard_swish_box_approx, hard_swish_star_approx, hard_swish_zono_approx,
+)
 from n2v.reachability.layers.identity import (
     identity_box_exact,
     identity_hexatope_exact,
@@ -193,6 +204,8 @@ from n2v.reachability.layers.identity import (
 from n2v.reachability.layers.kan import (
     kan_box_approx, kan_star_approx, kan_zono_approx, piecewise_linear_kan_box_approx,
     piecewise_linear_kan_star_approx, piecewise_linear_kan_star_exact, piecewise_linear_kan_zono_approx)
+from n2v.reachability.layers.log import log_box_approx, log_star_approx, log_zono_approx
+from n2v.reachability.layers.mish import mish_box_approx, mish_star_approx, mish_zono_approx
 from n2v.reachability.layers.mul import (
     mul_box_approx,
     mul_box_exact,
@@ -250,6 +263,11 @@ from n2v.reachability.layers.reshape import (
 from n2v.reachability.layers.silu import silu_box_approx, silu_star_approx, silu_zono_approx
 from n2v.reachability.layers.sin import sin_box_exact, sin_star_approx, sin_zono_approx
 from n2v.reachability.layers.slice import slice_box_exact, slice_star_exact, slice_zono_exact
+from n2v.reachability.layers.softplus import (
+    softplus_box_approx, softplus_star_approx, softplus_zono_approx,
+    log_sigmoid_box_approx, log_sigmoid_star_approx, log_sigmoid_zono_approx,
+)
+from n2v.reachability.layers.softsign import softsign_box_approx, softsign_star_approx, softsign_zono_approx
 from n2v.reachability.layers.split import split_box_exact, split_star_exact, split_zono_exact
 from n2v.reachability.layers.sqrt import sqrt_box_exact, sqrt_star_approx, sqrt_zono_approx
 from n2v.reachability.layers.squeeze import (
@@ -301,6 +319,21 @@ _FUNCTION_WORDS = (
     (torch.sin, 'Sin'),
     (torch.cos, 'Cos'),
     (torch.sign, 'Sign'),
+    (torch.exp, 'Exp'),
+    (torch.log, 'Log'),
+)
+
+# Activations that are smooth or piecewise smooth, and the word of the layer.
+_ACTIVATION_WORDS = (
+    (nn.ELU, 'ELU'),
+    (nn.CELU, 'CELU'),
+    (nn.SELU, 'SELU'),
+    (nn.Softplus, 'Softplus'),
+    (nn.LogSigmoid, 'LogSigmoid'),
+    (nn.Mish, 'Mish'),
+    ((nn.Hardsigmoid, OnnxHardSigmoid), 'HardSigmoid'),
+    (nn.Hardswish, 'HardSwish'),
+    (nn.Softsign, 'Softsign'),
 )
 
 # The rounding function that an OnnxRound module carries, by its name, and
@@ -326,26 +359,47 @@ _GRAPH_WORDS = (
 )
 
 
+# The settings of a layer that torch rounds to the type of its input.
+_ROUNDED_SETTINGS = (
+    (nn.LeakyReLU, ('negative_slope',)),
+    ((OnnxClip, nn.Hardtanh), ('min_val', 'max_val')),
+    ((nn.ELU, nn.CELU), ('alpha',)),
+    (nn.Softplus, ('beta', 'threshold')),
+    (OnnxHardSigmoid, ('alpha', 'beta')),
+)
+
+
 def settings_in_type(layer, dtype: Optional[str]):
-    """The layer with its slope or its limits as torch uses them on numbers of this type ('float32').
+    """The layer with its settings as torch uses them on numbers of this type ('float32').
 
     torch rounds the slope 0.01 of a LeakyReLU to the type of the input, but next to numbers of 16 bits it multiplies
-    with the slope in 32 bits, on the processor and on a graphics card. The limits are rounded to 16 bits there. The
-    layer itself comes back where nothing changes, or where the type is not known.
+    with the slope in 32 bits, on the processor and on a graphics card. The limits of a Clip are rounded to 16 bits
+    there. The numbers of ELU, CELU, SELU and Softplus are read like the slope (measured on the processor).
+    The layer itself comes back where nothing changes, or where the type is not known.
+
+    CELU multiplies with the rounded 1 / alpha, which the copy has as `inverse`. SELU has no setting: its copy has as
+    `numbers` the rounded scale and alpha, and their rounded product, with which torch multiplies.
     """
-    if dtype is None or not isinstance(layer, (nn.LeakyReLU, OnnxClip, nn.Hardtanh)):
+    names = next((names for kinds, names in _ROUNDED_SETTINGS if isinstance(layer, kinds)), None)
+    if dtype is None or (names is None and not isinstance(layer, nn.SELU)):
         return layer
-    if isinstance(layer, nn.LeakyReLU) and dtype in ('float16', 'bfloat16'):
+    if dtype in ('float16', 'bfloat16') and not isinstance(layer, (OnnxClip, nn.Hardtanh)):
         dtype = 'float32'
 
     def rounded(value):
         return None if value is None else float(torch.as_tensor(value, dtype=torch.float64).to(getattr(torch, dtype)))
-    names = ('negative_slope',) if isinstance(layer, nn.LeakyReLU) else ('min_val', 'max_val')
-    given = [getattr(layer, name) for name in names]
-    used = [rounded(value) for value in given]
-    if used == given:
+    used = {name: rounded(getattr(layer, name)) for name in names or ()}
+    if isinstance(layer, nn.CELU):
+        used['inverse'] = rounded(1.0 / layer.alpha) if layer.alpha else None
+    elif isinstance(layer, nn.SELU):
+        scale, alpha = rounded(SELU_SCALE), rounded(SELU_ALPHA)
+        used['numbers'] = scale, alpha, rounded(scale * alpha)
+    elif all(getattr(layer, name) == value for name, value in used.items()):
         return layer
-    return nn.LeakyReLU(*used) if isinstance(layer, nn.LeakyReLU) else OnnxClip(*used)
+    copied = copy.copy(layer)
+    for name, value in used.items():
+        setattr(copied, name, value)
+    return copied
 
 
 def layer_word(layer) -> Optional[str]:
@@ -375,6 +429,9 @@ def layer_word(layer) -> Optional[str]:
         return 'GELU'
     if isinstance(layer, nn.SiLU):
         return 'SiLU'
+    for known, word in _ACTIVATION_WORDS:
+        if isinstance(layer, known):
+            return word
     if isinstance(layer, OnnxErf):
         return 'Erf'
     if isinstance(layer, OnnxSqrt):
@@ -536,6 +593,72 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
     ('Erf', Zono, 'approx'): erf_zono_approx,
     ('Erf', ImageZono, 'approx'): erf_zono_approx,
     ('Erf', Box, 'approx'): erf_box_approx,
+
+    ('Exp', Star, 'approx'): exp_star_approx,
+    ('Exp', ImageStar, 'approx'): exp_star_approx,
+    ('Exp', Zono, 'approx'): exp_zono_approx,
+    ('Exp', ImageZono, 'approx'): exp_zono_approx,
+    ('Exp', Box, 'approx'): exp_box_approx,
+
+    ('Log', Star, 'approx'): log_star_approx,
+    ('Log', ImageStar, 'approx'): log_star_approx,
+    ('Log', Zono, 'approx'): log_zono_approx,
+    ('Log', ImageZono, 'approx'): log_zono_approx,
+    ('Log', Box, 'approx'): log_box_approx,
+
+    ('Softplus', Star, 'approx'): softplus_star_approx,
+    ('Softplus', ImageStar, 'approx'): softplus_star_approx,
+    ('Softplus', Zono, 'approx'): softplus_zono_approx,
+    ('Softplus', ImageZono, 'approx'): softplus_zono_approx,
+    ('Softplus', Box, 'approx'): softplus_box_approx,
+
+    ('LogSigmoid', Star, 'approx'): log_sigmoid_star_approx,
+    ('LogSigmoid', ImageStar, 'approx'): log_sigmoid_star_approx,
+    ('LogSigmoid', Zono, 'approx'): log_sigmoid_zono_approx,
+    ('LogSigmoid', ImageZono, 'approx'): log_sigmoid_zono_approx,
+    ('LogSigmoid', Box, 'approx'): log_sigmoid_box_approx,
+
+    ('ELU', Star, 'approx'): elu_star_approx,
+    ('ELU', ImageStar, 'approx'): elu_star_approx,
+    ('ELU', Zono, 'approx'): elu_zono_approx,
+    ('ELU', ImageZono, 'approx'): elu_zono_approx,
+    ('ELU', Box, 'approx'): elu_box_approx,
+
+    ('CELU', Star, 'approx'): celu_star_approx,
+    ('CELU', ImageStar, 'approx'): celu_star_approx,
+    ('CELU', Zono, 'approx'): celu_zono_approx,
+    ('CELU', ImageZono, 'approx'): celu_zono_approx,
+    ('CELU', Box, 'approx'): celu_box_approx,
+
+    ('SELU', Star, 'approx'): selu_star_approx,
+    ('SELU', ImageStar, 'approx'): selu_star_approx,
+    ('SELU', Zono, 'approx'): selu_zono_approx,
+    ('SELU', ImageZono, 'approx'): selu_zono_approx,
+    ('SELU', Box, 'approx'): selu_box_approx,
+
+    ('Mish', Star, 'approx'): mish_star_approx,
+    ('Mish', ImageStar, 'approx'): mish_star_approx,
+    ('Mish', Zono, 'approx'): mish_zono_approx,
+    ('Mish', ImageZono, 'approx'): mish_zono_approx,
+    ('Mish', Box, 'approx'): mish_box_approx,
+
+    ('HardSigmoid', Star, 'approx'): hard_sigmoid_star_approx,
+    ('HardSigmoid', ImageStar, 'approx'): hard_sigmoid_star_approx,
+    ('HardSigmoid', Zono, 'approx'): hard_sigmoid_zono_approx,
+    ('HardSigmoid', ImageZono, 'approx'): hard_sigmoid_zono_approx,
+    ('HardSigmoid', Box, 'approx'): hard_sigmoid_box_approx,
+
+    ('HardSwish', Star, 'approx'): hard_swish_star_approx,
+    ('HardSwish', ImageStar, 'approx'): hard_swish_star_approx,
+    ('HardSwish', Zono, 'approx'): hard_swish_zono_approx,
+    ('HardSwish', ImageZono, 'approx'): hard_swish_zono_approx,
+    ('HardSwish', Box, 'approx'): hard_swish_box_approx,
+
+    ('Softsign', Star, 'approx'): softsign_star_approx,
+    ('Softsign', ImageStar, 'approx'): softsign_star_approx,
+    ('Softsign', Zono, 'approx'): softsign_zono_approx,
+    ('Softsign', ImageZono, 'approx'): softsign_zono_approx,
+    ('Softsign', Box, 'approx'): softsign_box_approx,
 
     ('Sqrt', Star, 'approx'): sqrt_star_approx,
     ('Sqrt', ImageStar, 'approx'): sqrt_star_approx,
@@ -873,6 +996,7 @@ RULES: Dict[Tuple[str, type, str], Callable] = {
 # _band.py, which take an ImplicitStar as well (n2v.reachability.layers._implicit).
 _SHARED_WITH_IMPLICIT_STAR = (
     'Sigmoid', 'Tanh', 'GELU', 'SiLU', 'Erf', 'Clip', 'LayerNorm', 'RMSNorm',
+    'Exp', 'Log', 'Softplus', 'LogSigmoid', 'ELU', 'CELU', 'SELU', 'Mish', 'HardSigmoid', 'HardSwish', 'Softsign',
     'Flatten', 'Reshape', 'Transpose', 'Squeeze', 'Unsqueeze', 'Slice', 'Gather', 'Split', 'Concat',
     'Identity', 'Cast', 'Dropout', 'Add', 'Sub', 'Mul', 'Div',
 )
