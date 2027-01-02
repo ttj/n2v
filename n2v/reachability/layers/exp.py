@@ -11,7 +11,7 @@ the function is 4e-18 of its largest value.
 The network returns inf where exp(x) is above every number of its type: from 709.79 on in
 float64, from 88.73 on in float32 and bfloat16, and from 11.1 on in float16. That is no
 rounding, and no set holds it. So a range that reaches beyond 709, 88.7 or 11.08 is
-refused. Where the type is not known, it is taken for float64.
+refused. A model that states no type runs in float32, and integers are turned into it.
 
 Accuracy assumed: that of n2v.reachability.layers._exp_log.
 """
@@ -52,13 +52,13 @@ EXP = _Exponential(
     value=np.exp, enclosure=exp_bounds, curvature=lambda p, q: exp_bounds(q)[1],
     steepness=lambda l, u: exp_bounds(u)[1], low=0.0, high=np.inf, increasing=True,
     knots=lambda l, u: u + np.minimum(_FOCUS, 0.0)[:, None])
-_BY_TYPE = {name: replace(EXP, largest=largest, dtype=name)
-            for name, largest in (('float32', 88.7), ('bfloat16', 88.7), ('float16', 11.08))}
+_BY_TYPE = {name: replace(EXP, largest=largest, dtype=name) for name, largest in (
+    ('float64', 709.0), ('float32', 88.7), ('bfloat16', 88.7), ('float16', 11.08))}
 
 
 def _function(dtype: Optional[str]) -> SmoothFunction:
     """exp for an input of this type."""
-    return _BY_TYPE.get(dtype, EXP)
+    return _BY_TYPE.get(dtype, _BY_TYPE['float32'])
 
 
 def exp_star_approx(layer, sets: List[Star], node: NodeInputs, options: RuleOptions) -> List[Star]:

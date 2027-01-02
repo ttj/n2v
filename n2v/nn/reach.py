@@ -1919,7 +1919,8 @@ def _propagate_shapes(graph_module: fx.GraphModule, input_sets: List,
             graph_module.parameters(), graph_module.buffers())
             if t.is_floating_point()), None)
         declared_dtype = getattr(graph_module, 'meta', {}).get('onnx_input_dtype')
-        declared_dtype = getattr(torch, declared_dtype) if declared_dtype in ('float32', 'float64') else None
+        declared_dtype = (getattr(torch, declared_dtype) if declared_dtype in ('float16', 'float32', 'float64')
+                          else None)
         # The type that the file declares, then that of the weights: they
         # differ after model.double(), where the first no longer runs.
         input_dtypes = [d for d in (declared_dtype, weight_dtype) if d is not None]

@@ -16,6 +16,7 @@ from fractions import Fraction
 
 import mpmath
 import numpy as np
+import onnx
 import pytest
 import torch
 import torch.nn as nn
@@ -151,7 +152,7 @@ LAYERS = {
 _WIDE = [(-5.0, 5.0), (-3.0, -1.0), (1.1, 3.0), (-0.5, 0.25), (-1e-9, 1e-9), (0.1, 0.1 + 1e-9), (-30.0, 30.0)]
 # Where a line meets the graph at a point whose value is exact there is no margin that the proof could see.
 RANGES = {
-    "Exp": _WIDE + [(20.0, 30.0), (-60.0, -40.0), (100.0, 103.0), (-1.0, 50.0)],
+    "Exp": _WIDE + [(20.0, 30.0), (-60.0, -40.0), (80.0, 83.0), (-1.0, 50.0)],
     "Log": [(0.1, 0.3), (1.1, 4.3), (0.9, 1.1), (1.0 - 1e-9, 1.0 + 3e-9), (2.0, 2.0 + 2.0 ** -20), (1e-3, 1.1),
             (3.0, 300.0), (1e-9, 0.7), (1e-12, 3e-12), (1e10, 1e20), (1e-6, 1e6)],
 }
@@ -341,7 +342,7 @@ def test_ranges_of_every_scale_hold_their_samples():
         for kind in KINDS:
             given = Box(lo, hi) if kind == "Box" else {"Star": Star, "Zono": Zono}[kind].from_bounds(
                 lo.reshape(-1, 1), hi.reshape(-1, 1))
-            out, = reach_layer(layer, [given], "approx")
+            out, = reach_layer(layer, [given], "approx", node=NodeInputs(dtype="float64"))
             low, high = (np.ravel(end) for end in ((out.lb, out.ub) if kind == "Box" else out.bounds()))
             assert not np.any(np.isnan(low) | np.isnan(high))
             room = 1e-13 * np.abs(y).max(0) + 1e-300
@@ -415,6 +416,15 @@ def test_a_rounding_radius_that_reaches_the_switch_gets_the_jump(kind):
 # --------------------------------------------------------------------------- #
 # Ranges and settings without an answer                                         #
 # --------------------------------------------------------------------------- #
+def _one_node(operator, attributes, opset, folder, element=TensorProto.FLOAT):
+    """The path of an ONNX file with this one node, from three entries of this type to three."""
+    graph = helper.make_graph([helper.make_node(operator, ["X"], ["Y"], **attributes)], "one", [
+        helper.make_tensor_value_info("X", element, [1, 3])], [helper.make_tensor_value_info("Y", element, [1, 3])])
+    path = str(folder / "one.onnx")
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=8), path)
+    return path
+
+
 def _reached(layer, kind, lo, hi, **node):
     """The set that the rule gives for [lo, hi], also for an ImplicitStar and with the band of a Star."""
     given = ImplicitStar.from_box([lo], [hi]) if kind == "ImplicitStar" else _input("Star" if kind == "band" else kind,
@@ -432,10 +442,11 @@ def test_log_refuses_a_range_that_is_not_positive(lo, hi, kind):
 
 
 @pytest.mark.parametrize("kind", KINDS + ("ImplicitStar", "band"))
-@pytest.mark.parametrize("dtype,limit", [(None, 709.0), ("float64", 709.0), ("float32", 88.7), ("bfloat16", 88.7),
+@pytest.mark.parametrize("dtype,limit", [("float64", 709.0), ("float32", 88.7), (None, 88.7), ("bfloat16", 88.7),
                                          ("float16", 11.08)])
 def test_exp_refuses_a_value_above_every_number_of_the_type(dtype, limit, kind):
-    """A network of this type returns inf for such a value, and no set holds that."""
+    """A network of this type returns inf for such a value, and no set holds that. A model that states no type runs in
+    float32."""
     if dtype is not None:
         assert torch.exp(torch.tensor([limit, 1.01 * limit], dtype=getattr(torch, dtype))).isinf().tolist() == [
             False, True]
@@ -457,6 +468,18 @@ def test_a_network_whose_values_leave_the_domain_is_not_proved(method):
         spec = n2v.Spec.from_box([lo], [hi], n2v.HalfSpace(np.array([[-1.0]]), np.array([-limit])))
         result = n2v.verify(net.eval(), spec, methods=method)
         assert result.verdict == "UNKNOWN", (call, result)
+
+
+@pytest.mark.parametrize("method", ["approx", "backward"])
+@pytest.mark.parametrize("element,hi,verdict", [
+    (TensorProto.FLOAT16, 12.0, "UNKNOWN"), (TensorProto.FLOAT16, 11.0, "UNSAT"), (TensorProto.FLOAT, 89.0, "UNKNOWN"),
+    (TensorProto.FLOAT, 88.0, "UNSAT"), (TensorProto.DOUBLE, 89.0, "UNSAT")])
+def test_the_exp_of_an_onnx_file_without_weights(element, hi, verdict, method, tmp_path):
+    """The declared type of the input is the only sign of the type. The limit is above every exact value, and the
+    network returns inf where the type has no number for it."""
+    path = _one_node("Exp", {}, 17, tmp_path, element)
+    spec = n2v.Spec.from_box([0.0] * 3, [hi] * 3, n2v.HalfSpace(np.array([[-1.0, 0.0, 0.0]]), np.array([-1e39])))
+    assert n2v.verify(path, spec, methods=method).verdict == verdict
 
 
 @pytest.mark.parametrize("layer,message", [
@@ -612,12 +635,7 @@ def test_an_onnx_node_is_verified(operator, opset, tmp_path):
     first, attributes = OPERATORS[operator]
     if opset < first:
         pytest.skip("the opset does not have the operator")
-    import onnx
-    graph = helper.make_graph([helper.make_node(operator, ["X"], ["Y"], **attributes)], "one", [
-        helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 3])], [
-        helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 3])])
-    path = str(tmp_path / "one.onnx")
-    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=8), path)
+    path = _one_node(operator, attributes, opset, tmp_path)
     model = n2v.NeuralNetwork.from_onnx(path)
     assert n2v.check_support(model, method="approx").supported
     lo, hi = np.full(3, 0.5), np.ones(3)
