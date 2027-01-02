@@ -137,6 +137,15 @@ def test_a_network_that_no_search_takes_is_unsupported():
     assert "441 inputs change" in result.stages[0].note and "sigmoid" in result.stages[0].note
 
 
+@pytest.mark.parametrize("module", [nn.ELU(), nn.Softplus(), nn.GroupNorm(2, 4)], ids=["ELU", "Softplus", "GroupNorm"])
+def test_a_module_that_no_search_knows_is_named_once(module):
+    """Regression: two searches refuse the same module, and the note named it twice."""
+    net = nn.Sequential(nn.Linear(2, 4), module, nn.Linear(4, 2)).eval()
+    spec = Spec.from_box([-1.0, -1.0], [1.0, 1.0], HalfSpace(np.array([[-1.0, 0.0]]), np.array([-100.0])))
+    result = n2v.verify(net, spec, methods="split")
+    assert result.stages[0].note == f"'split' does not take this network: the module {type(module).__name__}"
+
+
 class _Loop(nn.Module):
     """x -> (V(x), V(next) - V(x), next) with V(x) = |x|^2 and next = 0.6 x + 0.05 relu(x + 0.1)."""
 

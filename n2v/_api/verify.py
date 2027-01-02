@@ -454,7 +454,9 @@ class _Linear:
                 few = decide.few_changes(traced, dims, every, device)
                 ways.append((partial(self._one_by_one, partial(decide.split_few, few)), decide.FEW_SHARE, forever))
             except UnsupportedError as reason:
-                reasons.append(str(reason))
+                # Both searches name a module that neither of them takes. Once is enough.
+                if str(reason).removesuffix(" in this form") not in reasons:
+                    reasons.append(str(reason))
         try:
             if graph is not None:
                 search = decide.layers_of(graph, every, device)
