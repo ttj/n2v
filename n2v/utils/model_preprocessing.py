@@ -11,7 +11,9 @@ strip_final_softmax.
 
 import copy
 import itertools
+from typing import Tuple
 
+import numpy as np
 import torch
 import torch.fx
 import torch.nn as nn
@@ -31,6 +33,10 @@ try:
 except Exception:  # pragma: no cover - onnx2torch is optional here
     _OnnxSoftmaxV1V11 = None
 
+# The numpy type of each torch type a model can run in.
+_NUMPY_TYPES = {torch.float64: np.float64, torch.float32: np.float32,
+                torch.float16: np.float16}
+
 # The names under which load_onnx keeps the number type of a file's input.
 _DECLARED_TYPES = {'float16': torch.float16, 'float32': torch.float32, 'float64': torch.float64}
 
@@ -46,6 +52,16 @@ def model_number_type(model: nn.Module) -> torch.dtype:
     tensors = itertools.chain(model.parameters(), model.buffers())
     declared = _DECLARED_TYPES.get(getattr(model, 'meta', {}).get('onnx_input_dtype'), torch.float32)
     return next((t.dtype for t in tensors if t.is_floating_point()), declared)
+
+
+def model_types(model) -> Tuple[torch.dtype, type]:
+    """The model's number type as a torch type and as a numpy type. The
+    attacks draw their points and build their tensors in it."""
+    dtype = model_number_type(model)
+    if dtype not in _NUMPY_TYPES:
+        raise UnsupportedError(
+            f"n2v takes models of the types float64, float32 and float16, got {dtype}")
+    return dtype, _NUMPY_TYPES[dtype]
 
 
 def states_its_number_type(model: nn.Module) -> bool:

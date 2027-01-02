@@ -75,8 +75,8 @@ import n2v  # noqa: E402
 from n2v.errors import SpecError, UnsupportedError  # noqa: E402
 from n2v.nn import NeuralNetwork  # noqa: E402
 from n2v.utils import load_vnnlib, falsify  # noqa: E402
-from n2v.utils.attack import attack  # noqa: E402
-from n2v.utils.falsify import FalsifyConfig, has_joint_rows  # noqa: E402
+from n2v.utils.attack import attack, has_joint_rows  # noqa: E402
+from n2v.utils.falsify import FalsifyConfig  # noqa: E402
 from n2v.utils.verify_specification import verify_specification  # noqa: E402
 from n2v.utils.model_loader import load_onnx  # noqa: E402
 from n2v.utils.onnx_validate import check_witness, make_onnx_forward  # noqa: E402

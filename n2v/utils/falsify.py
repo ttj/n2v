@@ -46,7 +46,8 @@ from n2v._budget import check_time
 from n2v.errors import UnsupportedError
 from n2v.sets.halfspace import HalfSpace
 from n2v.specs.types import in_unsafe_region, unsafe_groups
-from n2v.utils.model_preprocessing import model_device, model_number_type, refuse_training_mode
+from n2v.utils.attack import CHOICES, _batched, _linear, _Unsafe, has_joint_rows
+from n2v.utils.model_preprocessing import model_device, model_types, refuse_training_mode
 from n2v.utils.onnx_validate import check_witness
 from n2v.utils.slopes import SIGN_WIDTHS, SearchSlopes
 
@@ -56,10 +57,6 @@ FalsifyResult = Tuple[int, Optional[Tuple[np.ndarray, np.ndarray]]]
 # The forms of a property that `unsafe_groups` reads.
 Property = Union[dict, List[dict], HalfSpace, List[HalfSpace]]
 
-# The numpy type of each torch type a model can run in.
-_NUMPY_TYPES = {torch.float64: np.float64, torch.float32: np.float32,
-                torch.float16: np.float16}
-
 # The rows of one batched forward of the random attack.
 _CHUNK = 2048
 # The bytes that the values inside the network may take in one forward without a gradient.
@@ -68,8 +65,6 @@ _ROOM = 2 ** 30
 _COPIES = 4
 # A batch whose numbers take less than this share of _ROOM goes in without a measurement of the network.
 _WIDER = 512
-# The most choices of one half-space per group that the searches by choices go through (`n2v.utils.attack`).
-CHOICES = 4096
 # For each network: the bytes of its largest value for one input, by the shape of the input.
 _LARGEST: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
@@ -86,16 +81,6 @@ class _LargestValue(TorchDispatchMode):
             if isinstance(value, torch.Tensor) and value.untyped_storage().data_ptr() not in given:
                 self.bytes = max(self.bytes, value.untyped_storage().nbytes())
         return out
-
-
-def model_types(model) -> Tuple[torch.dtype, type]:
-    """The model's number type as a torch type and as a numpy type. The
-    attacks draw their points and build their tensors in it."""
-    dtype = model_number_type(model)
-    if dtype not in _NUMPY_TYPES:
-        raise UnsupportedError(
-            f"n2v takes models of the types float64, float32 and float16, got {dtype}")
-    return dtype, _NUMPY_TYPES[dtype]
 
 
 def _checked_box(lb, ub) -> Tuple[np.ndarray, np.ndarray]:
@@ -594,7 +579,6 @@ def _falsify_linear(
     Raises:
         ValueError: More than `CHOICES` ways to choose one half-space of each group
     """
-    from n2v.utils.attack import _batched, _linear, _Unsafe     # that module reads this one
     search = _search(model, lb, ub, property, box)
     if search is None:
         return 2, None
@@ -686,11 +670,6 @@ class FalsifyConfig:
         options = dataclasses.asdict(self)
         del options['method']
         return options
-
-
-def has_joint_rows(groups: List[List[HalfSpace]]) -> bool:
-    """Whether an unsafe set has two rows that have to hold together, in one half-space or in two groups."""
-    return sum(max(len(h.G) for h in group) for group in groups) > 1
 
 
 _OPTION_NAMES = tuple(f.name for f in dataclasses.fields(FalsifyConfig) if f.name != 'method')

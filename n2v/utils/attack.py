@@ -23,8 +23,8 @@ import torch
 
 from n2v._budget import TimeIsUp, check_time, time_limit
 from n2v.sets.halfspace import HalfSpace
-from n2v.utils.falsify import CHOICES, has_joint_rows, model_types
 from n2v.utils.linear_search import descend
+from n2v.utils.model_preprocessing import model_types
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,7 @@ _PROGRAMS = 40                          # the most linear programs from one star
 _BEFORE, _FEWER = (0, 10, 10, 40), 16
 # How far inside the unsafe set the sum of the violated rows aims. The set can be thinner than the first value.
 _INSIDE = (1e-4, 1e-6)
+CHOICES = 4096                          # the most choices of one half-space per group
 
 
 class _Unsafe:
@@ -78,6 +79,11 @@ class _Unsafe:
         if self.one_region:
             return (y @ self.G.flatten(0, 1).T).reshape(len(y), *self.g.shape) - self.g
         return (torch.einsum("bro,bo->br", self.G[aim], y) - self.g[aim])[:, None]
+
+
+def has_joint_rows(groups: List[List[HalfSpace]]) -> bool:
+    """Whether an unsafe set has two rows that have to hold together, in one half-space or in two groups."""
+    return sum(max(len(h.G) for h in group) for group in groups) > 1
 
 
 def _batched(model, shape, points: torch.Tensor, reference: Callable) -> Optional[Callable]:

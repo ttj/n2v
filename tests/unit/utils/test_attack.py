@@ -66,13 +66,14 @@ def test_finds_what_uniform_samples_do_not():
     assert k == 0 and _reference(model, (12,))(x)[0] <= least - 0.05
 
 
-def test_many_rows_at_once():
+@pytest.mark.parametrize("programs", [0, 0.5])
+def test_many_rows_at_once(programs):
     """Twelve outputs have to come close to the values of one hidden input together."""
     model, lb, ub = _network(5, inputs=20, outputs=12), -np.ones(20), np.ones(20)
     hidden = _reference(model, (20,))(np.random.default_rng(4).uniform(lb, ub))
     rows = np.vstack([np.eye(12), -np.eye(12)])
     regions = [(lb, ub, [[HalfSpace(rows, (rows @ hidden + 1e-3).reshape(-1, 1))]])]
-    found, _ = _run(model, regions, (20,))
+    found, _ = _run(model, regions, (20,), seconds=30.0, programs=programs)
     assert found is not None and np.abs(_reference(model, (20,))(found[1]) - hidden).max() <= 1e-3
 
 
