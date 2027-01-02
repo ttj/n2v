@@ -3,7 +3,9 @@
 input ranges plus a bound of the rest, for the smooth layers of a transformer.
 
 The rules under test: Sigmoid, Tanh, GELU (both forms), SiLU, Erf, Clip,
-Softmax, LayerNorm, RMSNorm, and Mul and MatMul of two computed sets.
+Softmax, LayerNorm, RMSNorm, and Mul and MatMul of two computed sets, and the
+elementwise functions Exp, Log, Softplus, LogSigmoid, ELU, CELU, SELU, Mish,
+HardSigmoid, HardSwish and Softsign.
 
 Oracle of the cells on one layer. The input is x = c + G a over predicate
 variables a. For chosen values of a the exact output y is computed with 60
@@ -35,6 +37,7 @@ from n2v.nn.layer_ops.sigmoid_reach import _SMOOTH as _SMOOTH_SIGMOID
 from n2v.nn.layer_ops.tanh_reach import _SMOOTH as _SMOOTH_TANH
 from n2v.nn.reach import _graph_joins_branches
 from n2v.reachability.layers._band import _CUT, _shifted, band_star
+from n2v.reachability.layers.elu import SELU_ALPHA, SELU_SCALE
 from n2v.reachability.layers.layer_norm import _INVERSE_ROOT
 from n2v.reachability.registry import RULES
 from n2v.reachability.rule import NodeInputs, RuleOptions
@@ -64,6 +67,19 @@ def _gelu(x):
 
 def _gelu_tanh(x):
     return x / 2 * (1 + MP.tanh(MP.sqrt(2 / MP.pi) * (x + MP.mpf('0.044715') * x ** 3)))
+
+
+def _softplus(beta, threshold):
+    """The module of torch: x itself where beta x is above the threshold."""
+    return lambda x: x if beta * x > threshold else MP.log1p(MP.exp(beta * x)) / beta
+
+
+def _elu(alpha, rate=1, scale=1):
+    return lambda x: scale * (x if x > 0 else alpha * MP.expm1(rate * x))
+
+
+def _hard_sigmoid(x):
+    return min(max(x / 6 + MP.mpf(1) / 2, MP.mpf(0)), MP.mpf(1))
 
 
 def _each(f):
@@ -116,6 +132,11 @@ def _one(word, layer, **node):
     return reach
 
 
+def _log(star, options):
+    """Log of x / 4 + 8, which is above 0 on every input of this file."""
+    return _one('Log', None, shapes=_FLAT)(star.affine_map(0.25 * np.eye(6), np.full(6, 8.0)), options)
+
+
 def _two(word, left=_A, right=_B, **node):
     def reach(star, options):
         return RULES[(word, type(star), 'approx')](None, [star.affine_map(left)], NodeInputs(
@@ -132,6 +153,18 @@ _OPS = {
     "SiLU": (_one('SiLU', nn.SiLU(), shapes=_FLAT), _each(lambda x: x * _sigmoid(x))),
     "Erf": (_one('Erf', None, shapes=_FLAT), _each(MP.erf)),
     "Clip": (_one('Clip', OnnxClip(-1.0, 2.0), shapes=_FLAT), _each(lambda x: min(max(x, MP.mpf(-1)), MP.mpf(2)))),
+    "Exp": (_one('Exp', None, shapes=_FLAT), _each(MP.exp)),
+    "Log": (_log, _each(lambda x: MP.log(x / 4 + 8))),
+    "Softplus": (_one('Softplus', nn.Softplus(), shapes=_FLAT), _each(_softplus(1, 20))),
+    "Softplus(2, 1)": (_one('Softplus', nn.Softplus(2.0, 1.0), shapes=_FLAT), _each(_softplus(2, 1))),
+    "LogSigmoid": (_one('LogSigmoid', nn.LogSigmoid(), shapes=_FLAT), _each(lambda x: -MP.log1p(MP.exp(-x)))),
+    "ELU": (_one('ELU', nn.ELU(0.5), shapes=_FLAT), _each(_elu(MP.mpf(0.5)))),
+    "CELU": (_one('CELU', nn.CELU(0.5), shapes=_FLAT), _each(_elu(MP.mpf(0.5), 2))),
+    "SELU": (_one('SELU', nn.SELU(), shapes=_FLAT), _each(_elu(MP.mpf(SELU_ALPHA), 1, MP.mpf(SELU_SCALE)))),
+    "Mish": (_one('Mish', nn.Mish(), shapes=_FLAT), _each(lambda x: x * MP.tanh(MP.log1p(MP.exp(x))))),
+    "HardSigmoid": (_one('HardSigmoid', nn.Hardsigmoid(), shapes=_FLAT), _each(_hard_sigmoid)),
+    "HardSwish": (_one('HardSwish', nn.Hardswish(), shapes=_FLAT), _each(lambda x: x * _hard_sigmoid(x))),
+    "Softsign": (_one('Softsign', nn.Softsign(), shapes=_FLAT), _each(lambda x: x / (1 + abs(x)))),
     "Softmax": (_one('Softmax', nn.Softmax(-1), shapes=_PAIRS), _groups(_softmax, 3)),
     "LayerNorm": (_one('LayerNorm', nn.LayerNorm(3, eps=_EPS, elementwise_affine=False), shapes=_PAIRS,
                        dtype='float64'), _groups(_norm(True), 3)),
@@ -200,7 +233,7 @@ def test_the_band_holds_every_input_with_its_output(op, given, ranges):
         assert holds(x + y), f"{op} on {given}: x = {[float(v) for v in x]}, y = {[float(v) for v in y]}"
 
 
-@pytest.mark.parametrize("op", [op for op in _OPS if op != "Clip"])          # Clip: the next test
+@pytest.mark.parametrize("op", [op for op in _OPS if op not in ("Clip", "HardSigmoid")])     # linear: the next test
 def test_the_band_is_first_order_exact(op):
     """At half widths h the output width differs from that of the linear map of
     the derivative by a term of order h^2 or higher. From h = 2^-12 to 2^-13

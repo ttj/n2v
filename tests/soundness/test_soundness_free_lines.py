@@ -21,10 +21,15 @@ import pytest
 
 import n2v.sets.implicit_star as implicit
 from n2v.reachability.layers._implicit import _RELU
+from n2v.reachability.layers.elu import _elu_of
 from n2v.reachability.layers.erf import ERF
+from n2v.reachability.layers.exp import EXP
 from n2v.reachability.layers.gelu import GELU, GELU_TANH
 from n2v.reachability.layers.layer_norm import _INVERSE_ROOT
+from n2v.reachability.layers.log import LOG
+from n2v.reachability.layers.mish import MISH
 from n2v.reachability.layers.silu import SILU
+from n2v.reachability.layers.softplus import LOG_SIGMOID, _softplus
 from n2v.sets import ImplicitStar
 from n2v.sets.free_lines import CurveRest, ProductRest, SquareRest
 from n2v.sets.implicit_star import bounds_with_lines, product_rest
@@ -33,7 +38,9 @@ from tests.cell_support import replay_onnx
 from tests.soundness.test_soundness_implicit_star import (_BOXES, _DIGITS, _OPS, _exact_values, _exact_y, _fractions, _reached,
                                                           _signs, _with_ranges, transformer)  # noqa: F401 (a fixture)
 
-_CURVES = {"GELU": GELU, "GELU tanh": GELU_TANH, "SiLU": SILU, "Erf": ERF, "ReLU": _RELU, "1/sqrt": _INVERSE_ROOT}
+_CURVES = {"GELU": GELU, "GELU tanh": GELU_TANH, "SiLU": SILU, "Erf": ERF, "ReLU": _RELU, "1/sqrt": _INVERSE_ROOT,
+           "Exp": EXP, "Log": LOG, "Softplus": _softplus(1.0, 20.0), "LogSigmoid": LOG_SIGMOID, "ELU": _elu_of(0.5), "Mish": MISH}
+_POSITIVE = ("1/sqrt", "Log")
 
 
 @pytest.fixture
@@ -55,7 +62,7 @@ def test_a_curve_with_any_slope(name, width):
     """The worst x of every entry on a fine grid, for slopes inside and far
     outside those of f, and for coefficients of both signs."""
     f, rng = _CURVES[name], np.random.default_rng(1)
-    low = rng.uniform(0.05, 3.0, 24) if name == "1/sqrt" else rng.uniform(-4.0, 2.0, 24)
+    low = rng.uniform(0.05, 3.0, 24) if name in _POSITIVE else rng.uniform(-4.0, 2.0, 24)
     high = low + width * rng.uniform(0.1, 1.0, 24)
     source = ImplicitStar.from_box(low, high)._step
     at, a = rng.permutation(24)[:17], rng.normal(size=(9, 24)) * (rng.random((9, 24)) < 0.9)
@@ -72,7 +79,8 @@ def test_a_curve_with_any_slope(name, width):
     size = 1.0 + np.abs(a[:, at]) @ (np.abs(y[:, at]).max(axis=0) + np.abs(t).max(axis=0) * np.abs(x[:, at]).max(axis=0))
     assert np.all(_bound(part) <= worst + 1e-13 * size)
     # 65 knots: what f bends between two of them is all that may be lost.
-    assert np.all(_bound(part) >= worst - 1e-12 * size - 3e-3 * width ** 2 * np.abs(a[:, at]).sum(axis=1) * (10.0 if name == "1/sqrt" else 1.0))
+    bend = {"1/sqrt": 10.0, "Exp": np.exp(max(high.max(), 0.0))}.get(name, 1.0)
+    assert np.all(_bound(part) >= worst - 1e-12 * size - 3e-3 * width ** 2 * np.abs(a[:, at]).sum(axis=1) * bend)
 
 
 @pytest.mark.parametrize("n", [1, 3, 8])
@@ -309,7 +317,8 @@ def test_a_layer_holds_every_input_with_its_output_for_any_lines(op, given, keep
     low = np.array([bounds_with_lines(pair, C, lines) for lines in many])
     assert np.all(np.isfinite(low)) and all(lines.seen for lines in many)
     # Where a rule gives an interval that no line of the input improves, there is nothing to replace.
-    free = [("LayerNorm", "8"), ("LayerNorm", "around 0"), ("RMSNorm", "8"), ("RMSNorm", "around 0"), ("Clip", "far")]
+    free = [("LayerNorm", "8"), ("LayerNorm", "around 0"), ("RMSNorm", "8"), ("RMSNorm", "around 0"), ("Clip", "far"),
+            ("HardSigmoid", "far")]
     if given != "a point":
         assert (sum(n for lines in many for _, n in lines.seen) > 0) == ((op, given) not in free)
     T = np.vstack([np.zeros((1, 6)), np.ones((1, 6)), rng.integers(0, 2, (25, 6)), rng.integers(0, 9, (15, 6)) / 8.0])

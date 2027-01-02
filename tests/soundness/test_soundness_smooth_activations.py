@@ -39,8 +39,8 @@ from n2v.reachability.layers.softsign import SOFTSIGN
 from n2v.reachability.rule import NodeInputs
 from n2v.sets import Box, ImplicitStar, Star, Zono
 from tests._oracles import interval_proof as proof
-from tests.contracts.test_smooth_rounding import _input
-from tests.soundness.test_soundness_curves import _increasing, _sigmoid, _unproved
+from tests.contracts.test_smooth_rounding import _input, _with_its_input
+from tests.soundness.test_soundness_curves import BOXES, _ends, _increasing, _sigmoid, _unproved
 
 IV = proof.IV
 KINDS = ("Star", "Zono", "Box")
@@ -174,6 +174,22 @@ def test_the_graph_is_held_on_every_range(name, kind):
     make, pieces = LAYERS[name]
     found = [_unproved(make(), pieces, kind, lo, hi) for lo, hi in _ranges(name)]
     assert not any(found), f"{name} on {kind}: " + "; ".join(filter(None, found))
+
+
+@pytest.mark.parametrize("name", list(LAYERS))
+def test_a_zono_keeps_the_graph(name):
+    """Soundness test. A Zono keeps the generators of its input, so it has to hold f(x) at the generators of x, and not
+    only the values of f. Catches a band around the chord that leaves out the bend between two knots."""
+    make, pieces = LAYERS[name]
+    found = []
+    for lo, hi in _ranges(name):
+        given = _input("Zono", lo, hi)
+        both = _with_its_input(given, *reach_layer(make(), [given], "approx"))
+        for (_, graph), low, high in pieces(*_ends(given)):
+            result = proof.prove(graph, [low], [high], both, max_boxes=BOXES,
+                                 min_width=max(high - low, Fraction(1, 2 ** 60)) / 2 ** 45)
+            found += [] if result.proved else [f"[{lo!r}, {hi!r}]: {result}"]
+    assert not found, f"{name}: " + "; ".join(found)
 
 
 @pytest.mark.parametrize("kind", KINDS)
