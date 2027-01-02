@@ -181,15 +181,13 @@ def test_a_zono_keeps_the_graph(name):
     """Soundness test. A Zono keeps the generators of its input, so it has to hold f(x) at the generators of x, and not
     only the values of f. Catches a band around the chord that leaves out the bend between two knots."""
     make, pieces = LAYERS[name]
-    found = []
     for lo, hi in _ranges(name):
         given = _input("Zono", lo, hi)
         both = _with_its_input(given, *reach_layer(make(), [given], "approx"))
         for (_, graph), low, high in pieces(*_ends(given)):
             result = proof.prove(graph, [low], [high], both, max_boxes=BOXES,
                                  min_width=max(high - low, Fraction(1, 2 ** 60)) / 2 ** 45)
-            found += [] if result.proved else [f"[{lo!r}, {hi!r}]: {result}"]
-    assert not found, f"{name}: " + "; ".join(found)
+            assert result.proved, f"{name} on [{lo!r}, {hi!r}]: {result}"
 
 
 @pytest.mark.parametrize("kind", KINDS)
