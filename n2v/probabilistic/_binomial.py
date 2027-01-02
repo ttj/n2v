@@ -2,6 +2,7 @@
 
 import math
 from decimal import MAX_EMAX, MIN_EMIN, Decimal, Inexact, ROUND_CEILING, ROUND_FLOOR, getcontext, localcontext
+from fractions import Fraction
 from numbers import Integral
 
 
@@ -66,6 +67,11 @@ def calibration_confidence(m, ell, epsilon):
             ctx.rounding = ROUND_FLOOR
             confidence = max(Decimal(0), 1 - failure)
         return -float_up(-confidence)
+
+
+def confidence_of(beta):
+    """The confidence 1 - beta, rounded down. It stays below 1 for every beta above 0."""
+    return -float_up(Fraction(float(beta)) - 1)
 
 
 def binomial_limit(k, n, beta, *, lower=False):
